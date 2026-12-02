@@ -56,7 +56,7 @@ describe('the Settings window', () => {
     const shown = text(settingsView({ input: INPUT, callback: CALLBACK, status: QUIET }));
 
     expect(shown).toContain(`\`${CALLBACK.url}\``);
-    expect(shown).toContain('*Signing secret*');
+    expect(shown).toMatch(/\*Signing secret\*\\n`whsec_•+`/);
     expect(shown).toContain('input_show_key');
     expect(shown).not.toContain(KEY);
   });
@@ -66,15 +66,15 @@ describe('the Settings window', () => {
       settingsView({ input: { ...INPUT, auth: 'url' }, callback: CALLBACK, status: QUIET }),
     );
 
-    expect(shown).toContain(`\`${CALLBACK.url}/\`••••`);
+    expect(shown).toMatch(new RegExp(`\`${CALLBACK.url}/•+\``));
     expect(shown).toContain('Show URL');
     expect(shown).toContain('Anyone who has this URL can send events.');
     expect(shown).not.toContain(token);
   });
 
   it.each<[InputAuth, string, string]>([
-    ['standard_webhooks', 'A signed webhook', `\`${KEY}\``],
-    ['bearer', 'A URL and a header', `\`Authorization: Bearer ${token}\``],
+    ['standard_webhooks', 'A signed webhook', `*Signing secret*\\n\`${KEY}\``],
+    ['bearer', 'A URL and a header', `*Header*\\n\`Authorization: Bearer ${token}\``],
     ['url', 'A URL only', `\`${CALLBACK.url}/${token}\``],
   ])('shows a %s input its key the way its sender presents it', (auth, label, value) => {
     const view = settingsView({
@@ -87,10 +87,12 @@ describe('the Settings window', () => {
     expect(text(view)).toContain(value);
     expect(view.blocks[1]).toMatchObject({
       block_id: INPUT.id,
-      accessory: {
-        action_id: 'input_choose_connection',
-        initial_option: { text: { text: label }, value: auth },
-      },
+      elements: [
+        {
+          action_id: 'input_choose_connection',
+          initial_option: { text: { text: label }, value: auth },
+        },
+      ],
     });
   });
 
@@ -98,10 +100,14 @@ describe('the Settings window', () => {
     const [, menu] = settingsView({ input: INPUT, callback: CALLBACK, status: QUIET }).blocks;
 
     expect(menu).toMatchObject({
-      accessory: {
-        options: [{ value: 'standard_webhooks' }, { value: 'bearer' }, { value: 'url' }],
-        confirm: { title: { text: 'Change how the sender connects?' } },
-      },
+      type: 'actions',
+      elements: [
+        {
+          type: 'static_select',
+          options: [{ value: 'standard_webhooks' }, { value: 'bearer' }, { value: 'url' }],
+          confirm: { title: { text: 'Change how the sender connects?' } },
+        },
+      ],
     });
   });
 
@@ -132,7 +138,7 @@ describe('the Settings window', () => {
   });
 
   it.each<[string, ConnectionStatus, RegExp]>([
-    ['nothing yet', QUIET, /\*Deliveries\*\\nNone received yet"/],
+    ['nothing yet', QUIET, /"No deliveries yet"/],
     [
       'an accepted delivery',
       {
@@ -187,10 +193,9 @@ describe('the Settings window', () => {
 
     expect(view.blocks.map((block) => block.type)).toEqual([
       'section',
+      'actions',
       'section',
       'section',
-      'section',
-      'context',
       'section',
       'actions',
     ]);

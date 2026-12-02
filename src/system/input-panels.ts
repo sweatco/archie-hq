@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /** What Slack shows of inputs: the panel that lists them, the Settings button, and the window it opens for an owner. */
-import type { KnownBlock, ModalView, SectionBlock } from '@slack/web-api';
+import type { ActionsBlock, KnownBlock, ModalView, SectionBlock } from '@slack/web-api';
 import { z } from 'zod';
-import { keyForms } from '../incoming/authenticate.js';
+import { keyForms, SECRET_PREFIX } from '../incoming/authenticate.js';
 import type { ConnectionStatus } from '../incoming/inputs.js';
 import { inputAuthSchema, type Input, type InputAuth } from '../incoming/types.js';
 import { routineDestination, type InputListing } from './input-inventory.js';
@@ -121,7 +121,7 @@ function describeReceipt(receipt: NonNullable<ConnectionStatus['lastReceipt']>):
 function describeDeliveries(status: ConnectionStatus): string {
   const lines: string[] = [];
   if (!status.keyReadable) lines.push('⚠️ Key unreadable on the server');
-  lines.push(status.lastReceipt ? describeReceipt(status.lastReceipt) : 'None received yet');
+  lines.push(status.lastReceipt ? describeReceipt(status.lastReceipt) : 'No deliveries yet');
   if (status.lastRefusedAt !== null)
     lines.push(`Last refused ${slackTime(status.lastRefusedAt)} · bad signature or key`);
   return lines.join('\n');
@@ -170,37 +170,32 @@ const CONNECTION_LABEL: Record<InputAuth, string> = {
   bearer: 'A URL and a header',
   url: 'A URL only',
 };
-const CONNECTION_HINT: Record<InputAuth, string> = {
-  standard_webhooks:
-    'For a sender that follows Standard Webhooks: it signs each delivery and sends `webhook-id`, `webhook-timestamp` and `webhook-signature`.',
-  bearer:
-    'The sender adds the header to each delivery. An `Idempotency-Key` header makes retries safe.',
-  url: 'Paste it into the sender’s webhook URL field. Anyone who has this URL can send events.',
-};
+const URL_WARNING = 'Anyone who has this URL can send events.';
 const MASKED = '••••••••••••••••';
 
 /** Choosing an option changes what the input accepts, so the menu asks first. */
-function connectionMenu(input: Input): SectionBlock {
+function connectionMenu(input: Input): ActionsBlock {
   const option = (auth: InputAuth) => ({ text: plainText(CONNECTION_LABEL[auth]), value: auth });
   return {
-    type: 'section',
+    type: 'actions',
     // A menu has no value of its own, so its block names the input.
     block_id: input.id,
-    text: markdown('*How does the sender connect?*'),
-    accessory: {
-      type: 'static_select',
-      action_id: INPUT_ACTIONS.chooseConnection,
-      options: inputAuthSchema.options.map(option),
-      initial_option: option(input.auth),
-      confirm: {
-        title: plainText('Change how the sender connects?'),
-        text: plainText(
-          'Deliveries sent the current way are refused at once. The sender needs the new values before its next delivery.',
-        ),
-        confirm: plainText('Change'),
-        deny: plainText('Cancel'),
+    elements: [
+      {
+        type: 'static_select',
+        action_id: INPUT_ACTIONS.chooseConnection,
+        options: inputAuthSchema.options.map(option),
+        initial_option: option(input.auth),
+        confirm: {
+          title: plainText('Change how the sender connects?'),
+          text: plainText(
+            'Deliveries sent the current way are refused at once. The sender needs the new values before its next delivery.',
+          ),
+          confirm: plainText('Change'),
+          deny: plainText('Cancel'),
+        },
       },
-    },
+    ],
   };
 }
 
@@ -208,52 +203,45 @@ function connectionMenu(input: Input): SectionBlock {
 function connectionBlocks(panel: SettingsPanel): KnownBlock[] {
   const { input, callback } = panel;
   const address = 'url' in callback ? callback.url : callback.path;
-  const forms = panel.key ? keyForms(panel.key) : null;
-  const masked = (value: string) => panel.keyNotice ?? value;
-  const section = (text: string, reveal?: string): SectionBlock => ({
+  const { token, signingSecret } = panel.key
+    ? keyForms(panel.key)
+    : { token: MASKED, signingSecret: `${SECRET_PREFIX}${MASKED}` };
+  // Slack shows the backticks themselves when text follows the closing one, so a mask sits inside its code span.
+  const code = (value: string) => `\`${value}\``;
+  const keyed = (value: string) => (!panel.key && panel.keyNotice ? panel.keyNotice : code(value));
+  const withReveal = (text: string): SectionBlock => ({
     type: 'section',
     text: markdown(text),
-    ...(reveal
-      ? {
+    ...(panel.key
+      ? {}
+      : {
           accessory: {
             type: 'button',
-            text: plainText(reveal),
+            text: plainText(input.auth === 'url' ? 'Show URL' : 'Show key'),
             action_id: INPUT_ACTIONS.showKey,
             value: input.id,
           },
-        }
-      : {}),
+        }),
   });
-  const hint: KnownBlock = {
-    type: 'context',
-    elements: [
-      markdown(CONNECTION_HINT[input.auth]),
-      ...(panel.note ? [markdown(panel.note)] : []),
-    ],
-  };
+  const notes = [
+    ...(input.auth === 'url' ? [URL_WARNING] : []),
+    ...(panel.note ? [panel.note] : []),
+  ];
 
-  if (input.auth === 'url')
-    return [
-      forms
-        ? section(`*URL*\n\`${address}/${forms.token}\``)
-        : section(`*URL*\n${masked(`\`${address}/\`${MASKED}`)}`, 'Show URL'),
-      hint,
-    ];
-  const url = section(`*URL*\n\`${address}\``);
-  if (input.auth === 'bearer')
-    return [
-      url,
-      forms
-        ? section(`*Header*\n\`Authorization: Bearer ${forms.token}\``)
-        : section(`*Header*\n${masked(`\`Authorization: Bearer\` ${MASKED}`)}`, 'Show key'),
-      hint,
-    ];
   return [
-    url,
-    forms
-      ? section(`*Signing secret*\n\`${forms.signingSecret}\``)
-      : section(`*Signing secret*\n${masked(MASKED)}`, 'Show key'),
-    hint,
+    ...(input.auth === 'url'
+      ? [withReveal(keyed(`${address}/${token}`))]
+      : [
+          { type: 'section' as const, text: markdown(code(address)) },
+          withReveal(
+            input.auth === 'bearer'
+              ? `*Header*\n${keyed(`Authorization: Bearer ${token}`)}`
+              : `*Signing secret*\n${keyed(signingSecret)}`,
+          ),
+        ]),
+    ...(notes.length > 0
+      ? [{ type: 'context' as const, elements: notes.map((note) => markdown(note)) }]
+      : []),
   ];
 }
 
@@ -277,7 +265,7 @@ export function settingsView(panel: SettingsPanel): ModalView {
       ...connectionBlocks(panel),
       {
         type: 'section',
-        text: markdown(`*Deliveries*\n${describeDeliveries(status)}`),
+        text: markdown(describeDeliveries(status)),
         accessory: {
           type: 'button',
           text: plainText('Check again'),

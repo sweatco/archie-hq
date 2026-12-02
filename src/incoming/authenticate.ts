@@ -8,7 +8,7 @@ export interface SignatureHeaders {
 }
 
 const TIMESTAMP_TOLERANCE_SECONDS = 5 * 60;
-const SECRET_PREFIX = 'whsec_';
+export const SECRET_PREFIX = 'whsec_';
 
 function sha256(value: string): Buffer {
   return createHash('sha256').update(value).digest();
