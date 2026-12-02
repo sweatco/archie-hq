@@ -193,7 +193,6 @@ async function redrawSettings(
   });
 }
 
-/** Changes how the sender shows the key, and redraws the window with what the new way needs. */
 async function changeConnection({ body, action }: MenuChoice): Promise<void> {
   const view = body.view;
   const auth = chosenAuth(action.selected_option.value);
@@ -331,7 +330,7 @@ function reportFailure({
   };
 }
 
-/** Registers the buttons and the menu. Mounted beside the other approval handlers. */
+/** Registers the buttons. Mounted beside the other approval handlers. */
 export function registerInputControlHandlers(boltApp: Pick<App, 'action'>): void {
   const onClick = (actionId: string, handle: (args: ButtonClick) => Promise<void>) => {
     boltApp.action<BlockAction<ButtonAction>>(actionId, async (args) => {

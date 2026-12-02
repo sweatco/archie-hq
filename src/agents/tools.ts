@@ -2838,7 +2838,7 @@ const triggerConditionObject = z.object({
     })
     .optional()
     .describe(
-      'Set up a new input for this trigger (incoming_event) instead of naming an existing one. Nothing is created until a person approves the proposal; that person becomes the owner of the input. It works with any sender that can post JSON to a URL: the owner chooses how the sender connects under Settings. Only on a proposal, never on an approved trigger.',
+      'Set up a new input for this trigger (incoming_event) instead of naming an existing one. Nothing is created until a person approves the proposal; that person becomes the owner of the input. Only on a proposal, never on an approved trigger.',
     ),
   event_filter: z
     .array(

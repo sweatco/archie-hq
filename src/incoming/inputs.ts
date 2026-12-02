@@ -18,7 +18,6 @@ export interface InputServices {
 }
 
 export interface NewInput {
-  /** A signed webhook unless given. */
   auth?: InputAuth;
   filter?: PointerCheck[];
   owner?: string | null;
