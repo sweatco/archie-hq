@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { expectDefined } from '../../test-support/assertions.js';
-import { keyForms } from '../authenticate.js';
+import { senderKey } from '../authenticate.js';
 import { assertNotRootBesideDaemon, runIncomingCommand } from '../operator.js';
 import { vaultInputSecrets, type InputSecrets } from '../secrets.js';
 import { IncomingStore } from '../store.js';
@@ -108,7 +108,7 @@ it('creates a bearer input with a filter', async () => {
 
 it('creates and rotates a URL-only input, printing the URL that holds its key', async () => {
   const storedKey = async (id: string) =>
-    keyForms(expectDefined(await secrets.read(store.input(id)?.secretRefs[0] ?? ''))).token;
+    senderKey('url', expectDefined(await secrets.read(store.input(id)?.secretRefs[0] ?? '')));
 
   await run('create', '--auth', 'url');
 

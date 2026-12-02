@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import type { InputAuth } from './types.js';
 
 export interface SignatureHeaders {
   'webhook-id': string;
@@ -8,19 +9,21 @@ export interface SignatureHeaders {
 }
 
 const TIMESTAMP_TOLERANCE_SECONDS = 5 * 60;
-export const SECRET_PREFIX = 'whsec_';
+const SECRET_PREFIX = 'whsec_';
 
 function sha256(value: string): Buffer {
   return createHash('sha256').update(value).digest();
 }
 
-/** The two spellings of an input's key: `token` goes in the callback URL or the `Authorization` header, and a Standard Webhooks sender signs with `signingSecret`. */
-export function keyForms(secret: string): { token: string; signingSecret: string } {
-  const key = keyBytes(secret);
-  return {
-    token: key.toString('base64url'),
-    signingSecret: `${SECRET_PREFIX}${key.toString('base64')}`,
-  };
+/** The input's key as its sender presents it: a token for the callback URL or the `Authorization` header, and the secret a Standard Webhooks sender signs with. */
+export function senderKey(auth: InputAuth, secret: string): string {
+  switch (auth) {
+    case 'standard_webhooks':
+      return `${SECRET_PREFIX}${keyBytes(secret).toString('base64')}`;
+    case 'bearer':
+    case 'url':
+      return keyBytes(secret).toString('base64url');
+  }
 }
 
 export function tokenMatches(token: string | undefined, secrets: readonly string[]): boolean {
@@ -29,7 +32,7 @@ export function tokenMatches(token: string | undefined, secrets: readonly string
   const presented = sha256(token);
   let matched = false;
   for (const secret of secrets) {
-    if (timingSafeEqual(presented, sha256(keyForms(secret).token))) matched = true;
+    if (timingSafeEqual(presented, sha256(senderKey('url', secret)))) matched = true;
   }
   return matched;
 }
@@ -77,6 +80,6 @@ function keyBytes(secret: string): Buffer {
   // Node reads base64 and base64url alike, so a key stored in either decodes the same.
   const key = Buffer.from(encoded, 'base64');
   // HMAC accepts an empty key, so an unreadable secret is rejected here.
-  if (key.length === 0) throw new Error('Input secret holds no key material');
+  if (key.length === 0) throw new Error('Input signing secret holds no key material');
   return key;
 }

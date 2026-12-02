@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from 'vitest';
-import { keyForms } from '../../incoming/authenticate.js';
+import { senderKey } from '../../incoming/authenticate.js';
 import type { ConnectionStatus } from '../../incoming/inputs.js';
 import type { Input, InputAuth } from '../../incoming/types.js';
 import { expectDefined } from '../../test-support/assertions.js';
@@ -50,13 +50,13 @@ describe('the button under an approved routine', () => {
 });
 
 describe('the Settings window', () => {
-  const { token } = keyForms(KEY);
+  const token = senderKey('url', KEY);
 
   it('shows a signed input its callback URL and a masked signing secret', () => {
     const shown = text(settingsView({ input: INPUT, callback: CALLBACK, status: QUIET }));
 
     expect(shown).toContain(`\`${CALLBACK.url}\``);
-    expect(shown).toMatch(/\*Signing secret\*\\n`whsec_•+`/);
+    expect(shown).toMatch(/\*Signing secret\*\\n`•+`/);
     expect(shown).toContain('input_show_key');
     expect(shown).not.toContain(KEY);
   });

@@ -19,7 +19,7 @@ vi.mock('../../system/shutdown.js', () => ({ getIsShuttingDown: vi.fn() }));
 
 import { logger } from '../../system/logger.js';
 import { getIsShuttingDown } from '../../system/shutdown.js';
-import { keyForms } from '../authenticate.js';
+import { senderKey } from '../authenticate.js';
 import { createInput, deleteInput, rotateKey } from '../inputs.js';
 import { lastRefusedDelivery } from '../refusals.js';
 import { mountIncomingReceiver } from '../receiver.js';
@@ -70,7 +70,7 @@ function signedSender(filter?: PointerCheck[]): Promise<Sender> {
 /** A sender that presents the key as a token, which is what its `secret` holds. */
 async function tokenSender(auth: 'bearer' | 'url'): Promise<Sender> {
   const { input, secret } = await createInput({ store, secrets }, { auth });
-  return { input, secret: keyForms(secret).token };
+  return { input, secret: senderKey(auth, secret) };
 }
 const bearerSender = () => tokenSender('bearer');
 const urlSender = () => tokenSender('url');
@@ -501,7 +501,7 @@ describe('a rejected delivery starts no work', () => {
     const bearer = await bearerSender();
     const timestamp = nowSeconds();
 
-    const toSigned = await post(`${signed.input.id}/${keyForms(signed.secret).token}`, EVENT, {
+    const toSigned = await post(`${signed.input.id}/${senderKey('url', signed.secret)}`, EVENT, {
       'webhook-id': 'msg_1',
       'webhook-timestamp': String(timestamp),
       'webhook-signature': sign(signed.secret, 'msg_1', timestamp, EVENT),

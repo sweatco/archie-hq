@@ -16,9 +16,12 @@ import type { IncomingConsumer, Input } from './types.js';
 const require = createRequire(import.meta.url);
 const express = require('express') as typeof import('express');
 
-export const INCOMING_ROUTE = '/webhooks/incoming/:inputId';
-/** The same callback with the input's key as its last segment, for a sender that takes only a URL. */
-const INCOMING_ROUTE_WITH_KEY = `${INCOMING_ROUTE}/:token`;
+const INCOMING_ROUTE = '/webhooks/incoming/:inputId';
+/** A sender that takes only a URL posts to its callback with the input's key as the last segment. */
+export function keyedCallback(callback: string, token: string): string {
+  return `${callback}/${token}`;
+}
+export const INCOMING_ROUTES = [INCOMING_ROUTE, keyedCallback(INCOMING_ROUTE, ':token')];
 export const MAX_BODY_BYTES = 1024 * 1024;
 
 /** Where a sender posts to an input: the full URL when the deployment's public URL is configured, else the path alone. */
@@ -68,7 +71,7 @@ export function mountIncomingReceiver(app: Application, services: ReceiverServic
     limit: services.maxBodyBytes ?? MAX_BODY_BYTES,
   });
 
-  app.post([INCOMING_ROUTE, INCOMING_ROUTE_WITH_KEY], async (req: Request, res: Response) => {
+  app.post(INCOMING_ROUTES, async (req: Request, res: Response) => {
     let reply: Reply;
     try {
       reply = await receiveDelivery(req, res, services, parseRawJson);
@@ -96,11 +99,7 @@ async function receiveDelivery(
   const secrets = await readSecrets(services.secrets, input);
 
   // A key in the URL or the header is checked before the body is read; a signature needs the body first.
-  const urlToken: unknown = req.params.token;
-  const keyInUrl = typeof urlToken === 'string' && tokenMatches(urlToken, secrets);
-  if (input.auth === 'url' ? !keyInUrl : urlToken !== undefined) return unauthorized(input);
-  if (input.auth === 'bearer' && !bearerTokenMatches(req.get('authorization'), secrets))
-    return unauthorized(input);
+  if (!showsKeyWhereTaken(input, req, secrets)) return unauthorized(input);
 
   const read = await readBody(parseRawJson, req, res);
   if (!read.ok) return read.reply;
@@ -138,6 +137,18 @@ async function receiveDelivery(
     matchConsumers(services.consumers, input, event),
   );
   return replyTo(input, result);
+}
+
+function showsKeyWhereTaken(input: Input, req: Request, secrets: readonly string[]): boolean {
+  const urlToken: unknown = req.params.token;
+  switch (input.auth) {
+    case 'url':
+      return typeof urlToken === 'string' && tokenMatches(urlToken, secrets);
+    case 'bearer':
+      return urlToken === undefined && bearerTokenMatches(req.get('authorization'), secrets);
+    case 'standard_webhooks':
+      return urlToken === undefined;
+  }
 }
 
 async function readSecrets(vault: InputSecrets, input: Input): Promise<string[]> {

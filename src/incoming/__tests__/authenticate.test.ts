@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /** The Standard Webhooks specification's published test vector proves interoperability with real senders. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { bearerTokenMatches, keyForms, signatureMatches, tokenMatches } from '../authenticate.js';
+import { bearerTokenMatches, senderKey, signatureMatches, tokenMatches } from '../authenticate.js';
 
 describe('signatureMatches', () => {
   const secret = 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw';
@@ -109,13 +109,15 @@ describe('bearerTokenMatches', () => {
 describe('one key in its two spellings', () => {
   const stored = 'whsec_+/8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0=';
   const token = '-_8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0';
+  const spelled = (secret: string) =>
+    (['url', 'bearer', 'standard_webhooks'] as const).map((auth) => senderKey(auth, secret));
 
   it('gives the token for a URL or a header and the secret a sender signs with', () => {
-    expect(keyForms(stored)).toEqual({ token, signingSecret: stored });
+    expect(spelled(stored)).toEqual([token, token, stored]);
   });
 
   it('reads a key stored as a bare token, as bearer inputs once kept it', () => {
-    expect(keyForms(token)).toEqual({ token, signingSecret: stored });
+    expect(spelled(token)).toEqual([token, token, stored]);
     expect(tokenMatches(token, [token])).toBe(true);
   });
 

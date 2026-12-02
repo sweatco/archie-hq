@@ -2,7 +2,7 @@
 import { statSync } from 'node:fs';
 import { reservedTaskId, startedUnrecorded } from '../system/routine-handoff.js';
 import type { Trigger } from '../types/trigger.js';
-import { keyForms } from './authenticate.js';
+import { senderKey } from './authenticate.js';
 import {
   createInput,
   deleteInput,
@@ -11,9 +11,10 @@ import {
   rotateKey,
   type InputServices,
 } from './inputs.js';
-import { inputCallback } from './receiver.js';
+import { inputCallback, keyedCallback } from './receiver.js';
 import {
   INPUT_AUTH_WORD,
+  inputAuthSchema,
   inputFilterSchema,
   type Input,
   type InputActor,
@@ -60,11 +61,9 @@ Environment:
   ARCHIE_INCOMING_EVENTS   on, or the daemon does not mount the route
 `;
 
-const AUTH_BY_FLAG = new Map<string, InputAuth>([
-  ['signed', 'standard_webhooks'],
-  ['bearer', 'bearer'],
-  ['url', 'url'],
-]);
+const AUTH_BY_FLAG = new Map<string, InputAuth>(
+  inputAuthSchema.options.map((auth) => [INPUT_AUTH_WORD[auth], auth]),
+);
 const COMMANDS: readonly string[] = [
   'create',
   'list',
@@ -154,23 +153,22 @@ async function create(
   printKey(input, secret, print);
 }
 
-/** `key` is the last segment of the URL, for an input whose sender takes only a URL. */
-function callbackLine(inputId: string, key = ''): string {
+function callbackLine(inputId: string, token?: string): string {
   const callback = inputCallback(inputId);
+  const keyed = (address: string) => (token ? keyedCallback(address, token) : address);
   return 'url' in callback
-    ? `Callback URL:  ${callback.url}${key}`
-    : `Callback path: ${callback.path}${key}  (set ARCHIE_PUBLIC_URL to print the full URL)`;
+    ? `Callback URL:  ${keyed(callback.url)}`
+    : `Callback path: ${keyed(callback.path)}  (set ARCHIE_PUBLIC_URL to print the full URL)`;
 }
 
-/** The key in the form the input's sender presents it. */
 function printKey(input: Input, secret: string, print: (line: string) => void): void {
-  const { token, signingSecret } = keyForms(secret);
+  const key = senderKey(input.auth, secret);
   if (input.auth === 'url') {
-    print(callbackLine(input.id, `/${token}`));
+    print(callbackLine(input.id, key));
     print('The URL holds the key and is shown this once. Store it with the sender now.');
     return;
   }
-  print(`Secret:        ${input.auth === 'bearer' ? token : signingSecret}`);
+  print(`Secret:        ${key}`);
   print('The secret is shown this once. Store it with the sender now.');
 }
 

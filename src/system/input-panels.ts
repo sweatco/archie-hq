@@ -2,8 +2,9 @@
 /** What Slack shows of inputs: the panel that lists them, the Settings button, and the window it opens for an owner. */
 import type { ActionsBlock, KnownBlock, ModalView, SectionBlock } from '@slack/web-api';
 import { z } from 'zod';
-import { keyForms, SECRET_PREFIX } from '../incoming/authenticate.js';
+import { senderKey } from '../incoming/authenticate.js';
 import type { ConnectionStatus } from '../incoming/inputs.js';
+import { keyedCallback } from '../incoming/receiver.js';
 import { inputAuthSchema, type Input, type InputAuth } from '../incoming/types.js';
 import { routineDestination, type InputListing } from './input-inventory.js';
 import { plain } from './routine-review.js';
@@ -199,50 +200,56 @@ function connectionMenu(input: Input): ActionsBlock {
   };
 }
 
+function senderValues(
+  auth: InputAuth,
+  address: string,
+  key: string,
+): { address?: string; label?: string; holdsKey: string; reveal: string; warning?: string } {
+  switch (auth) {
+    case 'url':
+      return { holdsKey: keyedCallback(address, key), reveal: 'Show URL', warning: URL_WARNING };
+    case 'bearer':
+      return {
+        address,
+        label: '*Header*',
+        holdsKey: `Authorization: Bearer ${key}`,
+        reveal: 'Show key',
+      };
+    case 'standard_webhooks':
+      return { address, label: '*Signing secret*', holdsKey: key, reveal: 'Show key' };
+  }
+}
+
 /** What the sender needs, with the key masked until the owner asks for it. */
 function connectionBlocks(panel: SettingsPanel): KnownBlock[] {
   const { input, callback } = panel;
-  const address = 'url' in callback ? callback.url : callback.path;
-  const { token, signingSecret } = panel.key
-    ? keyForms(panel.key)
-    : { token: MASKED, signingSecret: `${SECRET_PREFIX}${MASKED}` };
+  const sender = senderValues(
+    input.auth,
+    'url' in callback ? callback.url : callback.path,
+    panel.key ? senderKey(input.auth, panel.key) : MASKED,
+  );
   // Slack shows the backticks themselves when text follows the closing one, so a mask sits inside its code span.
   const code = (value: string) => `\`${value}\``;
-  const keyed = (value: string) => (!panel.key && panel.keyNotice ? panel.keyNotice : code(value));
-  const withReveal = (text: string): SectionBlock => ({
+  const shown = !panel.key && panel.keyNotice ? panel.keyNotice : code(sender.holdsKey);
+  const keySection: SectionBlock = {
     type: 'section',
-    text: markdown(text),
-    ...(panel.key
-      ? {}
-      : {
-          accessory: {
-            type: 'button',
-            text: plainText(input.auth === 'url' ? 'Show URL' : 'Show key'),
-            action_id: INPUT_ACTIONS.showKey,
-            value: input.id,
-          },
-        }),
-  });
-  const notes = [
-    ...(input.auth === 'url' ? [URL_WARNING] : []),
-    ...(panel.note ? [panel.note] : []),
-  ];
+    text: markdown(sender.label ? `${sender.label}\n${shown}` : shown),
+  };
+  if (!panel.key)
+    keySection.accessory = {
+      type: 'button',
+      text: plainText(sender.reveal),
+      action_id: INPUT_ACTIONS.showKey,
+      value: input.id,
+    };
+  const notes = [sender.warning, panel.note].filter((note) => note !== undefined);
 
-  return [
-    ...(input.auth === 'url'
-      ? [withReveal(keyed(`${address}/${token}`))]
-      : [
-          { type: 'section' as const, text: markdown(code(address)) },
-          withReveal(
-            input.auth === 'bearer'
-              ? `*Header*\n${keyed(`Authorization: Bearer ${token}`)}`
-              : `*Signing secret*\n${keyed(signingSecret)}`,
-          ),
-        ]),
-    ...(notes.length > 0
-      ? [{ type: 'context' as const, elements: notes.map((note) => markdown(note)) }]
-      : []),
-  ];
+  const blocks: KnownBlock[] = [];
+  if (sender.address) blocks.push({ type: 'section', text: markdown(code(sender.address)) });
+  blocks.push(keySection);
+  if (notes.length > 0)
+    blocks.push({ type: 'context', elements: notes.map((note) => markdown(note)) });
+  return blocks;
 }
 
 const routinesLeft = (count: number) => (count > 0 ? ' Its routine receives nothing more.' : '');
