@@ -73,9 +73,9 @@ describe('the Settings window', () => {
   });
 
   it.each<[InputAuth, string, string]>([
-    ['standard_webhooks', 'A signed webhook', `*Signing secret*\\n\`${KEY}\``],
-    ['bearer', 'A URL and a header', `*Header*\\n\`Authorization: Bearer ${token}\``],
-    ['url', 'A URL only', `\`${CALLBACK.url}/${token}\``],
+    ['standard_webhooks', 'Signed Webhook', `*Signing secret*\\n\`${KEY}\``],
+    ['bearer', 'URL & Header', `*Header*\\n\`Authorization: Bearer ${token}\``],
+    ['url', 'URL', `\`${CALLBACK.url}/${token}\``],
   ])('shows a %s input its key the way its sender presents it', (auth, label, value) => {
     const view = settingsView({
       input: { ...INPUT, auth },

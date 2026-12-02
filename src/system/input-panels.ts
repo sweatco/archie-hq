@@ -166,9 +166,9 @@ export interface SettingsPanel {
 const WINDOW_TITLE = plainText('Input settings');
 
 const CONNECTION_LABEL: Record<InputAuth, string> = {
-  standard_webhooks: 'A signed webhook',
-  bearer: 'A URL and a header',
-  url: 'A URL only',
+  standard_webhooks: 'Signed Webhook',
+  bearer: 'URL & Header',
+  url: 'URL',
 };
 const URL_WARNING = 'Anyone who has this URL can send events.';
 const MASKED = '••••••••••••••••';
