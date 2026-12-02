@@ -41,6 +41,7 @@ Secrets are injected via the container's environment file plus the mounted
 - `ARCHIE_SECRETS_DIR` — overrides the secrets directory (defaults to `/app/secrets` in container)
 - `ARCHIE_PUBLIC_URL` — public HTTPS URL for OAuth provider redirects (`${url}/oauth/callback`) and incoming event callback URLs
 - `ARCHIE_INCOMING_EVENTS` — `on` mounts the public webhook receiver `POST /webhooks/incoming/:inputId` and requires `ARCHIE_SECRETS_KEY` (defaults to `off`). See [Incoming Events](../architecture/incoming-events.md)
+- `ARCHIE_TRIGGERS_DAILY_RUN_CAP` — the most runs that triggers may start in a UTC day, across schedules, messages and events. Unset means no cap; anything but a whole number of 1 or more stops the boot
 - `CLAUDE_PATH` — absolute path to the Claude Code `cli.js` (set to `/usr/local/bin/claude` in container)
 - `PORT` — HTTP port (defaults to `3000`)
 

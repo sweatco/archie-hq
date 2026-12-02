@@ -10,7 +10,7 @@
  * The seams are mocked at module level, but `Task` deliberately is not fully replaced — only its static factory is. One describe below drives the REAL `Task.append` through `fireTrigger`, because "the redaction policy applies to a triggered task too" is a claim about the real ingestion path and a fake `append` spy cannot support it.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { SlackThread, TaskMetadata } from '../../types/task.js';
 import type { AgentDef } from '../../types/agent.js';
 import type { Trigger } from '../../types/trigger.js';
@@ -107,7 +107,7 @@ vi.mock('../logger.js', () => ({
   },
 }));
 
-import { fireTrigger } from '../trigger-scheduler.js';
+import { dailyFireCount, fireTrigger } from '../trigger-scheduler.js';
 import { Task } from '../../tasks/task.js';
 import { expectDefined } from '../../test-support/assertions.js';
 
@@ -538,6 +538,34 @@ describe('a schedule fire homes its task in the bound channel', () => {
     expect(taskCreateMock).not.toHaveBeenCalled();
     expect(ensureChannelCanvasMock).not.toHaveBeenCalled();
     expect(ensureChannelPinsMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('the daily run cap', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('is off unless the variable sets one', async () => {
+    const before = dailyFireCount();
+    for (let fire = 0; fire < 201; fire++)
+      await fireTrigger(makeTrigger(), { kind: 'schedule' }, () => Task.create());
+
+    expect(dailyFireCount() - before).toBe(201);
+    expect(postSlackMessageMock).not.toHaveBeenCalled();
+  });
+
+  it('drops a schedule fire past the cap and tells its creator', async () => {
+    await fireTrigger(makeTrigger(), { kind: 'schedule' }, () => Task.create());
+    vi.stubEnv('ARCHIE_TRIGGERS_DAILY_RUN_CAP', String(dailyFireCount()));
+    taskCreateMock.mockClear();
+
+    await fireTrigger(makeTrigger(), { kind: 'schedule' }, () => Task.create());
+
+    expect(taskCreateMock).not.toHaveBeenCalled();
+    const [notice] = expectDefined(postSlackMessageMock.mock.calls[0]) as [
+      { channel: string; text: string },
+    ];
+    expect(notice.channel).toBe('U_DEV');
+    expect(notice.text).toContain('daily limit of automated runs');
   });
 });
 

@@ -41,8 +41,14 @@ import { formatConversationLabel } from '../connectors/slack/channel-ids.js';
 
 /** Recurring schedule triggers must fire no more often than once per hour. */
 export const MIN_RECURRING_INTERVAL_MS = 60 * 60_000;
-/** Per-account cap on fired runs per calendar day (runaway-loop backstop). */
-const DAILY_FIRE_CAP = 200;
+/** The most runs triggers may start in a UTC day, from ARCHIE_TRIGGERS_DAILY_RUN_CAP. Null when unset: no cap. */
+export function dailyRunCap(): number | null {
+  const raw = (process.env.ARCHIE_TRIGGERS_DAILY_RUN_CAP ?? '').trim();
+  if (!raw) return null;
+  if (!/^[1-9]\d*$/.test(raw))
+    throw new Error('ARCHIE_TRIGGERS_DAILY_RUN_CAP must be a whole number of 1 or more');
+  return Number(raw);
+}
 /** Caps on concurrently-enabled triggers. */
 export const MAX_TRIGGERS_PER_USER = 20;
 export const MAX_TRIGGERS_PER_CHANNEL = 20;
@@ -68,7 +74,8 @@ function withinDailyCap(): boolean {
     fireDay = today;
     fireCount = 0;
   }
-  if (fireCount >= DAILY_FIRE_CAP) return false;
+  const cap = dailyRunCap();
+  if (cap !== null && fireCount >= cap) return false;
   fireCount++;
   return true;
 }
@@ -436,7 +443,7 @@ export async function fireTrigger(
   if (!withinDailyCap()) {
     logger.warn(
       'trigger-scheduler',
-      `Daily fire cap (${DAILY_FIRE_CAP}) reached — dropping trigger ${trigger.id}`,
+      `Daily fire cap (${dailyRunCap()}) reached — dropping trigger ${trigger.id}`,
     );
     await notifyCreator(
       trigger,
@@ -624,7 +631,7 @@ export async function fireEvent(routine: Trigger, fire: EventFire): Promise<Fire
     if (!withinDailyCap()) {
       logger.warn(
         'trigger-scheduler',
-        `Daily fire cap (${DAILY_FIRE_CAP}) reached — skipping an event for trigger ${routine.id}`,
+        `Daily fire cap (${dailyRunCap()}) reached — skipping an event for trigger ${routine.id}`,
       );
       return skipped('daily_cap');
     }

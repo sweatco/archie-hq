@@ -244,7 +244,7 @@ These are starting defaults, named constants in `receiver.ts`, `store.ts` and `d
 | Attempts per handoff | 5, each limited to 5 minutes |
 | Unfinished handoff | Failed after 7 days |
 | Settled receipt | Removed after 30 days |
-| Runs started by triggers | 200 a day, shared by schedules, messages and events; counted in memory |
+| Runs started by triggers | No limit, unless `ARCHIE_TRIGGERS_DAILY_RUN_CAP` sets one a day, shared by schedules, messages and events; counted in memory |
 
 ## Not built yet
 

@@ -627,7 +627,8 @@ describe('work that may no longer run is skipped with its reason', () => {
       save: vi.fn(async () => {}),
       sendMessage: vi.fn(async () => {}),
     };
-    while (dailyFireCount() < 200)
+    vi.stubEnv('ARCHIE_TRIGGERS_DAILY_RUN_CAP', '3');
+    while (dailyFireCount() < 3)
       await fireTrigger(scheduled, { kind: 'schedule' }, () => Promise.resolve(stubTask as never));
 
     await dispatch();
