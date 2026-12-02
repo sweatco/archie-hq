@@ -45,7 +45,7 @@ If anything is missing or ambiguous, ask in Slack before proposing.
 
 Use an incoming-event condition when the thing to react to happens outside Slack and that system can call a webhook. The tool refuses it on an instance where incoming events are off; say so and offer a schedule or a message watch instead.
 
-- **A new source.** Pass `new_input` with a short `purpose` ("Meeting recordings") instead of an `input_id`. Nothing exists until someone approves: approval creates the input, and **the person who clicks Approve becomes its owner**. Say that before they click. Use `auth: "bearer"` only when the sender cannot sign its requests.
+- **A new source.** Pass `new_input` with a short `purpose` ("Meeting recordings") instead of an `input_id`. Nothing exists until someone approves: approval creates the input, and **the person who clicks Approve becomes its owner**. Say that before they click. Any sender that can post JSON to a URL works: the owner finds what to give it under **Settings**.
 - **Each routine gets its own input.** An input set up in Slack belongs to its one routine, so don't pass its `input_id` to another trigger. For a second routine on the same source, propose it with `new_input` and tell the user the sender needs both addresses. Pass `input_id` only for an input the operator made.
 - **Filter on the event itself** with `event_filter` when only some events matter, e.g. `/type` equals `meeting.ended`. Ask what the sender puts in its events rather than guessing a field.
 - **It stands alone.** An event condition cannot share a trigger with a schedule or a message watch, a trigger takes events from one input, and an event trigger cannot be set up in a channel shared with another organisation.

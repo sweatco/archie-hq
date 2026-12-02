@@ -57,10 +57,7 @@ async function boot(consumers?: IncomingConsumer[]): Promise<string> {
 async function newInput(): Promise<{ id: string; secret: string }> {
   const store = openIncomingStore();
   try {
-    const { input, secret } = await createInput(
-      { store, secrets: incomingSecrets() },
-      { auth: 'standard_webhooks' },
-    );
+    const { input, secret } = await createInput({ store, secrets: incomingSecrets() }, {});
     return { id: input.id, secret };
   } finally {
     store.close();
@@ -74,7 +71,6 @@ function addWaitingHandoff(): void {
     {
       id: 'inp-1',
       state: 'enabled',
-      auth: 'bearer',
       secretRefs: [],
       filter: [],
       routines: [],
@@ -88,6 +84,7 @@ function addWaitingHandoff(): void {
     {
       inputId: 'inp-1',
       binding: 'generic',
+      auth: 'bearer',
       eventKey: null,
       digest: 'unused',
       body: Buffer.from(EVENT),

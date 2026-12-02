@@ -36,6 +36,7 @@ vi.mock('../../connectors/slack/client.js', async (importOriginal) => {
 });
 
 import { setInputServices } from '../../incoming/access.js';
+import { keyForms } from '../../incoming/authenticate.js';
 import { createInput, deleteInput } from '../../incoming/inputs.js';
 import { noteRefusedDelivery } from '../../incoming/refusals.js';
 import { vaultInputSecrets, type InputSecrets } from '../../incoming/secrets.js';
@@ -101,6 +102,34 @@ function clickWindow(
 
 const shown = (call: unknown) => JSON.stringify(call);
 
+/** True when the value holds the key in either spelling. */
+function showsKey(call: unknown, key = secret): boolean {
+  const { token, signingSecret } = keyForms(key);
+  return shown(call).includes(token) || shown(call).includes(signingSecret);
+}
+
+/** A choice in the menu of the Settings window. */
+function chooseConnection(
+  option: string,
+  userId: string,
+  metadata: object = { from: PANEL },
+): Promise<void> {
+  const handler = actions.get('input_choose_connection');
+  if (!handler) throw new Error('input_choose_connection was never registered');
+  return handler({
+    ack: vi.fn().mockResolvedValue(undefined),
+    action: {
+      action_id: 'input_choose_connection',
+      block_id: input.id,
+      selected_option: { value: option },
+    },
+    body: {
+      user: { id: userId },
+      view: { id: 'V0SETTINGS', hash: 'h1', private_metadata: JSON.stringify(metadata) },
+    },
+  });
+}
+
 beforeEach(async () => {
   vi.clearAllMocks();
   vi.stubEnv('ARCHIE_SECRETS_KEY', randomBytes(32).toString('base64'));
@@ -122,7 +151,7 @@ beforeEach(async () => {
   setInputServices({ store, secrets });
   ({ input, secret } = await createInput(
     { store, secrets },
-    { auth: 'standard_webhooks', owner: 'U0DANA', purpose: 'Meetings' },
+    { owner: 'U0DANA', purpose: 'Meetings' },
   ));
 });
 afterEach(() => {
@@ -142,7 +171,7 @@ describe('Settings', () => {
     expect(shown(opened.view)).toContain(
       `https://archie.example.test/webhooks/incoming/${input.id}`,
     );
-    expect(shown(opened.view)).not.toContain(secret);
+    expect(showsKey(opened.view)).toBe(false);
     expect(slack.postEphemeral).not.toHaveBeenCalled();
   });
 
@@ -152,7 +181,7 @@ describe('Settings', () => {
 
     const [opened] = slack.open.mock.calls[0] as [{ view: { private_metadata: string } }];
     const [redrawn] = slack.update.mock.calls[0] as [{ view: { private_metadata: string } }];
-    expect(JSON.parse(opened.view.private_metadata)).toEqual({ from: PANEL });
+    expect(JSON.parse(opened.view.private_metadata)).toEqual({ from: PANEL, connection: 'url' });
     expect(redrawn.view.private_metadata).toBe(opened.view.private_metadata);
   });
 
@@ -194,7 +223,7 @@ describe('Settings', () => {
   });
 
   it('leaves an operator-made input to the operator', async () => {
-    const { input: operators } = await createInput({ store, secrets }, { auth: 'bearer' });
+    const { input: operators } = await createInput({ store, secrets }, {});
 
     await clickCard('input_settings', operators.id, 'U0DANA');
 
@@ -223,7 +252,9 @@ describe('Show key', () => {
       { view_id: string; hash: string; view: unknown },
     ];
     expect(updated).toMatchObject({ view_id: 'V0SETTINGS', hash: 'h1' });
-    expect(shown(updated.view)).toContain(secret);
+    expect(shown(updated.view)).toContain(
+      `https://archie.example.test/webhooks/incoming/${input.id}/${keyForms(secret).token}`,
+    );
   });
 
   it('keeps the key from an owner who is no longer a member of the workspace', async () => {
@@ -231,7 +262,7 @@ describe('Show key', () => {
 
     await clickWindow('input_show_key', input.id, 'U0DANA');
 
-    expect(shown(slack.update.mock.calls)).not.toContain(secret);
+    expect(showsKey(slack.update.mock.calls)).toBe(false);
     expect(shown(slack.update.mock.calls)).toContain('can be shown only to the owner');
   });
 
@@ -245,8 +276,64 @@ describe('Show key', () => {
   it('never puts the key in a log line', async () => {
     await clickWindow('input_show_key', input.id, 'U0DANA');
 
-    expect(shown(vi.mocked(logger.system).mock.calls)).not.toContain(secret);
+    expect(showsKey(vi.mocked(logger.system).mock.calls)).toBe(false);
     expect(shown(vi.mocked(logger.system).mock.calls)).toContain('showed its key to its owner');
+  });
+});
+
+describe('the connect menu', () => {
+  const routine = [{ kind: 'routine', consumerId: 'trg-20261124-0900-notes1', snapshot: '{}' }];
+  const delivery = () => ({
+    inputId: input.id,
+    binding: 'generic',
+    eventKey: null,
+    digest: 'd1',
+    body: Buffer.from('{}'),
+    receivedAt: Date.now(),
+  });
+
+  it('opens on the way the last delivery used and marks it as in use', async () => {
+    store.receive({ ...delivery(), auth: 'signature' }, routine);
+
+    await clickCard('input_settings', input.id, 'U0DANA');
+
+    const [opened] = slack.open.mock.calls[0] as [{ view: { private_metadata: string } }];
+    expect(JSON.parse(opened.view.private_metadata)).toMatchObject({ connection: 'signature' });
+    expect(shown(opened.view)).toContain('A signed webhook · in use');
+    expect(shown(opened.view)).toContain('*Signing secret*');
+  });
+
+  it('shows what another way needs, masked, and leaves the input as it was', async () => {
+    const before = store.input(input.id);
+
+    await chooseConnection('bearer', 'U0DANA');
+
+    const [updated] = slack.update.mock.calls[0] as [{ view: { private_metadata: string } }];
+    expect(JSON.parse(updated.view.private_metadata)).toEqual({
+      from: PANEL,
+      connection: 'bearer',
+    });
+    expect(shown(updated.view)).toContain('*Header*');
+    expect(showsKey(updated.view)).toBe(false);
+    expect(store.input(input.id)).toEqual(before);
+  });
+
+  it.each([
+    ['bearer', (key: string) => `Authorization: Bearer ${keyForms(key).token}`],
+    ['signature', (key: string) => keyForms(key).signingSecret],
+  ])('keeps the %s choice through Show key and shows the key that way', async (choice, value) => {
+    await clickWindow('input_show_key', input.id, 'U0DANA', { from: PANEL, connection: choice });
+
+    const [updated] = slack.update.mock.calls[0] as [{ view: { private_metadata: string } }];
+    expect(JSON.parse(updated.view.private_metadata)).toMatchObject({ connection: choice });
+    expect(shown(updated.view)).toContain(value(secret));
+  });
+
+  it('answers a choice from anyone else, or one it never offered, with nothing', async () => {
+    await chooseConnection('bearer', 'U0EVE');
+    await chooseConnection('basic', 'U0DANA');
+
+    expect(slack.update).not.toHaveBeenCalled();
   });
 });
 
@@ -297,14 +384,15 @@ describe('Rotate key', () => {
 
     const [next] = store.input(input.id)?.secretRefs ?? [];
     const fresh = await secrets.read(next ?? '');
+    if (!fresh) throw new Error('Expected a new key');
     expect(fresh).not.toBe(secret);
     const [updated] = slack.update.mock.calls[0] as [{ view: unknown }];
-    expect(shown(updated.view)).toContain(fresh);
-    expect(shown(updated.view)).not.toContain(secret);
+    expect(shown(updated.view)).toContain(`/${input.id}/${keyForms(fresh).token}`);
+    expect(showsKey(updated.view)).toBe(false);
     expect(shown(vi.mocked(logger.system).mock.calls)).toContain(
       'had its key rotated by its owner',
     );
-    expect(shown(vi.mocked(logger.system).mock.calls)).not.toContain(fresh);
+    expect(showsKey(vi.mocked(logger.system).mock.calls, fresh)).toBe(false);
     expect(slack.updateMessage).not.toHaveBeenCalled();
   });
 
@@ -314,7 +402,7 @@ describe('Rotate key', () => {
     await clickWindow('input_rotate_key', input.id, 'U0DANA');
 
     expect(await secrets.read(input.secretRefs[0] ?? '')).toBe(secret);
-    expect(shown(slack.update.mock.calls)).not.toContain('whsec_');
+    expect(showsKey(slack.update.mock.calls)).toBe(false);
   });
 });
 
@@ -344,7 +432,7 @@ describe('a window that outlived its input', () => {
 
     const [updated] = slack.update.mock.calls[0] as [{ view: unknown }];
     expect(shown(updated.view)).toContain('This input no longer exists.');
-    expect(shown(updated.view)).not.toContain('whsec_');
+    expect(showsKey(updated.view)).toBe(false);
     expect(shown(updated.view)).not.toContain('action_id');
     expect(store.input(input.id)?.state).toBe('deleted');
   });
@@ -418,7 +506,7 @@ describe('Delete', () => {
   });
 
   it('leaves an operator-made input to the operator', async () => {
-    const { input: operators } = await createInput({ store, secrets }, { auth: 'bearer' });
+    const { input: operators } = await createInput({ store, secrets }, {});
 
     await clickWindow('input_delete', operators.id, 'U0DANA');
 

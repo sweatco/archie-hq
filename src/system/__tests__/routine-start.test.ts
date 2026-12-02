@@ -126,6 +126,7 @@ function deliver(eventKey = 'msg_1'): string {
     {
       inputId: INPUT_ID,
       binding: 'generic',
+      auth: 'bearer',
       eventKey,
       digest: createHash('sha256').update(EVENT).digest('hex'),
       body: Buffer.from(EVENT),
@@ -206,7 +207,6 @@ beforeEach(() => {
       {
         id,
         state: 'enabled',
-        auth: 'bearer',
         secretRefs: [],
         filter: [],
         routines: [],

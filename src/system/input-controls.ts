@@ -3,7 +3,13 @@
  * The Slack controls of an input: the Settings window and what its owner does in it.
  * Every click is checked against the input as it is now. A button is drawn for everyone in the conversation, so being able to click one grants nothing.
  */
-import type { App, BlockAction, ButtonAction, SlackActionMiddlewareArgs } from '@slack/bolt';
+import type {
+  App,
+  BlockAction,
+  ButtonAction,
+  SlackActionMiddlewareArgs,
+  StaticSelectAction,
+} from '@slack/bolt';
 import {
   fetchMessage,
   getSlackClient,
@@ -22,13 +28,15 @@ import {
   type InputServices,
 } from '../incoming/inputs.js';
 import { inputCallback } from '../incoming/receiver.js';
-import type { Input } from '../incoming/types.js';
+import type { DeliveryAuth, Input } from '../incoming/types.js';
 import {
+  chosenConnection,
   deletedNotice,
   INPUT_ACTIONS,
   settingsNoticeView,
   settingsOrigin,
   settingsView,
+  shownConnection,
   withInputDeleted,
   withInputState,
   type SettingsOrigin,
@@ -36,6 +44,7 @@ import {
 import { logger } from './logger.js';
 
 type ButtonClick = SlackActionMiddlewareArgs<BlockAction<ButtonAction>>;
+type MenuChoice = SlackActionMiddlewareArgs<BlockAction<StaticSelectAction>>;
 
 /** The input, when this person owns it; otherwise what to tell them. */
 function ownedInput(
@@ -61,7 +70,7 @@ async function isMember(userId: string): Promise<boolean> {
 }
 
 /** Tells the person who clicked, and nobody else, in the thread the card is in. */
-async function tell(body: ButtonClick['body'], text: string): Promise<void> {
+async function tell(body: BlockAction, text: string): Promise<void> {
   const thread: unknown = body.message?.thread_ts;
   if (body.channel?.id)
     await postEphemeral(
@@ -142,22 +151,37 @@ async function openSettings({ body, action }: ButtonClick): Promise<void> {
   });
 }
 
-/** Redraws the Settings window in place: with the key when the owner asked for it, masked again otherwise. */
+interface WindowClick {
+  userId: string;
+  inputId: string;
+  view: ViewClick | undefined;
+}
+
+const buttonClick = ({ body, action }: ButtonClick): WindowClick => ({
+  userId: body.user.id,
+  inputId: action.value ?? '',
+  view: body.view,
+});
+
+/**
+ * Redraws the Settings window in place: with the key when the owner asked for it, masked again otherwise.
+ * `connection` is the way of connecting the owner just chose; without it the window keeps the one it shows.
+ */
 async function redrawSettings(
-  { body, action }: ButtonClick,
+  { userId, inputId, view }: WindowClick,
   show: 'key' | 'status',
+  connection?: DeliveryAuth,
 ): Promise<void> {
-  const view = body.view;
   if (!view) return;
-  const owned = ownedInput(body.user.id, action.value ?? '');
+  const owned = ownedInput(userId, inputId);
   if ('refusal' in owned) return owned.gone ? showNotice(view, owned.refusal) : undefined;
   const { services, input } = owned;
 
   let key: string | undefined;
   let keyNotice: string | undefined;
   if (show === 'key') {
-    const reveal = (await isMember(body.user.id))
-      ? await revealKey(services, { kind: 'slack_user', userId: body.user.id }, input.id)
+    const reveal = (await isMember(userId))
+      ? await revealKey(services, { kind: 'slack_user', userId }, input.id)
       : null;
     if (reveal?.status === 'revealed') {
       key = reveal.secret;
@@ -176,11 +200,23 @@ async function redrawSettings(
       input,
       callback: inputCallback(input.id),
       status: await connectionStatus(services, input),
+      connection: connection ?? shownConnection(view.private_metadata),
       key,
       keyNotice,
       from: settingsOrigin(view.private_metadata),
     }),
   });
+}
+
+/** Shows what the sender needs for another way of connecting. The input itself is not changed. */
+async function showConnection({ body, action }: MenuChoice): Promise<void> {
+  const connection = chosenConnection(action.selected_option.value);
+  if (!connection) return;
+  await redrawSettings(
+    { userId: body.user.id, inputId: action.block_id, view: body.view },
+    'status',
+    connection,
+  );
 }
 
 async function pauseFromSettings(args: ButtonClick, paused: boolean): Promise<void> {
@@ -205,6 +241,7 @@ async function pauseFromSettings(args: ButtonClick, paused: boolean): Promise<vo
       input,
       callback: inputCallback(input.id),
       status: await connectionStatus(services, input),
+      connection: shownConnection(view.private_metadata),
       from: settingsOrigin(view.private_metadata),
     }),
   });
@@ -237,6 +274,7 @@ async function rotateFromSettings(args: ButtonClick): Promise<void> {
       input,
       callback: inputCallback(input.id),
       status: await connectionStatus(services, input),
+      connection: shownConnection(view.private_metadata),
       key: rotation.secret,
       from: settingsOrigin(view.private_metadata),
     }),
@@ -274,7 +312,10 @@ async function deleteFromSettings(args: ButtonClick): Promise<void> {
 }
 
 /** Logs a failed control and says so to the person who clicked: in the window it was clicked in, or under its card. */
-function reportFailure({ action, body }: ButtonClick): (error: unknown) => Promise<void> {
+function reportFailure({
+  action,
+  body,
+}: ButtonClick | MenuChoice): (error: unknown) => Promise<void> {
   return async (error) => {
     logger.error('incoming', `Input control ${action.action_id} failed`, error);
     const said = 'That could not be done. Please try again.';
@@ -284,7 +325,7 @@ function reportFailure({ action, body }: ButtonClick): (error: unknown) => Promi
   };
 }
 
-/** Registers the buttons. Mounted beside the other approval handlers. */
+/** Registers the buttons and the menu. Mounted beside the other approval handlers. */
 export function registerInputControlHandlers(boltApp: Pick<App, 'action'>): void {
   const onClick = (actionId: string, handle: (args: ButtonClick) => Promise<void>) => {
     boltApp.action<BlockAction<ButtonAction>>(actionId, async (args) => {
@@ -293,10 +334,14 @@ export function registerInputControlHandlers(boltApp: Pick<App, 'action'>): void
     });
   };
   onClick(INPUT_ACTIONS.settings, openSettings);
-  onClick(INPUT_ACTIONS.showKey, (args) => redrawSettings(args, 'key'));
-  onClick(INPUT_ACTIONS.checkConnection, (args) => redrawSettings(args, 'status'));
+  onClick(INPUT_ACTIONS.showKey, (args) => redrawSettings(buttonClick(args), 'key'));
+  onClick(INPUT_ACTIONS.checkConnection, (args) => redrawSettings(buttonClick(args), 'status'));
   onClick(INPUT_ACTIONS.pause, (args) => pauseFromSettings(args, true));
   onClick(INPUT_ACTIONS.resume, (args) => pauseFromSettings(args, false));
   onClick(INPUT_ACTIONS.rotateKey, rotateFromSettings);
   onClick(INPUT_ACTIONS.delete, deleteFromSettings);
+  boltApp.action<BlockAction<StaticSelectAction>>(INPUT_ACTIONS.chooseConnection, async (args) => {
+    await args.ack();
+    await showConnection(args).catch(reportFailure(args));
+  });
 }

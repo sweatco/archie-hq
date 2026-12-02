@@ -292,7 +292,6 @@ describe('an input that already belongs to a routine', () => {
       {
         id: INPUT_ID,
         state: 'enabled',
-        auth: 'standard_webhooks',
         secretRefs: ['sec-1'],
         filter: [],
         routines: [TRIGGER_ID],

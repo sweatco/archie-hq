@@ -41,7 +41,6 @@ function input(id: string, over: Partial<Input> = {}): Input {
   return {
     id,
     state: 'enabled',
-    auth: 'standard_webhooks',
     secretRefs: ['sec-1'],
     filter: [],
     routines: [],
@@ -106,6 +105,7 @@ function deliver(receivedAt: number, consumers: MatchedConsumer[], inputId = MEE
     {
       inputId,
       binding: 'generic',
+      auth: 'bearer',
       eventKey: `msg_${deliveries}`,
       digest: `d${deliveries}`,
       body: Buffer.from('{}'),
@@ -141,7 +141,7 @@ beforeEach(() => {
   ]);
   store.insertInput(input(MEETINGS, { routines: [NOTES] }), at(8));
   store.insertInput(input(LEADS_INPUT, { routines: [LEADS], purpose: 'Lead forms' }), at(8));
-  store.insertInput(input(NO_ROUTINE, { purpose: 'Deploys', auth: 'bearer' }), at(8));
+  store.insertInput(input(NO_ROUTINE, { purpose: 'Deploys' }), at(8));
   store.insertInput(input(OPERATOR_MADE, { owner: null, purpose: '' }), at(8));
 });
 
@@ -157,11 +157,11 @@ describe('the inventory', () => {
     expect(await listFrom(DANA_DM)).toBe(
       [
         'Inputs visible here (3):',
-        `• [${MEETINGS}] “Meeting recordings” — enabled, signed, owned by <@U0DANA>; last delivery 2026-11-24 09:00 UTC`,
+        `• [${MEETINGS}] “Meeting recordings” — enabled, owned by <@U0DANA>; last delivery 2026-11-24 09:00 UTC`,
         `    routine [${NOTES}] (enabled) “Meeting notes” — delivers to #notes`,
-        `• [${LEADS_INPUT}] “Lead forms” — enabled, signed, owned by <@U0DANA>; no delivery on record`,
+        `• [${LEADS_INPUT}] “Lead forms” — enabled, owned by <@U0DANA>; no delivery on record`,
         `    routine [${LEADS}] (paused) “Lead alerts” — delivers to #leads`,
-        `• [${NO_ROUTINE}] “Deploys” — enabled, bearer, owned by <@U0DANA>; no delivery on record`,
+        `• [${NO_ROUTINE}] “Deploys” — enabled, owned by <@U0DANA>; no delivery on record`,
         '    nothing takes its events yet',
       ].join('\n'),
     );
@@ -198,7 +198,7 @@ describe('the inventory', () => {
 
     expect(listed).toContain('Inputs visible here (4):');
     expect(listed).toContain(
-      `• [${OPERATOR_MADE}] (no purpose set) — enabled, signed, managed by the operator; no delivery on record\n    nothing takes its events yet`,
+      `• [${OPERATOR_MADE}] (no purpose set) — enabled, managed by the operator; no delivery on record\n    nothing takes its events yet`,
     );
   });
 

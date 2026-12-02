@@ -64,7 +64,7 @@ it.each([
 
     expect(refused.status).toBe(1);
     expect(refused.stderr).toMatch(message);
-    expect(refused.stdout).not.toContain('Secret:');
+    expect(refused.stdout).not.toContain('whsec_');
     expect(existsSync(join(root, 'workdir'))).toBe(false);
     expect(existsSync(join(root, 'secrets'))).toBe(false);
   },

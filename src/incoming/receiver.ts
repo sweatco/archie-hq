@@ -6,7 +6,12 @@ import type { Application, NextFunction, Request, Response } from 'express';
 
 import { logger } from '../system/logger.js';
 import { getIsShuttingDown } from '../system/shutdown.js';
-import { bearerTokenMatches, signatureMatches } from './authenticate.js';
+import {
+  bearerTokenMatches,
+  signatureMatches,
+  tokenMatches,
+  type SignatureHeaders,
+} from './authenticate.js';
 import { passesFilter } from './filter.js';
 import { noteRefusedDelivery } from './refusals.js';
 import type { InputSecrets } from './secrets.js';
@@ -17,6 +22,8 @@ const require = createRequire(import.meta.url);
 const express = require('express') as typeof import('express');
 
 export const INCOMING_ROUTE = '/webhooks/incoming/:inputId';
+/** The same callback with the input's key as its last segment, for a sender that takes only a URL. */
+const INCOMING_ROUTE_WITH_KEY = `${INCOMING_ROUTE}/:token`;
 export const MAX_BODY_BYTES = 1024 * 1024;
 
 /** Where a sender posts to an input: the full URL when the deployment's public URL is configured, else the path alone. */
@@ -66,7 +73,7 @@ export function mountIncomingReceiver(app: Application, services: ReceiverServic
     limit: services.maxBodyBytes ?? MAX_BODY_BYTES,
   });
 
-  app.post(INCOMING_ROUTE, async (req: Request, res: Response) => {
+  app.post([INCOMING_ROUTE, INCOMING_ROUTE_WITH_KEY], async (req: Request, res: Response) => {
     let reply: Reply;
     try {
       reply = await receiveDelivery(req, res, services, parseRawJson);
@@ -93,27 +100,20 @@ async function receiveDelivery(
   if (input.state === 'deleted') return rejected(410, 'input_deleted');
   const secrets = await readSecrets(services.secrets, input);
 
-  // A bearer token is checked before the body is read; a signature needs the body first.
-  if (input.auth === 'bearer' && !bearerTokenMatches(req.get('authorization'), secrets))
-    return unauthorized(input);
+  const proof = keyProof(req, secrets);
+  if (!proof) return unauthorized(input);
 
   const read = await readBody(parseRawJson, req, res);
   if (!read.ok) return read.reply;
 
-  if (input.auth === 'standard_webhooks') {
-    const headers = {
-      'webhook-id': req.get('webhook-id') ?? '',
-      'webhook-timestamp': req.get('webhook-timestamp') ?? '',
-      'webhook-signature': req.get('webhook-signature') ?? '',
-    };
-    if (!signatureMatches(read.body, headers, secrets)) return unauthorized(input);
-  }
+  if (proof.auth === 'signature' && !signatureMatches(read.body, proof.headers, secrets))
+    return unauthorized(input);
 
   const text = decodeUtf8(read.body);
   if (text === null) return rejected(400, 'invalid_encoding');
   const event = parseJsonObject(text);
   if (!event) return rejected(400, 'invalid_json');
-  const eventKey = req.get(input.auth === 'standard_webhooks' ? 'webhook-id' : 'idempotency-key');
+  const eventKey = req.get(proof.auth === 'signature' ? 'webhook-id' : 'idempotency-key');
   if (eventKey !== undefined && !/^[\x20-\x7e]{1,255}$/.test(eventKey))
     return rejected(400, 'invalid_event_key');
 
@@ -126,6 +126,7 @@ async function receiveDelivery(
       inputId: input.id,
       binding: GENERIC_BINDING,
       eventKey: eventKey ?? null,
+      auth: proof.auth,
       digest: createHash('sha256').update(read.body).digest('hex'),
       body: read.body,
       receivedAt: Date.now(),
@@ -133,6 +134,26 @@ async function receiveDelivery(
     matchConsumers(services.consumers, input, event),
   );
   return replyTo(input, result);
+}
+
+type KeyProof = { auth: 'url' | 'bearer' } | { auth: 'signature'; headers: SignatureHeaders };
+
+/** How the request shows the input's key. A token is settled here, before the body is read; a signature waits for the body. */
+function keyProof(req: Request, secrets: readonly string[]): KeyProof | null {
+  const urlToken: unknown = req.params.token;
+  if (typeof urlToken === 'string' && tokenMatches(urlToken, secrets)) return { auth: 'url' };
+  if (bearerTokenMatches(req.get('authorization'), secrets)) return { auth: 'bearer' };
+
+  const signature = req.get('webhook-signature');
+  if (signature === undefined) return null;
+  return {
+    auth: 'signature',
+    headers: {
+      'webhook-id': req.get('webhook-id') ?? '',
+      'webhook-timestamp': req.get('webhook-timestamp') ?? '',
+      'webhook-signature': signature,
+    },
+  };
 }
 
 async function readSecrets(vault: InputSecrets, input: Input): Promise<string[]> {

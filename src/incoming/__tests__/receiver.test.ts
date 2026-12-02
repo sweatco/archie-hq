@@ -19,6 +19,7 @@ vi.mock('../../system/shutdown.js', () => ({ getIsShuttingDown: vi.fn() }));
 
 import { logger } from '../../system/logger.js';
 import { getIsShuttingDown } from '../../system/shutdown.js';
+import { keyForms } from '../authenticate.js';
 import { createInput, deleteInput, rotateKey } from '../inputs.js';
 import { lastRefusedDelivery } from '../refusals.js';
 import { mountIncomingReceiver } from '../receiver.js';
@@ -62,12 +63,12 @@ function consumer(kind: 'routine' | 'proactivity'): IncomingConsumer {
   };
 }
 
-function signedSender(filter?: PointerCheck[]): Promise<Sender> {
-  return createInput({ store, secrets }, { auth: 'standard_webhooks', filter });
+function newSender(filter?: PointerCheck[]): Promise<Sender> {
+  return createInput({ store, secrets }, { filter });
 }
 
-function bearerSender(): Promise<Sender> {
-  return createInput({ store, secrets }, { auth: 'bearer' });
+function otherKey(): string {
+  return `whsec_${randomBytes(32).toString('base64')}`;
 }
 
 function nowSeconds(): number {
@@ -80,12 +81,13 @@ function sign(secret: string, id: string, timestamp: number, body: string | Buff
   return `v1,${mac.digest('base64')}`;
 }
 
+/** `callback` is what follows `/webhooks/incoming/`: the input id, or the id and the key. */
 function post(
-  inputId: string,
+  callback: string,
   body: string | Buffer | undefined,
   headers: Record<string, string>,
 ): Promise<Response> {
-  return fetch(`${baseUrl}/webhooks/incoming/${inputId}`, {
+  return fetch(`${baseUrl}/webhooks/incoming/${callback}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
     body: typeof body === 'string' ? body : body && new Uint8Array(body),
@@ -112,7 +114,18 @@ function deliverBearer(
   body: string | undefined,
   headers: Record<string, string> = {},
 ): Promise<Response> {
-  return post(sender.input.id, body, { authorization: `Bearer ${sender.secret}`, ...headers });
+  return post(sender.input.id, body, {
+    authorization: `Bearer ${keyForms(sender.secret).token}`,
+    ...headers,
+  });
+}
+
+function deliverByUrl(
+  sender: Sender,
+  body: string,
+  headers: Record<string, string> = {},
+): Promise<Response> {
+  return post(`${sender.input.id}/${keyForms(sender.secret).token}`, body, headers);
 }
 
 /** Sends a hand-written HTTP request, for cases beyond what `fetch` produces. */
@@ -201,7 +214,7 @@ afterEach(async () => {
 
 describe('an authenticated delivery', () => {
   it('is answered 202 only after its receipt, payload and handoff are committed', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
 
     const response = await deliverSigned(sender, EVENT, 'msg_a');
 
@@ -217,6 +230,7 @@ describe('an authenticated delivery', () => {
       inputId: sender.input.id,
       inputRevision: 1,
       binding: 'generic',
+      auth: 'signature',
       eventKey: 'msg_a',
       digest: createHash('sha256').update(EVENT).digest('hex'),
       outcome: 'open',
@@ -240,7 +254,7 @@ describe('an authenticated delivery', () => {
   });
 
   it('is accepted with a bearer token', async () => {
-    const sender = await bearerSender();
+    const sender = await newSender();
 
     const response = await deliverBearer(sender, EVENT);
 
@@ -248,8 +262,43 @@ describe('an authenticated delivery', () => {
     expect(inbox().payloads).toHaveLength(1);
   });
 
+  it('is accepted with the key in the callback URL and nothing else', async () => {
+    const sender = await newSender();
+
+    const response = await deliverByUrl(sender, EVENT);
+
+    expect(response.status).toBe(202);
+    expect(inbox().payloads).toHaveLength(1);
+  });
+
+  it('is accepted in each of the three ways by one input, which records the way', async () => {
+    const sender = await newSender();
+
+    const replies = [
+      await replyOf(await deliverByUrl(sender, EVENT)),
+      await replyOf(await deliverBearer(sender, EVENT)),
+      await replyOf(await deliverSigned(sender, EVENT)),
+    ];
+
+    expect(replies.map((reply) => store.receipt(reply.receipt_id ?? '')?.auth)).toEqual([
+      'url',
+      'bearer',
+      'signature',
+    ]);
+  });
+
+  it('is accepted by its signature beside a token that does not match', async () => {
+    const sender = await newSender();
+
+    const response = await deliverSigned(sender, EVENT, 'msg_1', {
+      authorization: `Bearer ${keyForms(otherKey()).token}`,
+    });
+
+    expect(response.status).toBe(202);
+  });
+
   it('is accepted with a leading byte-order mark and stored exactly as received', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     const marked = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(EVENT)]);
 
     const response = await deliverSigned(sender, marked);
@@ -259,7 +308,7 @@ describe('an authenticated delivery', () => {
   });
 
   it('is judged exactly as parsed, including a `__proto__` key', async () => {
-    const sender = await signedSender([{ pointer: '/__proto__/kind', op: 'equals', value: 'x' }]);
+    const sender = await newSender([{ pointer: '/__proto__/kind', op: 'equals', value: 'x' }]);
 
     const response = await deliverSigned(sender, '{"__proto__":{"kind":"x"}}');
 
@@ -267,7 +316,7 @@ describe('an authenticated delivery', () => {
   });
 
   it('needs the new key from the first delivery after a rotation', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     const rotation = await rotateKey({ store, secrets }, { kind: 'operator' }, sender.input.id);
     if (!rotation) throw new Error('expected the rotation to succeed');
 
@@ -279,7 +328,7 @@ describe('an authenticated delivery', () => {
   });
 
   it('gets one handoff per matching consumer and a single payload', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     matched = {
       routine: [ROUTINE, { consumerId: 'trg-2', snapshot: '{"prompt":"file a ticket"}' }],
       proactivity: [{ consumerId: 'proactivity', snapshot: '{}' }],
@@ -331,8 +380,7 @@ describe('a rejected delivery starts no work', () => {
       name: 'a signature made with another secret',
       status: 401,
       error: 'unauthorized',
-      send: (signed) =>
-        deliverSigned({ ...signed, secret: `whsec_${randomBytes(32).toString('base64')}` }, EVENT),
+      send: (signed) => deliverSigned({ ...signed, secret: otherKey() }, EVENT),
     },
     {
       name: 'a signed timestamp older than the tolerance',
@@ -355,7 +403,7 @@ describe('a rejected delivery starts no work', () => {
         }),
     },
     {
-      name: 'a signed input called without signature headers',
+      name: 'a request that shows no key',
       status: 401,
       error: 'unauthorized',
       send: (signed) => post(signed.input.id, EVENT, {}),
@@ -364,13 +412,19 @@ describe('a rejected delivery starts no work', () => {
       name: 'a wrong bearer token',
       status: 401,
       error: 'unauthorized',
-      send: (_signed, bearer) => deliverBearer({ ...bearer, secret: 'not-the-token' }, EVENT),
+      send: (_signed, bearer) => deliverBearer({ ...bearer, secret: otherKey() }, EVENT),
     },
     {
-      name: 'a bearer input called without Authorization',
+      name: 'a wrong key in the callback URL',
       status: 401,
       error: 'unauthorized',
-      send: (_signed, bearer) => post(bearer.input.id, EVENT, {}),
+      send: (signed) => deliverByUrl({ ...signed, secret: otherKey() }, EVENT),
+    },
+    {
+      name: 'the key of another input in the callback URL',
+      status: 401,
+      error: 'unauthorized',
+      send: (signed, bearer) => deliverByUrl({ ...signed, secret: bearer.secret }, EVENT),
     },
     {
       name: 'correctly signed malformed JSON',
@@ -429,7 +483,7 @@ describe('a rejected delivery starts no work', () => {
       name: 'a wrong bearer token on an oversized body',
       status: 401,
       error: 'unauthorized',
-      send: (_signed, bearer) => deliverBearer({ ...bearer, secret: 'not-the-token' }, oversized),
+      send: (_signed, bearer) => deliverBearer({ ...bearer, secret: otherKey() }, oversized),
     },
     {
       name: 'an unknown input',
@@ -441,8 +495,8 @@ describe('a rejected delivery starts no work', () => {
   ];
 
   it.each(cases)('$name → $status $error', async ({ status, error, send }) => {
-    const signed = await signedSender();
-    const bearer = await bearerSender();
+    const signed = await newSender();
+    const bearer = await newSender();
     const before = inbox();
 
     const response = await send(signed, bearer);
@@ -456,7 +510,7 @@ describe('a rejected delivery starts no work', () => {
   });
 
   it('answers 410 for a deleted input and removes its secret', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     await deleteInput({ store, secrets }, sender.input.id);
 
     const response = await deliverSigned(sender, EVENT);
@@ -467,7 +521,7 @@ describe('a rejected delivery starts no work', () => {
   });
 
   it('answers 410 when the input is deleted while the request is in flight', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     whileMatching = () => {
       store.markInputDeleted(sender.input.id);
     };
@@ -480,7 +534,7 @@ describe('a rejected delivery starts no work', () => {
   });
 
   it('answers 503 when an enabled input has no readable secret', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     for (const file of readdirSync(secretsDir)) rmSync(join(secretsDir, file));
 
     const response = await deliverSigned(sender, EVENT);
@@ -491,7 +545,7 @@ describe('a rejected delivery starts no work', () => {
   });
 
   it('answers 503 while shutting down', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     vi.mocked(getIsShuttingDown).mockReturnValue(true);
 
     const response = await deliverSigned(sender, EVENT);
@@ -501,7 +555,7 @@ describe('a rejected delivery starts no work', () => {
   });
 
   it('answers 503 when shutdown begins while the body is arriving', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     vi.mocked(getIsShuttingDown).mockReturnValueOnce(false).mockReturnValue(true);
 
     const response = await deliverSigned(sender, EVENT);
@@ -511,7 +565,7 @@ describe('a rejected delivery starts no work', () => {
   });
 
   it('answers 503 and rolls back every row when the receipt cannot be committed', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     // The duplicate handoff fails a constraint after the receipt, payload and first handoff are written.
     matched = { routine: [ROUTINE, ROUTINE], proactivity: [] };
 
@@ -527,12 +581,12 @@ describe('a rejected delivery starts no work', () => {
   });
 
   it('answers 400 when a request carries no body at all', async () => {
-    const bearer = await bearerSender();
+    const bearer = await newSender();
 
     const response = await rawRequest([
       `POST /webhooks/incoming/${bearer.input.id} HTTP/1.1`,
       'Host: localhost',
-      `Authorization: Bearer ${bearer.secret}`,
+      `Authorization: Bearer ${keyForms(bearer.secret).token}`,
       'Content-Type: application/json',
       'Connection: close',
     ]);
@@ -557,7 +611,7 @@ it('answers a malformed input id in JSON, with no stack', async () => {
 
 describe('a retry with the same event key', () => {
   it('returns the original receipt and writes nothing', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     const first = await replyOf(await deliverSigned(sender, EVENT, 'msg_a'));
     const before = inbox();
 
@@ -569,7 +623,7 @@ describe('a retry with the same event key', () => {
   });
 
   it('returns the original receipt even when the inbox is full', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     const large = JSON.stringify({ type: 'meeting.ended', pad: 'x'.repeat(3000) });
     const first = await replyOf(await deliverSigned(sender, large, 'msg_a'));
 
@@ -587,17 +641,17 @@ describe('a retry with the same event key', () => {
 
   it('counts waiting bodies across the workspace, not only per input', async () => {
     const large = JSON.stringify({ type: 'meeting.ended', pad: 'x'.repeat(2900) });
-    expect((await deliverSigned(await signedSender(), large)).status).toBe(202);
-    expect((await deliverSigned(await signedSender(), large)).status).toBe(202);
+    expect((await deliverSigned(await newSender(), large)).status).toBe(202);
+    expect((await deliverSigned(await newSender(), large)).status).toBe(202);
 
-    const refused = await deliverSigned(await signedSender(), large);
+    const refused = await deliverSigned(await newSender(), large);
 
     expect(refused.status).toBe(429);
     expect(inbox().receipts).toHaveLength(2);
   });
 
   it('reports changed content as a conflict that stays visible on the receipt', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     const first = await replyOf(await deliverSigned(sender, EVENT, 'msg_a'));
 
     const changed = await deliverSigned(sender, JSON.stringify({ type: 'other' }), 'msg_a');
@@ -618,7 +672,7 @@ describe('a retry with the same event key', () => {
   });
 
   it('deduplicates bearer deliveries that carry an Idempotency-Key', async () => {
-    const sender = await bearerSender();
+    const sender = await newSender();
     const first = await replyOf(await deliverBearer(sender, EVENT, { 'idempotency-key': 'k-1' }));
 
     const retry = await deliverBearer(sender, EVENT, { 'idempotency-key': 'k-1' });
@@ -628,11 +682,14 @@ describe('a retry with the same event key', () => {
     expect(inbox().receipts).toMatchObject([{ event_key: 'k-1' }]);
   });
 
-  it('treats bearer deliveries without a key as separate events', async () => {
-    const sender = await bearerSender();
+  it.each([
+    ['a bearer token', deliverBearer],
+    ['the callback URL', deliverByUrl],
+  ])('treats deliveries by %s without a key as separate events', async (_way, deliver) => {
+    const sender = await newSender();
 
-    const first = await deliverBearer(sender, EVENT);
-    const second = await deliverBearer(sender, EVENT);
+    const first = await deliver(sender, EVENT);
+    const second = await deliver(sender, EVENT);
 
     expect([first.status, second.status]).toEqual([202, 202]);
     const { receipts, payloads } = inbox();
@@ -641,7 +698,7 @@ describe('a retry with the same event key', () => {
   });
 
   it('never matches a sender-supplied key against an unkeyed receipt', async () => {
-    const sender = await bearerSender();
+    const sender = await newSender();
     const unkeyed = await replyOf(await deliverBearer(sender, EVENT));
 
     const keyed = await deliverBearer(sender, JSON.stringify({ type: 'other' }), {
@@ -655,9 +712,7 @@ describe('a retry with the same event key', () => {
 
 describe('an ignored delivery retains no body', () => {
   it('records an event the input filter excludes', async () => {
-    const sender = await signedSender([
-      { pointer: '/type', op: 'equals', value: 'incident.opened' },
-    ]);
+    const sender = await newSender([{ pointer: '/type', op: 'equals', value: 'incident.opened' }]);
 
     const response = await deliverSigned(sender, EVENT);
 
@@ -670,7 +725,7 @@ describe('an ignored delivery retains no body', () => {
   });
 
   it('records an event no consumer matches', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     matched = { routine: [], proactivity: [] };
 
     const response = await deliverSigned(sender, EVENT);
@@ -681,7 +736,7 @@ describe('an ignored delivery retains no body', () => {
   });
 
   it('records a delivery to a paused input, still authenticates it, and resumes with the next event', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     store.pauseInput(sender.input.id);
 
     const forged = await deliverSigned(sender, EVENT, 'msg_a', { 'webhook-signature': 'v1,AAAA' });
@@ -713,7 +768,7 @@ describe('an ignored delivery retains no body', () => {
 
 describe('a retry of an ignored event', () => {
   it('is accepted under the same receipt once the input is resumed', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     store.pauseInput(sender.input.id);
     const ignored = await replyOf(await deliverSigned(sender, EVENT, 'msg_a'));
     const ignoredAt = inbox().receipts[0]?.received_at;
@@ -738,7 +793,7 @@ describe('a retry of an ignored event', () => {
   });
 
   it('is accepted once a consumer wants it', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     matched = { routine: [], proactivity: [] };
     const ignored = await replyOf(await deliverSigned(sender, EVENT, 'msg_a'));
     matched = { routine: [ROUTINE], proactivity: [] };
@@ -751,7 +806,7 @@ describe('a retry of an ignored event', () => {
   });
 
   it('stays a conflict when its content changed', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     store.pauseInput(sender.input.id);
     await deliverSigned(sender, EVENT, 'msg_a');
     store.resumeInput(sender.input.id);
@@ -767,7 +822,7 @@ describe('a retry of an ignored event', () => {
   });
 
   it('is refused while the inbox is full and stays ignored', async () => {
-    const sender = await signedSender();
+    const sender = await newSender();
     const large = JSON.stringify({ type: 'meeting.ended', pad: 'x'.repeat(3000) });
     store.pauseInput(sender.input.id);
     await deliverSigned(sender, large, 'msg_a');
@@ -785,33 +840,32 @@ describe('a retry of an ignored event', () => {
 });
 
 it('keeps secrets and bodies out of the log on accepted, rejected and conflicting deliveries', async () => {
-  const signed = await signedSender();
-  const bearer = await bearerSender();
+  const signed = await newSender();
+  const bearer = await newSender();
 
   await deliverSigned(signed, EVENT, 'msg_a');
   await deliverSigned(signed, JSON.stringify({ type: 'other', note: MARKER }), 'msg_a');
   await deliverSigned(signed, `${MARKER} {"type":`, 'msg_b');
   await deliverSigned(signed, EVENT, 'msg_c', { 'webhook-signature': 'v1,AAAA' });
   await deliverBearer(bearer, EVENT);
-  await deliverBearer({ ...bearer, secret: `${bearer.secret}x` }, EVENT);
+  await deliverBearer({ ...bearer, secret: otherKey() }, EVENT);
+  await deliverByUrl(bearer, EVENT);
+  await deliverByUrl({ ...bearer, input: signed.input }, EVENT);
 
   const logged = loggedText();
   expect(logged).toContain(signed.input.id);
   expect(logged).not.toContain(MARKER);
   expect(logged).not.toContain(signed.secret);
   expect(logged).not.toContain(signed.secret.replace(/^whsec_/, ''));
-  expect(logged).not.toContain(bearer.secret);
+  expect(logged).not.toContain(keyForms(bearer.secret).token);
 });
 
 it('notes when it refused a delivery, for the connection check', async () => {
-  const sender = await signedSender();
+  const sender = await newSender();
   expect(lastRefusedDelivery(sender.input.id)).toBeNull();
   const before = Date.now();
 
-  const response = await deliverSigned(
-    { ...sender, secret: `whsec_${randomBytes(32).toString('base64')}` },
-    EVENT,
-  );
+  const response = await deliverSigned({ ...sender, secret: otherKey() }, EVENT);
 
   expect(response.status).toBe(401);
   expect(lastRefusedDelivery(sender.input.id)).toBeGreaterThanOrEqual(before);

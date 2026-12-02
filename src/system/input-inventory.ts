@@ -93,7 +93,7 @@ export function routineDestination(routine: Trigger): string {
 
 function describeInput({ input, latest, routines }: InputListing): string {
   const lines = [
-    `• ${inputName(input)} — ${input.state}, ${input.auth === 'bearer' ? 'bearer' : 'signed'}, ${
+    `• ${inputName(input)} — ${input.state}, ${
       input.owner ? `owned by <@${input.owner}>` : 'managed by the operator'
     }; ${latest ? `last delivery ${utc(latest.receivedAt)}` : 'no delivery on record'}`,
   ];

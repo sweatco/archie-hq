@@ -15,7 +15,6 @@ const ENDED = { pointer: '/type', op: 'equals', value: 'meeting.ended' } as cons
 const NEW_INPUT: TriggerCondition = {
   type: 'new_input_event',
   purpose: 'Meeting recordings',
-  auth: 'standard_webhooks',
   filter: [ENDED],
 };
 
@@ -36,7 +35,6 @@ function proposal(over: Partial<Trigger> = {}): Trigger {
 const REVIEW: RoutineReview = {
   source: {
     label: 'New input “Meeting recordings”',
-    scheme: 'standard_webhooks',
     owner: { kind: 'approver' },
     inputFilter: [],
     routineFilter: [ENDED],
@@ -53,7 +51,6 @@ describe('routineDigest', () => {
     ['the destination', { binding: { type: 'channel', channel_id: 'C0ALL', channel_name: 'all' } }],
     ['the filter', { conditions: [{ ...NEW_INPUT, filter: [] }] }],
     ['the purpose', { conditions: [{ ...NEW_INPUT, purpose: 'Deploys' }] }],
-    ['the scheme', { conditions: [{ ...NEW_INPUT, auth: 'bearer' }] }],
     [
       'the input',
       { conditions: [{ type: 'incoming_event', input_id: 'inp-AAAAAAAAAAAAAAAAAAAAAA' }] },
@@ -102,7 +99,7 @@ describe('the review card', () => {
   it('shows the source, the owner, the filter, the audience and the instructions', () => {
     const shown = text(buildRoutineReviewBlocks(proposal(), REVIEW));
 
-    expect(shown).toContain('New input “Meeting recordings”, a signed webhook');
+    expect(shown).toContain('*Source*\\nNew input “Meeting recordings”"');
     expect(shown).toContain('whoever approves this');
     expect(shown).toContain('`/type` is \\"meeting.ended\\"');
     expect(shown).toContain('#notes, a private channel');

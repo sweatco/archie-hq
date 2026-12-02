@@ -45,7 +45,6 @@ it('creates the inbox in an empty database and reopens it with its inputs', () =
     {
       id: 'inp-1',
       state: 'enabled',
-      auth: 'bearer',
       secretRefs: ['sec-1'],
       filter: [],
       routines: [],
@@ -128,7 +127,6 @@ it('opens a version 1 inbox as the current version with its rows intact', () => 
   expect(store.input('inp-1')).toEqual({
     id: 'inp-1',
     state: 'enabled',
-    auth: 'bearer',
     secretRefs: ['sec-1'],
     filter: [],
     routines: [],
@@ -146,6 +144,29 @@ it('opens a version 1 inbox as the current version with its rows intact', () => 
   const db = new DatabaseSync(path, { readOnly: true });
   expect(db.prepare('SELECT reason FROM handoffs').all()).toEqual([{ reason: null }]);
   db.close();
+});
+
+it('keeps an older receipt without the way it was authenticated and records it from then on', () => {
+  prepare(VERSION_1);
+  const store = new IncomingStore(path);
+
+  expect(store.receipt('rcp-1')?.auth).toBeNull();
+  const received = store.receive(
+    {
+      inputId: 'inp-1',
+      binding: 'generic',
+      auth: 'url',
+      eventKey: null,
+      digest: 'd2',
+      body: Buffer.from('{}'),
+      receivedAt: 3000,
+    },
+    [],
+  );
+
+  if (!('receiptId' in received)) throw new Error(`Expected a receipt, got ${received.status}`);
+  expect(store.receipt(received.receiptId)?.auth).toBe('url');
+  store.close();
 });
 
 it('refuses a database written by a newer binary and leaves it untouched', () => {
@@ -167,6 +188,7 @@ it('refuses a delivery for an input that does not exist', () => {
   const delivery = {
     inputId: 'inp-missing',
     binding: 'generic',
+    auth: 'bearer' as const,
     eventKey: null,
     digest: 'unused',
     body: new Uint8Array(),
@@ -183,7 +205,6 @@ it('keeps a deleted input deleted', () => {
     {
       id: 'inp-1',
       state: 'enabled',
-      auth: 'bearer',
       secretRefs: ['sec-1'],
       filter: [],
       routines: [],

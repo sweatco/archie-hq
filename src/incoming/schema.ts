@@ -58,6 +58,10 @@ const MIGRATIONS: readonly string[] = [
     ALTER TABLE inputs ADD COLUMN owner TEXT;
     ALTER TABLE inputs ADD COLUMN purpose TEXT NOT NULL DEFAULT '';
   `,
+  `
+    ALTER TABLE inputs DROP COLUMN auth;
+    ALTER TABLE receipts ADD COLUMN auth TEXT CHECK(auth IN ('url','bearer','signature'));
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

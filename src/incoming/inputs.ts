@@ -7,7 +7,6 @@ import {
   inputFilterSchema,
   type Input,
   type InputActor,
-  type InputAuth,
   type PointerCheck,
   type Receipt,
 } from './types.js';
@@ -18,7 +17,6 @@ export interface InputServices {
 }
 
 export interface NewInput {
-  auth: InputAuth;
   filter?: PointerCheck[];
   owner?: string | null;
   purpose?: string;
@@ -36,11 +34,10 @@ export async function createInput(
   spec: NewInput,
 ): Promise<{ input: Input; secret: string }> {
   const filter = inputFilterSchema.parse(spec.filter ?? []);
-  const { ref, secret } = await services.secrets.create(spec.auth);
+  const { ref, secret } = await services.secrets.create();
   const input: Input = {
     id: newInputId(),
     state: 'enabled',
-    auth: spec.auth,
     secretRefs: [ref],
     filter,
     routines: spec.routine ? [spec.routine] : [],
@@ -180,7 +177,7 @@ export async function rotateKey(
   const input = managedInput(services.store, actor, inputId);
   if (!input) return null;
 
-  const { ref, secret } = await services.secrets.create(input.auth);
+  const { ref, secret } = await services.secrets.create();
   const change = services.store.replaceSecret(inputId, ref);
   if (!change || change.input.state === 'deleted') {
     await services.secrets.remove(ref);
@@ -202,7 +199,7 @@ export interface ConnectionStatus {
   keyReadable: boolean;
   /** The newest delivery that authenticated, recorded or not acted on. */
   lastReceipt:
-    | (Pick<Receipt, 'receivedAt' | 'outcome' | 'ignoredReason'> & {
+    | (Pick<Receipt, 'receivedAt' | 'outcome' | 'ignoredReason' | 'auth'> & {
         /** A routine took it. False for a delivery whose handoff was skipped, cancelled or failed. */
         started: boolean;
       })
@@ -223,6 +220,7 @@ export async function connectionStatus(
           receivedAt: newest.receivedAt,
           outcome: newest.outcome,
           ignoredReason: newest.ignoredReason,
+          auth: newest.auth,
           started: newest.handoffs.some((handoff) => handoff.state === 'accepted'),
         }
       : null,

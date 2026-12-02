@@ -2835,16 +2835,10 @@ const triggerConditionObject = z.object({
         .describe(
           'What the input is for, in a few plain words, e.g. "Meeting recordings". Shown on the review card.',
         ),
-      auth: z
-        .enum(['signed', 'bearer'])
-        .optional()
-        .describe(
-          '"signed" (default): the sender signs each delivery with Standard Webhooks headers. "bearer": the sender sends a token in the Authorization header, for senders that cannot sign.',
-        ),
     })
     .optional()
     .describe(
-      'Set up a new input for this trigger (incoming_event) instead of naming an existing one. Nothing is created until a person approves the proposal; that person becomes the owner of the input. Only on a proposal, never on an approved trigger.',
+      'Set up a new input for this trigger (incoming_event) instead of naming an existing one. Nothing is created until a person approves the proposal; that person becomes the owner of the input. It works with any sender that can post JSON to a URL: the owner finds what to give the sender under Settings. Only on a proposal, never on an approved trigger.',
     ),
   event_filter: z
     .array(
@@ -3030,7 +3024,6 @@ function buildConditions(
         conditions.push({
           type: 'new_input_event',
           purpose: purpose.data,
-          auth: c.new_input.auth === 'bearer' ? 'bearer' : 'standard_webhooks',
           ...eventFilter,
         });
       else if (c.input_id)
@@ -3330,7 +3323,7 @@ function detailCondition(c: TriggerCondition, index: number): string {
   }
   if (c.type === 'new_input_event') {
     return [
-      `${head}an event received by a new input “${c.purpose}” (${c.auth === 'bearer' ? 'bearer' : 'signed'}), created when the proposal is approved`,
+      `${head}an event received by a new input “${c.purpose}”, created when the proposal is approved`,
       c.filter?.length
         ? `       event_filter (every check must pass): ${JSON.stringify(c.filter)}`
         : '       event_filter: none — every event the input accepts',

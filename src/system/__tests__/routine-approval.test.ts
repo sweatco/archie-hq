@@ -100,7 +100,6 @@ const ENDED = { pointer: '/type', op: 'equals', value: 'meeting.ended' } as cons
 const NEW_INPUT: TriggerCondition = {
   type: 'new_input_event',
   purpose: 'Meeting recordings',
-  auth: 'standard_webhooks',
   filter: [ENDED],
 };
 
@@ -147,10 +146,7 @@ function approve(trigger: Trigger, approver: InputActor, card: Trigger = trigger
 }
 
 async function existingInput(owner: string | null) {
-  const { input } = await createInput(
-    { store, secrets },
-    { auth: 'bearer', owner, purpose: 'Deploys' },
-  );
+  const { input } = await createInput({ store, secrets }, { owner, purpose: 'Deploys' });
   return input;
 }
 
@@ -198,7 +194,6 @@ describe('a proposal that asks for a new input', () => {
     expect(input).toMatchObject({
       owner: 'U0DANA',
       purpose: 'Meeting recordings',
-      auth: 'standard_webhooks',
       state: 'enabled',
       routines: [trigger.id],
     });
@@ -337,7 +332,7 @@ describe('a card that no longer shows the proposal', () => {
     const card = await proposed([NEW_INPUT]);
     slack.duringLookup = () =>
       updatePendingTrigger(card.id, (pending) => {
-        pending.conditions = [{ ...NEW_INPUT, purpose: 'Deploys', auth: 'bearer' }];
+        pending.conditions = [{ ...NEW_INPUT, purpose: 'Deploys' }];
       });
 
     expect(refusal(await approve(card, DANA)).reason).toBe('stale_card');
@@ -346,7 +341,7 @@ describe('a card that no longer shows the proposal', () => {
     const approval = await approve(await stored(card), EVE);
 
     expect(approval.status).toBe('approved');
-    expect(inputs()).toMatchObject([{ owner: 'U0EVE', purpose: 'Deploys', auth: 'bearer' }]);
+    expect(inputs()).toMatchObject([{ owner: 'U0EVE', purpose: 'Deploys' }]);
   });
 });
 

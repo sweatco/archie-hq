@@ -2,7 +2,7 @@
 /** The review of an event routine: what its approval card shows, and the digest that ties a click to that card. */
 import { createHash } from 'node:crypto';
 import { describeCheck } from '../incoming/filter.js';
-import type { InputAuth, PointerCheck } from '../incoming/types.js';
+import type { PointerCheck } from '../incoming/types.js';
 import type { Trigger, TriggerCondition } from '../types/trigger.js';
 
 type EventCondition = Extract<TriggerCondition, { type: 'incoming_event' | 'new_input_event' }>;
@@ -24,7 +24,7 @@ export function routineDigest(trigger: Trigger): string {
     binding: [binding.type, binding.channel_id, binding.type === 'user' ? binding.user_id : ''],
     conditions: trigger.conditions.map((condition) => {
       if (condition.type === 'new_input_event')
-        return [condition.type, condition.purpose, condition.auth, condition.filter ?? []];
+        return [condition.type, condition.purpose, condition.filter ?? []];
       if (condition.type === 'incoming_event')
         return [condition.type, condition.input_id, condition.filter ?? []];
       return condition;
@@ -75,8 +75,6 @@ export type SourceOwner =
 /** The input a routine listens to, as its review names it. */
 export interface RoutineSource {
   label: string;
-  /** Null when the input could not be read. */
-  scheme: InputAuth | null;
   owner: SourceOwner;
   inputFilter: readonly PointerCheck[];
   routineFilter: readonly PointerCheck[];
@@ -104,16 +102,6 @@ function clipped(text: string): string {
 
 function field(title: string, value: string): { type: 'mrkdwn'; text: string } {
   return { type: 'mrkdwn', text: `*${title}*\n${clipped(value)}` };
-}
-
-const SCHEME_LABEL: Record<InputAuth, string> = {
-  standard_webhooks: 'signed webhook',
-  bearer: 'webhook with a bearer token',
-};
-
-function describeSource(source: RoutineSource): string {
-  const label = plain(source.label);
-  return source.scheme ? `${label}, a ${SCHEME_LABEL[source.scheme]}` : label;
 }
 
 function describeOwner(owner: SourceOwner): string {
@@ -163,7 +151,7 @@ export function buildRoutineReviewBlocks(trigger: Trigger, review: RoutineReview
       fields: [
         field('What', plain(trigger.summary?.trim() || '(no summary)')),
         field('Audience', plain(review.audience)),
-        field('Source', describeSource(source)),
+        field('Source', plain(source.label)),
         field('Owner', describeOwner(source.owner)),
         field('Filter', describeFilter(source)),
       ],
