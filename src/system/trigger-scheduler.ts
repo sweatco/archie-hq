@@ -17,13 +17,7 @@ import type { SlackThread } from '../types/task.js';
 import type { Trigger, TriggerBinding, TriggerCondition } from '../types/trigger.js';
 import { describeCheck } from '../incoming/filter.js';
 import type { PointerCheck } from '../incoming/types.js';
-import {
-  listTriggers,
-  saveTrigger,
-  deleteTrigger,
-  countActiveTriggers,
-  updateLiveTrigger,
-} from './trigger-store.js';
+import { listTriggers, saveTrigger, deleteTrigger, updateLiveTrigger } from './trigger-store.js';
 import { AGENT_PROMPTS } from '../agents/prompts.js';
 import { emitEvent } from './event-bus.js';
 import { logger } from './logger.js';
@@ -49,9 +43,6 @@ export function dailyRunCap(): number | null {
     throw new Error('ARCHIE_TRIGGERS_DAILY_RUN_CAP must be a whole number of 1 or more');
   return Number(raw);
 }
-/** Caps on concurrently-enabled triggers. */
-export const MAX_TRIGGERS_PER_USER = 20;
-export const MAX_TRIGGERS_PER_CHANNEL = 20;
 
 /** Global kill switch — set ARCHIE_TRIGGERS_ENABLED=false (or 0) to disable. */
 export function triggersEnabled(): boolean {
@@ -322,8 +313,7 @@ export function planTick(
 
 /**
  * Pure decision for how an `update_trigger` call should change a trigger's
- * enabled/paused state. Kept separate from the cap check (which is I/O) so the
- * intent rules are unit-testable.
+ * enabled/paused state, so the intent rules are unit-testable.
  *
  * - Explicit `status` wins.
  * - Otherwise, giving a *paused* trigger new conditions auto-resumes it — the
@@ -888,25 +878,7 @@ export function triggerWhere(trigger: Trigger): string {
   return formatConversationLabel(trigger.binding.channel_name);
 }
 
-// Caps count enabled triggers only, so they must be re-checked at approval, not just at proposal.
-export async function triggerCapExceeded(trigger: Trigger): Promise<boolean> {
-  const overChannel =
-    trigger.binding.type === 'channel' &&
-    (await countActiveTriggers(
-      (t) =>
-        t.binding.type === 'channel' &&
-        t.binding.channel_id === (trigger.binding as { channel_id: string }).channel_id,
-    )) >= MAX_TRIGGERS_PER_CHANNEL;
-  if (overChannel) return true;
-  return Boolean(
-    trigger.created_by &&
-    trigger.created_by !== 'unknown' &&
-    (await countActiveTriggers((t) => t.created_by === trigger.created_by)) >=
-      MAX_TRIGGERS_PER_USER,
-  );
-}
-
-// `notice` replaces the heading but keeps the buttons: a cap refusal is the one non-terminal outcome.
+// `notice` replaces the heading but keeps the buttons, for an approval that left the proposal pending.
 export function buildTriggerApprovalBlocks(trigger: Trigger, notice?: string): unknown[] {
   return [
     { type: 'section', text: { type: 'mrkdwn', text: notice ?? '*Set up this automation?*' } },

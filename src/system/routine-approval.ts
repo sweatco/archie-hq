@@ -28,8 +28,7 @@ export type RoutineRefusalReason =
   | 'input_gone'
   | 'input_taken'
   | 'several_inputs'
-  | 'destination'
-  | 'cap';
+  | 'destination';
 
 /** A refusal leaves the proposal pending. `not_pending` means it was approved or withdrawn meanwhile. */
 export type RoutineRefusal =
@@ -213,7 +212,5 @@ export function routineRefusalText(
       return 'This proposal takes events from more than one input, which a routine cannot do. Ask me to propose it again with one input.';
     case 'destination':
       return 'This routine can no longer deliver to its conversation, so it was not enabled.';
-    case 'cap':
-      return 'The active-trigger limit was reached. Remove or pause another automation, then approve again.';
   }
 }

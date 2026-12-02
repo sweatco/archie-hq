@@ -49,7 +49,6 @@ vi.mock('../../system/trigger-store.js', async (importActual) => {
   return {
     ...actual,
     saveTrigger: vi.fn().mockResolvedValue(undefined),
-    countActiveTriggers: vi.fn().mockResolvedValue(0),
   };
 });
 

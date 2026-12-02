@@ -12,14 +12,10 @@ vi.mock('../../system/trigger-store.js', () => ({
   loadTrigger: vi.fn(async () => state.trigger),
   enableProposedTrigger: state.enable,
   deleteTrigger: vi.fn(),
-  countActiveTriggers: vi.fn().mockResolvedValue(0),
 }));
 vi.mock('../../system/trigger-scheduler.js', () => ({
   indexTrigger: vi.fn(),
   announceTriggerChange: vi.fn(),
-  MAX_TRIGGERS_PER_USER: 20,
-  MAX_TRIGGERS_PER_CHANNEL: 20,
-  triggerCapExceeded: vi.fn().mockResolvedValue(false),
 }));
 vi.mock('../../agents/spawn.js', () => ({ spawnAgent: vi.fn() }));
 vi.mock('../persistence.js', async (importOriginal) => ({

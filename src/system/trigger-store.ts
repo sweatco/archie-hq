@@ -215,15 +215,6 @@ export async function withdrawPendingTrigger(id: string): Promise<PendingWithdra
 }
 
 /**
- * Count active (enabled) triggers, optionally filtered by a predicate.
- * Used to enforce per-user / per-channel caps at creation time.
- */
-export async function countActiveTriggers(predicate?: (t: Trigger) => boolean): Promise<number> {
-  const all = await listTriggers();
-  return all.filter((t) => t.status === 'enabled' && (!predicate || predicate(t))).length;
-}
-
-/**
  * Flip a proposed (`pending`) trigger to `enabled` and record the approver.
  * Returns the updated trigger, or null when it doesn't exist or isn't pending.
  * The caller is responsible for indexing it into the scheduler (which computes

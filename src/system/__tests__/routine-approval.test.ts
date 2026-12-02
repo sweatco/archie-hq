@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /**
  * Approving an event routine, against the real inbox file, vault and trigger store.
- * Slack is stubbed. The task is a stand-in with the fields the approval reads, as in trigger-approval-cap.test.ts.
+ * Slack is stubbed. The task is a stand-in with the fields the approval reads, as in trigger-approval.test.ts.
  *
  * The workdir module reads `ARCHIE_WORKDIR` once, when it is first imported, so the variable is set in a hoisted block.
  */
@@ -54,7 +54,6 @@ vi.mock('../../connectors/slack/client.js', async (importOriginal) => {
 const scheduler = vi.hoisted(() => ({
   indexTrigger: vi.fn(),
   announceTriggerChange: vi.fn().mockResolvedValue(undefined),
-  triggerCapExceeded: vi.fn().mockResolvedValue(false),
 }));
 vi.mock('../trigger-scheduler.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../trigger-scheduler.js')>();
@@ -172,7 +171,6 @@ beforeEach(() => {
   slack.internal = new Set(['U0DANA', 'U0EVE']);
   slack.shared = new Set();
   slack.duringLookup = null;
-  scheduler.triggerCapExceeded.mockResolvedValue(false);
   scheduler.announceTriggerChange.mockResolvedValue(undefined);
   beforeEnabling.run = null;
   root = mkdtempSync(join(tmpdir(), 'archie-routine-approval-inbox-'));
@@ -475,11 +473,19 @@ describe('what stops an approval', () => {
     expect(refusal(await approve(trigger, DANA)).reason).toBe('inbox_closed');
   });
 
-  it('creates nothing when the active-trigger limit is reached', async () => {
-    scheduler.triggerCapExceeded.mockResolvedValue(true);
+  it('creates nothing when the routine can no longer deliver to its conversation', async () => {
     const trigger = await proposed([NEW_INPUT]);
+    const task = fakeTask(trigger.id);
+    task.prepareTriggerDelivery.mockRejectedValue(new Error('delivery blocked'));
 
-    expect(refusal(await approve(trigger, DANA)).reason).toBe('cap');
+    const approval = await Task.prototype.approveEventRoutine.call(
+      task as unknown as Task,
+      DANA,
+      trigger.id,
+      routineDigest(trigger),
+    );
+
+    expect(refusal(approval).reason).toBe('destination');
     expect(inputs()).toEqual([]);
     expect((await stored(trigger)).status).toBe('pending');
   });

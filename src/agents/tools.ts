@@ -148,7 +148,6 @@ import {
   loadTrigger,
   listTriggers,
   deleteTrigger,
-  countActiveTriggers,
 } from '../system/trigger-store.js';
 import {
   computeNextRun,
@@ -162,8 +161,6 @@ import {
   triggerWhen,
   triggerWhere,
   triggersEnabled,
-  MAX_TRIGGERS_PER_USER,
-  MAX_TRIGGERS_PER_CHANNEL,
   buildTriggerApprovalBlocks,
 } from '../system/trigger-scheduler.js';
 import { emitEvent } from '../system/event-bus.js';
@@ -3228,8 +3225,7 @@ function createProposeTriggerTool(task: Task) {
         binding = { type: 'channel', channel_id: b.channel_id, channel_name: b.channel_name };
       }
 
-      // Best-effort creator id (only known in a DM) — used for cap accounting and
-      // failure notices, not for delivery.
+      // Best-effort creator id (only known in a DM) — used for failure notices, not for delivery.
       const createdBy = origin.kind === 'dm' ? origin.userId : undefined;
       let defaultTz = 'UTC';
       if (createdBy) {
@@ -3248,26 +3244,6 @@ function createProposeTriggerTool(task: Task) {
         ? await routineDestinationRefusal(binding)
         : null;
       if (routineRefusal) return ok(`Could not create the trigger: ${routineRefusal}.`);
-
-      if (binding.type === 'channel') {
-        const channelId = binding.channel_id;
-        const perChannel = await countActiveTriggers(
-          (t) => t.binding.type === 'channel' && t.binding.channel_id === channelId,
-        );
-        if (perChannel >= MAX_TRIGGERS_PER_CHANNEL) {
-          return ok(
-            `This channel already has the maximum of ${MAX_TRIGGERS_PER_CHANNEL} active triggers. Remove one first.`,
-          );
-        }
-      }
-      if (createdBy) {
-        const perUser = await countActiveTriggers((t) => t.created_by === createdBy);
-        if (perUser >= MAX_TRIGGERS_PER_USER) {
-          return ok(
-            `You already have the maximum of ${MAX_TRIGGERS_PER_USER} active triggers. Remove one first.`,
-          );
-        }
-      }
 
       const deliveryError = await authorizeTriggerBinding(task, binding);
       if (deliveryError) return err(`Trigger not created: ${deliveryError}`);
@@ -3648,35 +3624,13 @@ function createUpdateTriggerTool(task: Task) {
         );
       }
 
-      // Decide the target state (auto-resume a rescheduled paused trigger, etc.)
-      // via the pure planner, then apply the cap check for any (re-)enable.
+      // Decide the target state (auto-resume a rescheduled paused trigger, etc.) via the pure planner.
       const plan = planStatusChange({
         currentStatus: trigger.status as 'enabled' | 'paused',
         hasNewConditions: !!args.conditions,
         requestedStatus: args.status,
       });
       const autoResume = plan.autoResume;
-      if (plan.target === 'enabled') {
-        // Re-check caps when (re-)enabling, so pausing to slip under a cap and
-        // then resuming can't exceed it. (Counts exclude this paused trigger.)
-        if (trigger.binding.type === 'channel') {
-          const channelId = trigger.binding.channel_id;
-          const perChannel = await countActiveTriggers(
-            (t) => t.binding.type === 'channel' && t.binding.channel_id === channelId,
-          );
-          if (perChannel >= MAX_TRIGGERS_PER_CHANNEL)
-            return ok(
-              `Can't enable — this channel is already at the maximum of ${MAX_TRIGGERS_PER_CHANNEL} active triggers.`,
-            );
-        }
-        if (trigger.created_by && trigger.created_by !== 'unknown') {
-          const perUser = await countActiveTriggers((t) => t.created_by === trigger.created_by);
-          if (perUser >= MAX_TRIGGERS_PER_USER)
-            return ok(
-              `Can't enable — you're already at the maximum of ${MAX_TRIGGERS_PER_USER} active triggers.`,
-            );
-        }
-      }
       const statusChange = plan.statusChange;
       if (!editedContent && !statusChange)
         return ok('Nothing to update — pass status, action_prompt, summary, or conditions.');

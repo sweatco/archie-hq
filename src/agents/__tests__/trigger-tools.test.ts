@@ -55,7 +55,6 @@ const {
   saveTrigger,
   listTriggers,
   deleteTrigger,
-  countActiveTriggers,
   updateLiveTrigger,
   updatePendingTrigger,
   withdrawPendingTrigger,
@@ -101,7 +100,6 @@ const {
     deleteTrigger,
     withdrawPendingTrigger,
     listTriggers: vi.fn(),
-    countActiveTriggers: vi.fn(),
   };
 });
 vi.mock('../../system/trigger-store.js', () => ({
@@ -109,7 +107,6 @@ vi.mock('../../system/trigger-store.js', () => ({
   saveTrigger,
   listTriggers,
   deleteTrigger,
-  countActiveTriggers,
   updateLiveTrigger,
   updatePendingTrigger,
   withdrawPendingTrigger,
@@ -387,7 +384,6 @@ describe('update_trigger — a pending proposal is editable', () => {
 
   it('leaves the enabled path intact — edits announce and re-index', async () => {
     loadTrigger.mockResolvedValue(enabledTrigger());
-    countActiveTriggers.mockResolvedValue(0);
 
     const out = text(
       await getHandler('update_trigger')({ id: 'trg-20260723-1401-live', summary: 'Renamed' }),
@@ -641,7 +637,6 @@ describe('editing a pending proposal delegates the write to the store', () => {
 describe('propose_trigger records the proposing task', () => {
   it('stamps proposed_in_task so the proposal stays manageable from here', async () => {
     listTriggers.mockResolvedValue([]);
-    countActiveTriggers.mockResolvedValue(0);
 
     await getHandler('propose_trigger')({
       binding: { type: 'channel', channel_id: 'C1', channel_name: 'growth-operations' },
@@ -811,7 +806,6 @@ describe('a Task that an incoming event started', () => {
 
   it('leaves both tools working in a Task a person started', async () => {
     loadTrigger.mockResolvedValue(enabledTrigger());
-    countActiveTriggers.mockResolvedValue(0);
 
     expect(await call(makeTask(), 'update_trigger', { id: LIVE, summary: 'Renamed' })).toMatch(
       /updated/,

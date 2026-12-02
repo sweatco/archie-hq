@@ -612,8 +612,8 @@ export async function mountSlackApp(
           // A review card of a proposal that was edited into another kind of trigger.
           text = `ℹ️ ${routineRefusalText({ status: 'refused', reason: 'stale_card' })}`;
         } else {
-          // Still pending after a cap refusal: keep the buttons so it can be approved later.
-          text = `⚠️ Approved by <@${userId}>, but the automation couldn't be enabled — the active-trigger limit was reached. Remove or pause another automation, then click Approve again.`;
+          // Still pending: keep the buttons so it can be approved later.
+          text = `⚠️ Approved by <@${userId}>, but the automation couldn't be enabled — Archie could not confirm it can deliver to its conversation. Click Approve again, or ask me to propose it again.`;
           blocks = buildTriggerApprovalBlocks(existing, text);
         }
       }

@@ -5,7 +5,7 @@
  * proposal re-posts a card under the same trigger id, and a task can propose
  * more than once, so several live cards for one trigger is the normal state.
  * Everything here follows from that — a click can land on a card whose proposal
- * has since been approved, paused, withdrawn, or blocked by a cap, and the card
+ * has since been approved, paused, withdrawn, or left pending, and the card
  * must report what actually happened rather than assert the outcome it was
  * built for.
  *
@@ -132,7 +132,6 @@ vi.mock('../../../system/trigger-scheduler.js', () => ({
   // asserting block CONTENT here would assert against this stub. The real output
   // is pinned in src/system/__tests__/trigger-approval-blocks.test.ts; what these
   // tests check is the WIRING — which branch passes blocks through, which clears them.
-  triggerCapExceeded: vi.fn().mockResolvedValue(false),
   buildTriggerApprovalBlocks: vi.fn((t: Trigger, notice?: string) => [
     { type: 'actions', triggerId: t.id, notice },
   ]),
@@ -368,32 +367,26 @@ describe('approve_trigger — the card reads the real state instead of guessing'
     expect(cardText()).toContain('no longer around');
   });
 
-  it('names the cap as the reason when the proposal is still sitting there pending', async () => {
-    // The cap path deliberately leaves the proposal PENDING rather than deleting
-    // it, which is the only thing that lets this branch distinguish "a limit was
-    // reached" from "it was withdrawn" — the two the old copy had to guess between.
+  it('says a proposal that is still pending could not be enabled', async () => {
     withTask(null);
     loadTrigger.mockResolvedValue(makeTrigger('pending'));
     await click('approve_trigger');
-    expect(cardText()).toContain('active-trigger limit was reached');
+    expect(cardText()).toContain('could not confirm it can deliver');
   });
 
-  it('KEEPS the buttons on a cap refusal, so freeing a slot and approving again works', async () => {
-    // The refusal leaves the proposal on disk precisely so the user can free a
-    // slot and approve this same one. Passing an empty blocks array here strips
-    // the action block from the card that says so, which left a proposal every
-    // listing called "awaiting approval" and nothing left to click.
+  it('KEEPS the buttons on a proposal that is still pending, so approving again works', async () => {
+    // Passing an empty blocks array here strips the action block from the card,
+    // which left a proposal every listing called "awaiting approval" and nothing
+    // left to click.
     withTask(null);
     loadTrigger.mockResolvedValue(makeTrigger('pending'));
     await click('approve_trigger');
 
     const blocks = cardBlocks();
-    expect(blocks.length, 'a cap refusal must re-render the card, not retire it').toBeGreaterThan(
-      0,
-    );
+    expect(blocks.length, 'a pending proposal must keep its card').toBeGreaterThan(0);
     expect(blocks).toMatchObject([{ type: 'actions', triggerId: TRIGGER_ID }]);
     // The notice is carried into the card, not only into the fallback text.
-    expect((blocks[0] as { notice?: string }).notice).toContain('active-trigger limit was reached');
+    expect((blocks[0] as { notice?: string }).notice).toContain('could not confirm it can deliver');
   });
 
   it('retires the buttons on every terminal outcome', async () => {

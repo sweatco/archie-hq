@@ -69,7 +69,7 @@ Two proposals you can see but not edit. One made in **another conversation** can
 
 Editing leaves the **earlier card in the thread** — Slack cards aren't retracted, so say which one is current ("ignore the card above — here's the updated one"). Both cards point at the same trigger, so the outcome is the same whichever they click, and neither can create a duplicate or revive the old details: approving twice is a no-op the second time, and a Deny that lands after approval is refused rather than tearing down a running automation. Withdrawing a proposal likewise leaves its buttons inert. If the user approves while you are mid-edit, the edit is abandoned and the tool tells you so — pass that on rather than re-sending it, because by then it's a live automation and `update_trigger` on it will announce the change to the channel.
 
-One approval failure is worth recognising, because it is recoverable and reads like a dead end: if the **active-trigger limit** was reached, the card says so and *keeps its buttons*. The proposal is still there. Tell the user to remove or pause another automation and click Approve again — don't re-propose.
+One approval failure is worth recognising, because it reads like a dead end: if Archie **could not confirm it can deliver** to the automation's conversation, the card says so and *keeps its buttons*. The proposal is still there. The user can click Approve again; if it fails again, withdraw the proposal and propose it again.
 
 ### Visibility & privacy — what you can see and manage
 
@@ -95,7 +95,6 @@ Where that result lands depends on what fired it, and the fired task is told whi
 
 - You can set up a trigger even from a task that was itself started by a trigger — it still requires the user's Approve/Deny, so there's no runaway risk.
 - Fired tasks are read-only like any task; if the work needs code changes, the usual edit-mode approval still applies in the moment.
-- There are caps on how many active triggers a channel or person can have. If you hit one, tell the user and offer to remove an existing trigger first.
 
 ### Delivering results
 

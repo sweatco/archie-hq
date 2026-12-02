@@ -44,15 +44,14 @@ vi.mock('../registry.js', () => ({
   getAgentDef: vi.fn().mockReturnValue(undefined),
 }));
 
-const { loadTrigger, saveTrigger, countActiveTriggers, updatePendingTrigger } = vi.hoisted(() => ({
+const { loadTrigger, saveTrigger, updatePendingTrigger } = vi.hoisted(() => ({
   loadTrigger: vi.fn(),
   saveTrigger: vi.fn(),
-  countActiveTriggers: vi.fn(),
   updatePendingTrigger: vi.fn(),
 }));
 vi.mock('../../system/trigger-store.js', async (importActual) => {
   const actual = await importActual<typeof import('../../system/trigger-store.js')>();
-  return { ...actual, loadTrigger, saveTrigger, countActiveTriggers, updatePendingTrigger };
+  return { ...actual, loadTrigger, saveTrigger, updatePendingTrigger };
 });
 
 const { getChannelInfo, getUserInfo, isChannelShared } = vi.hoisted(() => ({
@@ -152,7 +151,6 @@ beforeEach(() => {
   vi.stubEnv('ARCHIE_INCOMING_EVENTS', 'on');
   loadTrigger.mockResolvedValue(null);
   saveTrigger.mockResolvedValue(undefined);
-  countActiveTriggers.mockResolvedValue(0);
   getUserInfo.mockResolvedValue({ name: 'dana', realName: 'Dana', tz: 'UTC' });
   isChannelShared.mockResolvedValue(false);
 });

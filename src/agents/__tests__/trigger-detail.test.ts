@@ -48,14 +48,13 @@ vi.mock('../registry.js', () => ({
   getAgentDef: vi.fn().mockReturnValue(undefined),
 }));
 
-const { loadTrigger, saveTrigger, countActiveTriggers } = vi.hoisted(() => ({
+const { loadTrigger, saveTrigger } = vi.hoisted(() => ({
   loadTrigger: vi.fn(),
   saveTrigger: vi.fn().mockResolvedValue(undefined),
-  countActiveTriggers: vi.fn().mockResolvedValue(0),
 }));
 vi.mock('../../system/trigger-store.js', async (importActual) => {
   const actual = await importActual<typeof import('../../system/trigger-store.js')>();
-  return { ...actual, loadTrigger, saveTrigger, countActiveTriggers };
+  return { ...actual, loadTrigger, saveTrigger };
 });
 
 vi.mock('../../connectors/slack/channel-canvas.js', () => ({
@@ -132,7 +131,6 @@ const WATCHER: Trigger = {
 beforeEach(() => {
   vi.clearAllMocks();
   loadTrigger.mockResolvedValue(null);
-  countActiveTriggers.mockResolvedValue(0);
 });
 
 describe('get_trigger reads back everything an edit has to preserve', () => {

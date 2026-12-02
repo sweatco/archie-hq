@@ -37,15 +37,14 @@ vi.mock('../registry.js', () => ({
   getAgentDef: vi.fn().mockReturnValue(undefined),
 }));
 
-const { saveTrigger, countActiveTriggers, loadTrigger, listTriggers } = vi.hoisted(() => ({
+const { saveTrigger, loadTrigger, listTriggers } = vi.hoisted(() => ({
   saveTrigger: vi.fn(),
-  countActiveTriggers: vi.fn(),
   loadTrigger: vi.fn(),
   listTriggers: vi.fn(),
 }));
 vi.mock('../../system/trigger-store.js', async (importActual) => {
   const actual = await importActual<typeof import('../../system/trigger-store.js')>();
-  return { ...actual, saveTrigger, countActiveTriggers, loadTrigger, listTriggers };
+  return { ...actual, saveTrigger, loadTrigger, listTriggers };
 });
 
 const {
@@ -199,7 +198,6 @@ function savedTrigger(): Trigger {
 beforeEach(() => {
   vi.clearAllMocks();
   saveTrigger.mockResolvedValue(undefined);
-  countActiveTriggers.mockResolvedValue(0);
   loadTrigger.mockResolvedValue(null);
   listTriggers.mockResolvedValue([]);
   listWorkspaceChannels.mockResolvedValue([

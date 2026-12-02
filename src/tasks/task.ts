@@ -3027,18 +3027,12 @@ function flattenRepositories(repos: unknown): {
 
 // Plain functions, not methods: tests call the approval handlers on stand-in tasks that carry only the fields these use.
 
-/**
- * Why a pending trigger cannot be enabled now, or null when it can. The reason is recorded in the knowledge log.
- * Caps are re-checked here because pending proposals don't count toward them, so several proposed under the
- * limit could otherwise be approved past it. A cap refusal leaves the proposal pending, so the user can free a
- * slot and approve the same proposal.
- */
+/** Why a pending trigger cannot be enabled now, or null when it can. The reason is recorded in the knowledge log. */
 async function refusedBeforeEnabling(
   task: Pick<Task, 'taskId' | 'prepareTriggerDelivery'>,
   id: string,
   pending: Trigger,
-): Promise<'destination' | 'cap' | null> {
-  const { triggerCapExceeded } = await import('../system/trigger-scheduler.js');
+): Promise<'destination' | null> {
   try {
     await task.prepareTriggerDelivery(pending.binding);
   } catch (error) {
@@ -3049,16 +3043,6 @@ async function refusedBeforeEnabling(
       'decision',
     );
     return 'destination';
-  }
-  if (await triggerCapExceeded(pending)) {
-    logger.warn('task', `Trigger ${id} not enabled — active-trigger cap reached (left pending)`);
-    await appendAgentFinding(
-      task.taskId,
-      'system',
-      `Trigger ${id} not enabled — active-trigger cap reached; proposal left awaiting approval`,
-      'decision',
-    );
-    return 'cap';
   }
   return null;
 }
