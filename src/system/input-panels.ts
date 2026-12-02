@@ -4,7 +4,7 @@ import type { KnownBlock, ModalView, SectionBlock } from '@slack/web-api';
 import { z } from 'zod';
 import { keyForms } from '../incoming/authenticate.js';
 import type { ConnectionStatus } from '../incoming/inputs.js';
-import { deliveryAuthSchema, type DeliveryAuth, type Input } from '../incoming/types.js';
+import { inputAuthSchema, type Input, type InputAuth } from '../incoming/types.js';
 import { routineDestination, type InputListing } from './input-inventory.js';
 import { plain } from './routine-review.js';
 import { triggerWhat } from './trigger-scheduler.js';
@@ -135,31 +135,19 @@ const settingsOriginSchema = z.object({
 });
 export type SettingsOrigin = z.infer<typeof settingsOriginSchema>;
 
-const settingsMetadataSchema = z.object({
-  from: settingsOriginSchema.optional(),
-  connection: deliveryAuthSchema.optional(),
-});
+const settingsMetadataSchema = z.object({ from: settingsOriginSchema.optional() });
 
-function settingsMetadata(privateMetadata: string): z.infer<typeof settingsMetadataSchema> {
+export function settingsOrigin(privateMetadata: string): SettingsOrigin | undefined {
   try {
-    return settingsMetadataSchema.parse(JSON.parse(privateMetadata));
+    return settingsMetadataSchema.parse(JSON.parse(privateMetadata)).from;
   } catch {
-    return {};
+    return undefined;
   }
 }
 
-export function settingsOrigin(privateMetadata: string): SettingsOrigin | undefined {
-  return settingsMetadata(privateMetadata).from;
-}
-
-/** The way of connecting a Settings window is showing. */
-export function shownConnection(privateMetadata: string): DeliveryAuth | undefined {
-  return settingsMetadata(privateMetadata).connection;
-}
-
 /** Undefined for anything but one of the menu's own options. */
-export function chosenConnection(optionValue: string): DeliveryAuth | undefined {
-  return deliveryAuthSchema.safeParse(optionValue).data;
+export function chosenAuth(optionValue: string): InputAuth | undefined {
+  return inputAuthSchema.safeParse(optionValue).data;
 }
 
 export interface SettingsPanel {
@@ -167,40 +155,33 @@ export interface SettingsPanel {
   from?: SettingsOrigin;
   callback: { url: string } | { path: string };
   status: ConnectionStatus;
-  /** The way of connecting whose values are shown. Left out, the window shows the one the last delivery used. */
-  connection?: DeliveryAuth;
   /** Present only after the owner asked to see it. */
   key?: string;
   /** Shown in place of the key when it could not be shown. */
   keyNotice?: string;
+  /** Shown under what the sender needs, after a change the owner should act on. */
+  note?: string;
 }
 
 const WINDOW_TITLE = plainText('Input settings');
 
-const CONNECTION_LABEL: Record<DeliveryAuth, string> = {
-  url: 'A URL only',
+const CONNECTION_LABEL: Record<InputAuth, string> = {
+  standard_webhooks: 'A signed webhook',
   bearer: 'A URL and a header',
-  signature: 'A signed webhook',
+  url: 'A URL only',
 };
-const CONNECTION_HINT: Record<DeliveryAuth, string> = {
-  url: 'Paste it into the sender’s webhook URL field. Anyone who has this URL can send events.',
+const CONNECTION_HINT: Record<InputAuth, string> = {
+  standard_webhooks:
+    'For a sender that follows Standard Webhooks: it signs each delivery and sends `webhook-id`, `webhook-timestamp` and `webhook-signature`.',
   bearer:
     'The sender adds the header to each delivery. An `Idempotency-Key` header makes retries safe.',
-  signature:
-    'For a sender that follows Standard Webhooks: it signs each delivery and sends `webhook-id`, `webhook-timestamp` and `webhook-signature`.',
+  url: 'Paste it into the sender’s webhook URL field. Anyone who has this URL can send events.',
 };
 const MASKED = '••••••••••••••••';
 
-/** The menu changes what the window shows. An input accepts its key in every one of these ways. */
-function connectionMenu(
-  input: Input,
-  shown: DeliveryAuth,
-  inUse: DeliveryAuth | null,
-): SectionBlock {
-  const option = (connection: DeliveryAuth) => ({
-    text: plainText(`${CONNECTION_LABEL[connection]}${connection === inUse ? ' · in use' : ''}`),
-    value: connection,
-  });
+/** Choosing an option changes what the input accepts, so the menu asks first. */
+function connectionMenu(input: Input): SectionBlock {
+  const option = (auth: InputAuth) => ({ text: plainText(CONNECTION_LABEL[auth]), value: auth });
   return {
     type: 'section',
     // A menu has no value of its own, so its block names the input.
@@ -209,14 +190,22 @@ function connectionMenu(
     accessory: {
       type: 'static_select',
       action_id: INPUT_ACTIONS.chooseConnection,
-      options: deliveryAuthSchema.options.map(option),
-      initial_option: option(shown),
+      options: inputAuthSchema.options.map(option),
+      initial_option: option(input.auth),
+      confirm: {
+        title: plainText('Change how the sender connects?'),
+        text: plainText(
+          'Deliveries sent the current way are refused at once. The sender needs the new values before its next delivery.',
+        ),
+        confirm: plainText('Change'),
+        deny: plainText('Cancel'),
+      },
     },
   };
 }
 
-/** What the sender needs for one way of connecting, with the key masked until the owner asks for it. */
-function connectionBlocks(panel: SettingsPanel, shown: DeliveryAuth): KnownBlock[] {
+/** What the sender needs, with the key masked until the owner asks for it. */
+function connectionBlocks(panel: SettingsPanel): KnownBlock[] {
   const { input, callback } = panel;
   const address = 'url' in callback ? callback.url : callback.path;
   const forms = panel.key ? keyForms(panel.key) : null;
@@ -235,9 +224,15 @@ function connectionBlocks(panel: SettingsPanel, shown: DeliveryAuth): KnownBlock
         }
       : {}),
   });
-  const hint: KnownBlock = { type: 'context', elements: [markdown(CONNECTION_HINT[shown])] };
+  const hint: KnownBlock = {
+    type: 'context',
+    elements: [
+      markdown(CONNECTION_HINT[input.auth]),
+      ...(panel.note ? [markdown(panel.note)] : []),
+    ],
+  };
 
-  if (shown === 'url')
+  if (input.auth === 'url')
     return [
       forms
         ? section(`*URL*\n\`${address}/${forms.token}\``)
@@ -245,7 +240,7 @@ function connectionBlocks(panel: SettingsPanel, shown: DeliveryAuth): KnownBlock
       hint,
     ];
   const url = section(`*URL*\n\`${address}\``);
-  if (shown === 'bearer')
+  if (input.auth === 'bearer')
     return [
       url,
       forms
@@ -270,18 +265,16 @@ const routinesLeft = (count: number) => (count > 0 ? ' Its routine receives noth
  */
 export function settingsView(panel: SettingsPanel): ModalView {
   const { input, status } = panel;
-  const inUse = status.lastReceipt?.auth ?? null;
-  const shown = panel.connection ?? inUse ?? 'url';
   const title = `*${inputTitle(input)}*${input.state === 'enabled' ? '' : ` · ${STATE_WORD[input.state]}`}`;
   return {
     type: 'modal',
     title: WINDOW_TITLE,
     close: plainText('Close'),
-    private_metadata: JSON.stringify({ from: panel.from, connection: shown }),
+    private_metadata: JSON.stringify({ from: panel.from }),
     blocks: [
       { type: 'section', text: markdown(title) },
-      connectionMenu(input, shown, inUse),
-      ...connectionBlocks(panel, shown),
+      connectionMenu(input),
+      ...connectionBlocks(panel),
       {
         type: 'section',
         text: markdown(`*Deliveries*\n${describeDeliveries(status)}`),

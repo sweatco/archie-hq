@@ -342,6 +342,7 @@ describe('handleTaskCompleted() — end-to-end integration', () => {
     const linked: Input = {
       id: 'inp-1',
       state: 'enabled',
+      auth: 'bearer',
       secretRefs: [],
       filter: [],
       routines: ['trg-20261121-0900-notes1'],

@@ -91,7 +91,6 @@ function receive(eventKey: string, consumers = [ROUTINE], inputId = 'inp-1'): st
     {
       inputId,
       binding: 'generic',
-      auth: 'bearer',
       eventKey,
       digest: createHash('sha256').update(BODY).digest('hex'),
       body: BODY,
@@ -177,6 +176,7 @@ beforeEach(() => {
       {
         id,
         state: 'enabled',
+        auth: 'bearer',
         secretRefs: [],
         filter: [],
         routines: [],
@@ -689,7 +689,6 @@ describe('the sweep', () => {
       {
         inputId: 'inp-1',
         binding: 'generic',
-        auth: 'bearer',
         eventKey: 'msg_ignored',
         digest: 'd',
         body: BODY,

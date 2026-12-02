@@ -6,15 +6,15 @@ import { logger } from '../system/logger.js';
 import { initializeSchema } from './schema.js';
 import { inTransaction } from './sqlite.js';
 import {
-  deliveryAuthSchema,
+  inputAuthSchema,
   inputFilterSchema,
   type ConsumerMatch,
-  type DeliveryAuth,
   type Handoff,
   type HandoffState,
   type IgnoredReason,
   type InboxEndReason,
   type Input,
+  type InputAuth,
   type InputState,
   type Receipt,
 } from './types.js';
@@ -35,7 +35,6 @@ export interface Delivery {
   binding: string;
   /** Null for a delivery without a key, which is always treated as new. */
   eventKey: string | null;
-  auth: DeliveryAuth;
   digest: string;
   body: Uint8Array;
   receivedAt: number;
@@ -78,7 +77,6 @@ export interface DeliveryRecord {
   receivedAt: number;
   outcome: Receipt['outcome'];
   ignoredReason: IgnoredReason | null;
-  auth: DeliveryAuth | null;
   handoffs: Array<
     Pick<HandoffRecord, 'consumerId' | 'state' | 'reason' | 'reservation'> & {
       consumerKind: string;
@@ -96,6 +94,7 @@ export interface ClaimedHandoff {
 const inputRowSchema = z.object({
   id: z.string(),
   state: z.enum(['enabled', 'paused', 'deleted']),
+  auth: inputAuthSchema,
   secret_refs: z.string(),
   filter: z.string(),
   routines: z.string(),
@@ -113,7 +112,6 @@ const receiptRowSchema = z.object({
   digest: z.string(),
   outcome: z.enum(['open', 'closed', 'ignored']),
   ignored_reason: z.enum(['paused', 'filtered']).nullable(),
-  auth: deliveryAuthSchema.nullable(),
   conflicts: z.number(),
   received_at: z.number(),
 });
@@ -137,7 +135,6 @@ const deliveryRowSchema = z.object({
   received_at: z.number(),
   outcome: z.enum(['open', 'closed', 'ignored']),
   ignored_reason: z.enum(['paused', 'filtered']).nullable(),
-  auth: deliveryAuthSchema.nullable(),
 });
 
 const deliveryHandoffSchema = z.object({
@@ -169,6 +166,7 @@ function toInput(row: Record<string, unknown>): Input {
   return {
     id: stored.id,
     state: stored.state,
+    auth: stored.auth,
     secretRefs: z.array(z.string()).parse(JSON.parse(stored.secret_refs)),
     filter: inputFilterSchema.parse(JSON.parse(stored.filter)),
     routines: z.array(z.string()).parse(JSON.parse(stored.routines)),
@@ -202,9 +200,10 @@ export class IncomingStore {
 
   insertInput(input: Input, createdAt: number): void {
     this.run(
-      'INSERT INTO inputs(id,state,secret_refs,filter,routines,revision,owner,purpose,created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+      'INSERT INTO inputs(id,state,auth,secret_refs,filter,routines,revision,owner,purpose,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
       input.id,
       input.state,
+      input.auth,
       JSON.stringify(input.secretRefs),
       JSON.stringify(input.filter),
       JSON.stringify(input.routines),
@@ -265,6 +264,16 @@ export class IncomingStore {
     );
   }
 
+  setInputAuth(id: string, auth: InputAuth): Input | null {
+    return inTransaction(this.db, () => {
+      const input = this.input(id);
+      if (!input || input.auth === auth || input.state === 'deleted') return input;
+      const revision = input.revision + 1;
+      this.run('UPDATE inputs SET auth=?,revision=? WHERE id=?', auth, revision, id);
+      return { ...input, auth, revision };
+    });
+  }
+
   /** Points the input at one new key and returns the references it held. A deleted input keeps its keys. */
   replaceSecret(id: string, ref: string): { input: Input; replaced: string[] } | null {
     return inTransaction(this.db, () => {
@@ -307,7 +316,6 @@ export class IncomingStore {
       digest: stored.digest,
       outcome: stored.outcome,
       ignoredReason: stored.ignored_reason,
-      auth: stored.auth,
       conflicts: stored.conflicts,
       receivedAt: stored.received_at,
     };
@@ -405,7 +413,7 @@ export class IncomingStore {
     ignoredReason: IgnoredReason | null,
   ): void {
     this.run(
-      'INSERT INTO receipts(id,input_id,input_revision,binding,event_key,digest,outcome,ignored_reason,auth,received_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+      'INSERT INTO receipts(id,input_id,input_revision,binding,event_key,digest,outcome,ignored_reason,received_at) VALUES (?,?,?,?,?,?,?,?,?)',
       receiptId,
       input.id,
       input.revision,
@@ -415,7 +423,6 @@ export class IncomingStore {
       delivery.digest,
       ignoredReason === null ? 'open' : 'ignored',
       ignoredReason,
-      delivery.auth,
       delivery.receivedAt,
     );
   }
@@ -585,7 +592,7 @@ export class IncomingStore {
     }
     return this.db
       .prepare(
-        `SELECT id, received_at, outcome, ignored_reason, auth FROM receipts
+        `SELECT id, received_at, outcome, ignored_reason FROM receipts
           WHERE input_id=?1 ORDER BY received_at DESC, rowid DESC LIMIT ?2`,
       )
       .all(inputId, limit)
@@ -596,7 +603,6 @@ export class IncomingStore {
           receivedAt: stored.received_at,
           outcome: stored.outcome,
           ignoredReason: stored.ignored_reason,
-          auth: stored.auth,
           handoffs: handoffs.get(stored.id) ?? [],
         };
       });

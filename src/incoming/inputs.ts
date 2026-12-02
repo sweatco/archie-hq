@@ -7,6 +7,7 @@ import {
   inputFilterSchema,
   type Input,
   type InputActor,
+  type InputAuth,
   type PointerCheck,
   type Receipt,
 } from './types.js';
@@ -17,6 +18,8 @@ export interface InputServices {
 }
 
 export interface NewInput {
+  /** A signed webhook unless given. */
+  auth?: InputAuth;
   filter?: PointerCheck[];
   owner?: string | null;
   purpose?: string;
@@ -38,6 +41,7 @@ export async function createInput(
   const input: Input = {
     id: newInputId(),
     state: 'enabled',
+    auth: spec.auth ?? 'standard_webhooks',
     secretRefs: [ref],
     filter,
     routines: spec.routine ? [spec.routine] : [],
@@ -100,6 +104,18 @@ export function setInputPaused(
 ): Input | null {
   if (!managedInput(store, actor, inputId)) return null;
   const changed = paused ? store.pauseInput(inputId) : store.resumeInput(inputId);
+  return changed && changed.state !== 'deleted' ? changed : null;
+}
+
+/** Changes how the sender shows the key. The way it used until now is refused from the next delivery. */
+export function setInputAuth(
+  store: IncomingStore,
+  actor: InputActor,
+  inputId: string,
+  auth: InputAuth,
+): Input | null {
+  if (!managedInput(store, actor, inputId)) return null;
+  const changed = store.setInputAuth(inputId, auth);
   return changed && changed.state !== 'deleted' ? changed : null;
 }
 
@@ -199,7 +215,7 @@ export interface ConnectionStatus {
   keyReadable: boolean;
   /** The newest delivery that authenticated, recorded or not acted on. */
   lastReceipt:
-    | (Pick<Receipt, 'receivedAt' | 'outcome' | 'ignoredReason' | 'auth'> & {
+    | (Pick<Receipt, 'receivedAt' | 'outcome' | 'ignoredReason'> & {
         /** A routine took it. False for a delivery whose handoff was skipped, cancelled or failed. */
         started: boolean;
       })
@@ -220,7 +236,6 @@ export async function connectionStatus(
           receivedAt: newest.receivedAt,
           outcome: newest.outcome,
           ignoredReason: newest.ignoredReason,
-          auth: newest.auth,
           started: newest.handoffs.some((handoff) => handoff.state === 'accepted'),
         }
       : null,

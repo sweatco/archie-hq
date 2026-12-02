@@ -130,6 +130,7 @@ beforeEach(() => {
     {
       id: INPUT_ID,
       state: 'enabled',
+      auth: 'standard_webhooks',
       secretRefs: ['sec-1'],
       filter: [],
       routines: [NOTES],
@@ -143,6 +144,7 @@ beforeEach(() => {
     {
       id: PRIVATE_INPUT,
       state: 'enabled',
+      auth: 'standard_webhooks',
       secretRefs: ['sec-2'],
       filter: [],
       routines: [LEADS],
@@ -243,7 +245,6 @@ it('reads a delivery as delivered once its task has opened a thread', async () =
     {
       inputId: INPUT_ID,
       binding: 'generic',
-      auth: 'bearer',
       eventKey: 'msg_1',
       digest: 'd1',
       body: Buffer.from('{}'),

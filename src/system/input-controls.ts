@@ -24,19 +24,19 @@ import {
   deleteInputAs,
   revealKey,
   rotateKey,
+  setInputAuth,
   setInputPaused,
   type InputServices,
 } from '../incoming/inputs.js';
 import { inputCallback } from '../incoming/receiver.js';
-import type { DeliveryAuth, Input } from '../incoming/types.js';
+import { INPUT_AUTH_WORD, type Input } from '../incoming/types.js';
 import {
-  chosenConnection,
+  chosenAuth,
   deletedNotice,
   INPUT_ACTIONS,
   settingsNoticeView,
   settingsOrigin,
   settingsView,
-  shownConnection,
   withInputDeleted,
   withInputState,
   type SettingsOrigin,
@@ -115,11 +115,12 @@ async function showNotice(view: ViewClick, notice: string): Promise<void> {
 
 /** Null once the window has said why not. */
 async function inputToChange(
-  { body, action }: ButtonClick,
+  userId: string,
+  inputId: string,
   view: ViewClick,
 ): Promise<{ services: InputServices; input: Input } | null> {
-  const owned = ownedInput(body.user.id, action.value ?? '');
-  if (!('refusal' in owned) && (await isMember(body.user.id))) return owned;
+  const owned = ownedInput(userId, inputId);
+  if (!('refusal' in owned) && (await isMember(userId))) return owned;
   await showNotice(
     view,
     'refusal' in owned ? owned.refusal : 'Only the owner of this input can do that.',
@@ -151,37 +152,22 @@ async function openSettings({ body, action }: ButtonClick): Promise<void> {
   });
 }
 
-interface WindowClick {
-  userId: string;
-  inputId: string;
-  view: ViewClick | undefined;
-}
-
-const buttonClick = ({ body, action }: ButtonClick): WindowClick => ({
-  userId: body.user.id,
-  inputId: action.value ?? '',
-  view: body.view,
-});
-
-/**
- * Redraws the Settings window in place: with the key when the owner asked for it, masked again otherwise.
- * `connection` is the way of connecting the owner just chose; without it the window keeps the one it shows.
- */
+/** Redraws the Settings window in place: with the key when the owner asked for it, masked again otherwise. */
 async function redrawSettings(
-  { userId, inputId, view }: WindowClick,
+  { body, action }: ButtonClick,
   show: 'key' | 'status',
-  connection?: DeliveryAuth,
 ): Promise<void> {
+  const view = body.view;
   if (!view) return;
-  const owned = ownedInput(userId, inputId);
+  const owned = ownedInput(body.user.id, action.value ?? '');
   if ('refusal' in owned) return owned.gone ? showNotice(view, owned.refusal) : undefined;
   const { services, input } = owned;
 
   let key: string | undefined;
   let keyNotice: string | undefined;
   if (show === 'key') {
-    const reveal = (await isMember(userId))
-      ? await revealKey(services, { kind: 'slack_user', userId }, input.id)
+    const reveal = (await isMember(body.user.id))
+      ? await revealKey(services, { kind: 'slack_user', userId: body.user.id }, input.id)
       : null;
     if (reveal?.status === 'revealed') {
       key = reveal.secret;
@@ -200,7 +186,6 @@ async function redrawSettings(
       input,
       callback: inputCallback(input.id),
       status: await connectionStatus(services, input),
-      connection: connection ?? shownConnection(view.private_metadata),
       key,
       keyNotice,
       from: settingsOrigin(view.private_metadata),
@@ -208,21 +193,44 @@ async function redrawSettings(
   });
 }
 
-/** Shows what the sender needs for another way of connecting. The input itself is not changed. */
-async function showConnection({ body, action }: MenuChoice): Promise<void> {
-  const connection = chosenConnection(action.selected_option.value);
-  if (!connection) return;
-  await redrawSettings(
-    { userId: body.user.id, inputId: action.block_id, view: body.view },
-    'status',
-    connection,
+/** Changes how the sender shows the key, and redraws the window with what the new way needs. */
+async function changeConnection({ body, action }: MenuChoice): Promise<void> {
+  const view = body.view;
+  const auth = chosenAuth(action.selected_option.value);
+  if (!view || !auth) return;
+  const owned = await inputToChange(body.user.id, action.block_id, view);
+  if (!owned) return;
+  const { services } = owned;
+  const input = setInputAuth(
+    services.store,
+    { kind: 'slack_user', userId: body.user.id },
+    owned.input.id,
+    auth,
   );
+  if (!input) return;
+  if (input.auth !== owned.input.auth)
+    logger.system(
+      `Incoming events: input ${input.id} was set to ${INPUT_AUTH_WORD[input.auth]} by its owner`,
+    );
+  await getSlackClient().views.update({
+    view_id: view.id,
+    view: settingsView({
+      input,
+      callback: inputCallback(input.id),
+      status: await connectionStatus(services, input),
+      from: settingsOrigin(view.private_metadata),
+      note:
+        owned.input.auth === 'url' && input.auth !== 'url'
+          ? 'The URL used until now held the key. Rotate the key if that URL may be stored or logged anywhere.'
+          : undefined,
+    }),
+  });
 }
 
 async function pauseFromSettings(args: ButtonClick, paused: boolean): Promise<void> {
   const view = args.body.view;
   if (!view) return;
-  const owned = await inputToChange(args, view);
+  const owned = await inputToChange(args.body.user.id, args.action.value ?? '', view);
   if (!owned) return;
   const { services } = owned;
   const input = setInputPaused(
@@ -241,7 +249,6 @@ async function pauseFromSettings(args: ButtonClick, paused: boolean): Promise<vo
       input,
       callback: inputCallback(input.id),
       status: await connectionStatus(services, input),
-      connection: shownConnection(view.private_metadata),
       from: settingsOrigin(view.private_metadata),
     }),
   });
@@ -252,7 +259,7 @@ async function pauseFromSettings(args: ButtonClick, paused: boolean): Promise<vo
 async function rotateFromSettings(args: ButtonClick): Promise<void> {
   const view = args.body.view;
   if (!view) return;
-  const owned = await inputToChange(args, view);
+  const owned = await inputToChange(args.body.user.id, args.action.value ?? '', view);
   if (!owned) return;
   const { services } = owned;
   const rotation = await rotateKey(
@@ -274,7 +281,6 @@ async function rotateFromSettings(args: ButtonClick): Promise<void> {
       input,
       callback: inputCallback(input.id),
       status: await connectionStatus(services, input),
-      connection: shownConnection(view.private_metadata),
       key: rotation.secret,
       from: settingsOrigin(view.private_metadata),
     }),
@@ -285,7 +291,7 @@ async function rotateFromSettings(args: ButtonClick): Promise<void> {
 async function deleteFromSettings(args: ButtonClick): Promise<void> {
   const view = args.body.view;
   if (!view) return;
-  const owned = await inputToChange(args, view);
+  const owned = await inputToChange(args.body.user.id, args.action.value ?? '', view);
   if (!owned) return;
   const { services, input } = owned;
 
@@ -334,14 +340,14 @@ export function registerInputControlHandlers(boltApp: Pick<App, 'action'>): void
     });
   };
   onClick(INPUT_ACTIONS.settings, openSettings);
-  onClick(INPUT_ACTIONS.showKey, (args) => redrawSettings(buttonClick(args), 'key'));
-  onClick(INPUT_ACTIONS.checkConnection, (args) => redrawSettings(buttonClick(args), 'status'));
+  onClick(INPUT_ACTIONS.showKey, (args) => redrawSettings(args, 'key'));
+  onClick(INPUT_ACTIONS.checkConnection, (args) => redrawSettings(args, 'status'));
   onClick(INPUT_ACTIONS.pause, (args) => pauseFromSettings(args, true));
   onClick(INPUT_ACTIONS.resume, (args) => pauseFromSettings(args, false));
   onClick(INPUT_ACTIONS.rotateKey, rotateFromSettings);
   onClick(INPUT_ACTIONS.delete, deleteFromSettings);
   boltApp.action<BlockAction<StaticSelectAction>>(INPUT_ACTIONS.chooseConnection, async (args) => {
     await args.ack();
-    await showConnection(args).catch(reportFailure(args));
+    await changeConnection(args).catch(reportFailure(args));
   });
 }

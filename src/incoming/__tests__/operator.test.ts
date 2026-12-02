@@ -57,7 +57,7 @@ async function created(...args: string[]): Promise<{ id: string; secret: string;
   await run('create', ...args);
   const output = printed.join('\n');
   const id = /Created input (\S+)/.exec(output)?.[1];
-  const secret = /A signed webhook:\s+(\S+)/.exec(output)?.[1];
+  const secret = /Secret:\s+(\S+)/.exec(output)?.[1];
   if (!id || !secret) throw new Error(`Unexpected create output: ${output}`);
   return { id, secret, output };
 }
@@ -80,27 +80,51 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-it('creates an input and prints its key for each way a sender can present it', async () => {
+it('creates a signed input and prints its callback URL and its secret', async () => {
   const { id, secret, output } = await created();
 
-  const callback = `https://archie.example.test/webhooks/incoming/${id}`;
-  const { token } = keyForms(secret);
-  expect(output).toContain(`Callback URL:  ${callback}\n`);
-  expect(output).toContain(`A URL only:       ${callback}/${token}\n`);
-  expect(output).toContain(`A header:         Authorization: Bearer ${token}\n`);
+  expect(output).toContain(`https://archie.example.test/webhooks/incoming/${id}`);
   expect(secret).toMatch(/^whsec_/);
   expect(output.split(secret)).toHaveLength(2);
   const input = store.input(id);
-  expect(input).toMatchObject({ state: 'enabled', filter: [] });
+  expect(input).toMatchObject({ state: 'enabled', auth: 'standard_webhooks', filter: [] });
   expect(await secrets.read(input?.secretRefs[0] ?? '')).toBe(secret);
 });
 
-it('creates an input with a filter', async () => {
+it('creates a bearer input with a filter', async () => {
   const filter = [{ pointer: '/type', op: 'equals', value: 'meeting.ended' }];
 
-  const { id } = await created('--filter', JSON.stringify(filter));
+  const { id, secret, output } = await created(
+    '--auth',
+    'bearer',
+    '--filter',
+    JSON.stringify(filter),
+  );
 
-  expect(store.input(id)).toMatchObject({ filter });
+  expect(secret).not.toMatch(/^whsec_/);
+  expect(output).toContain('Authorization: Bearer');
+  expect(store.input(id)).toMatchObject({ auth: 'bearer', filter });
+});
+
+it('creates and rotates a URL-only input, printing the URL that holds its key', async () => {
+  const storedKey = async (id: string) =>
+    keyForms(expectDefined(await secrets.read(store.input(id)?.secretRefs[0] ?? ''))).token;
+
+  await run('create', '--auth', 'url');
+
+  const id = expectDefined(/Created input (\S+)/.exec(printed.join('\n'))?.[1]);
+  expect(store.input(id)).toMatchObject({ auth: 'url' });
+  expect(printed.slice(1)).toEqual([
+    `Callback URL:  https://archie.example.test/webhooks/incoming/${id}/${await storedKey(id)}`,
+    'The URL holds the key and is shown this once. Store it with the sender now.',
+  ]);
+
+  printed = [];
+  await run('rotate', id);
+
+  expect(printed[1]).toBe(
+    `Callback URL:  https://archie.example.test/webhooks/incoming/${id}/${await storedKey(id)}`,
+  );
 });
 
 it('prints the path alone when the public URL is not configured', async () => {
@@ -113,11 +137,12 @@ it('prints the path alone when the public URL is not configured', async () => {
 });
 
 it.each([
-  [['create', '--auth', 'bearer'], /Unknown option/],
+  [['create', '--auth', 'basic'], /signed, bearer or url/],
+  [['create', '--auth', 'constructor'], /signed, bearer or url/],
   [['create', '--filter', '{'], /not valid JSON/],
   [['create', '--filter', '[{"pointer":"type","op":"present"}]'], /not a valid filter/],
   [['create', '--label', 'x'], /Unknown option/],
-  [['create', '--filter'], /needs a value/],
+  [['create', '--auth'], /needs a value/],
   [['pause'], /Usage/],
   [['pause', 'inp-missing'], /No input inp-missing/],
   [['delete', 'inp-missing'], /No input inp-missing/],
@@ -131,12 +156,11 @@ it.each([
 });
 
 it('lists inputs with their state and what they have received', async () => {
-  const busy = await created();
-  const quiet = await created();
+  const signed = await created();
+  const bearer = await created('--auth', 'bearer');
   const delivery = {
-    inputId: busy.id,
+    inputId: signed.id,
     binding: 'generic',
-    auth: 'bearer' as const,
     digest: 'unused',
     body: new Uint8Array(),
     receivedAt: Date.now(),
@@ -145,17 +169,21 @@ it('lists inputs with their state and what they have received', async () => {
   store.receive({ ...delivery, eventKey: 'msg_waiting' }, [
     { kind: 'routine', consumerId: 'trg-1', snapshot: '{}' },
   ]);
-  await run('pause', quiet.id);
+  await run('pause', bearer.id);
   printed = [];
 
   await run('list');
 
   expect(printed).toHaveLength(3);
-  expect(printed[0]).toMatch(/^Input\s+State\s+Created\s+Receipts\s+Ignored\s+Waiting$/);
+  expect(printed[0]).toMatch(/^Input\s+State\s+Auth\s+Created\s+Receipts\s+Ignored\s+Waiting$/);
   expect(printed[0]).toHaveLength(printed[1]?.length ?? 0);
-  expect(printed[1]).toMatch(new RegExp(`^${busy.id}\\s+enabled\\s+\\S+\\s+2\\s+1\\s+1$`));
-  expect(printed[2]).toMatch(new RegExp(`^${quiet.id}\\s+paused\\s+\\S+\\s+0\\s+0\\s+0$`));
-  expect(printed.join('\n')).not.toContain(busy.secret);
+  expect(printed[1]).toMatch(
+    new RegExp(`^${signed.id}\\s+enabled\\s+signed\\s+\\S+\\s+2\\s+1\\s+1$`),
+  );
+  expect(printed[2]).toMatch(
+    new RegExp(`^${bearer.id}\\s+paused\\s+bearer\\s+\\S+\\s+0\\s+0\\s+0$`),
+  );
+  expect(printed.join('\n')).not.toContain(signed.secret);
 });
 
 it('says so when there is no input', async () => {
@@ -188,14 +216,11 @@ it('rotates a key, prints the new one once and removes the old one', async () =>
 
   await run('rotate', id);
 
-  expect(printed[0]).toBe(`Rotated the key of input ${id}. The old key no longer works.`);
-  const output = printed.join('\n');
-  const next = expectDefined(/A signed webhook:\s+(\S+)/.exec(output)?.[1]);
+  const [rotated, shown] = printed;
+  expect(rotated).toBe(`Rotated the key of input ${id}. The old key no longer works.`);
+  const next = shown?.replace('Secret:        ', '');
   expect(next).toMatch(/^whsec_/);
   expect(next).not.toBe(secret);
-  const { token } = keyForms(next);
-  expect(output).toContain(`/${id}/${token}\n`);
-  expect(output).toContain(`Authorization: Bearer ${token}\n`);
   expect(readdirSync(secretsDir)).toHaveLength(1);
   expect(await secrets.read(store.input(id)?.secretRefs[0] ?? '')).toBe(next);
 });
@@ -368,7 +393,6 @@ it('shows how each handed-off event ended, why, and the Task it reserved', async
       {
         inputId,
         binding: 'generic',
-        auth: 'bearer',
         eventKey,
         digest: 'unused',
         body: new Uint8Array(),
@@ -436,7 +460,6 @@ it('shows a handoff whose reservation cannot be read', async () => {
     {
       inputId: id,
       binding: 'generic',
-      auth: 'bearer',
       eventKey: 'msg_1',
       digest: 'unused',
       body: new Uint8Array(),
@@ -478,7 +501,7 @@ it('lists the owner and the purpose of an input made in Slack', async () => {
   const { createInput } = await import('../inputs.js');
   const { input } = await createInput(
     { store, secrets },
-    { owner: 'U0DANA', purpose: 'Meeting recordings' },
+    { auth: 'standard_webhooks', owner: 'U0DANA', purpose: 'Meeting recordings' },
   );
   await created();
   printed = [];

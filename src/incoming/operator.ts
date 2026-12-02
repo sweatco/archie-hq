@@ -12,7 +12,14 @@ import {
   type InputServices,
 } from './inputs.js';
 import { inputCallback } from './receiver.js';
-import { inputFilterSchema, type Input, type InputActor, type PointerCheck } from './types.js';
+import {
+  INPUT_AUTH_WORD,
+  inputFilterSchema,
+  type Input,
+  type InputActor,
+  type InputAuth,
+  type PointerCheck,
+} from './types.js';
 
 export interface OperatorServices extends InputServices {
   loadTrigger(id: string): Promise<Trigger | null>;
@@ -27,7 +34,7 @@ const OPERATOR: InputActor = { kind: 'operator' };
 export const USAGE = `archie incoming — manage inputs that receive webhooks
 
 Usage:
-  npm run incoming -- create [--filter '<json>']
+  npm run incoming -- create [--auth signed|bearer|url] [--filter '<json>']
   npm run incoming -- list
   npm run incoming -- pause <input-id>
   npm run incoming -- resume <input-id>
@@ -37,6 +44,8 @@ Usage:
   npm run incoming -- unlink <input-id> <trigger-id>
   npm run incoming -- history [<input-id>]
 
+  --auth    signed (default): Standard Webhooks signature. bearer: Authorization header.
+            url: the key in the callback URL, for a sender that takes only a URL.
   --filter  JSON list of conditions an event must meet, for example
             '[{"pointer":"/type","op":"equals","value":"meeting.ended"}]'
   link      Lets a trigger with a condition for the input receive its events. An input takes one.
@@ -51,6 +60,11 @@ Environment:
   ARCHIE_INCOMING_EVENTS   on, or the daemon does not mount the route
 `;
 
+const AUTH_BY_FLAG = new Map<string, InputAuth>([
+  ['signed', 'standard_webhooks'],
+  ['bearer', 'bearer'],
+  ['url', 'url'],
+]);
 const COMMANDS: readonly string[] = [
   'create',
   'list',
@@ -120,33 +134,44 @@ async function create(
   services: InputServices,
   print: (line: string) => void,
 ): Promise<void> {
-  const flags = parseFlags(args, ['--filter']);
+  const flags = parseFlags(args, ['--auth', '--filter']);
+  const auth = AUTH_BY_FLAG.get(flags['--auth'] ?? 'signed');
+  if (!auth) throw new Error('--auth must be signed, bearer or url');
   const { input, secret } = await createInput(services, {
+    auth,
     filter: parseFilter(flags['--filter']),
   });
+
   print(`Created input ${input.id}`);
-  printConnection(input.id, secret, print);
+  if (auth !== 'url') {
+    print(callbackLine(input.id));
+    print(
+      auth === 'bearer'
+        ? 'Send:          Authorization: Bearer <secret>, and Idempotency-Key to make retries safe'
+        : 'Send:          Standard Webhooks headers webhook-id, webhook-timestamp, webhook-signature',
+    );
+  }
+  printKey(input, secret, print);
 }
 
-/** The callback and the key, written out for each way a sender can present it. */
-function printConnection(inputId: string, secret: string, print: (line: string) => void): void {
+/** `key` is the last segment of the URL, for an input whose sender takes only a URL. */
+function callbackLine(inputId: string, key = ''): string {
   const callback = inputCallback(inputId);
-  const address = 'url' in callback ? callback.url : callback.path;
+  return 'url' in callback
+    ? `Callback URL:  ${callback.url}${key}`
+    : `Callback path: ${callback.path}${key}  (set ARCHIE_PUBLIC_URL to print the full URL)`;
+}
+
+/** The key in the form the input's sender presents it. */
+function printKey(input: Input, secret: string, print: (line: string) => void): void {
   const { token, signingSecret } = keyForms(secret);
-  print(
-    'url' in callback
-      ? `Callback URL:  ${address}`
-      : `Callback path: ${address}  (set ARCHIE_PUBLIC_URL to print the full URL)`,
-  );
-  print('The sender uses one of:');
-  print(`  A URL only:       ${address}/${token}`);
-  print(`  A header:         Authorization: Bearer ${token}`);
-  print('                    Idempotency-Key makes retries safe.');
-  print(`  A signed webhook: ${signingSecret}`);
-  print(
-    '                    Standard Webhooks headers webhook-id, webhook-timestamp, webhook-signature.',
-  );
-  print('The key is shown this once. Store it with the sender now.');
+  if (input.auth === 'url') {
+    print(callbackLine(input.id, `/${token}`));
+    print('The URL holds the key and is shown this once. Store it with the sender now.');
+    return;
+  }
+  print(`Secret:        ${input.auth === 'bearer' ? token : signingSecret}`);
+  print('The secret is shown this once. Store it with the sender now.');
 }
 
 async function rotate(
@@ -159,19 +184,20 @@ async function rotate(
   const rotation = await rotateKey(services, OPERATOR, liveInput(services, id).id);
   if (!rotation) throw new Error(`Input ${id} was deleted`);
   print(`Rotated the key of input ${id}. The old key no longer works.`);
-  printConnection(id, rotation.secret, print);
+  printKey(rotation.input, rotation.secret, print);
   if (rotation.leftBehind.length > 0)
     print(
       `An old secret file could not be removed and is unused: ${rotation.leftBehind.join(', ')}`,
     );
 }
 
-type Row = readonly [string, string, string, string, string, string];
+type Row = readonly [string, string, string, string, string, string, string];
 
-function formatRow([input, state, created, receipts, ignored, waiting]: Row): string {
+function formatRow([input, state, auth, created, receipts, ignored, waiting]: Row): string {
   return [
     input.padEnd(26),
     state.padEnd(7),
+    auth.padEnd(6),
     created.padEnd(10),
     receipts.padStart(8),
     ignored.padStart(7),
@@ -185,12 +211,13 @@ async function list(services: OperatorServices, print: (line: string) => void): 
     print('No inputs yet. Create one with `npm run incoming -- create`.');
     return;
   }
-  print(formatRow(['Input', 'State', 'Created', 'Receipts', 'Ignored', 'Waiting']));
+  print(formatRow(['Input', 'State', 'Auth', 'Created', 'Receipts', 'Ignored', 'Waiting']));
   for (const { input, createdAt, receipts, ignored, pendingHandoffs } of summaries) {
     print(
       formatRow([
         input.id,
         input.state,
+        INPUT_AUTH_WORD[input.auth],
         new Date(createdAt).toISOString().slice(0, 10),
         String(receipts),
         String(ignored),

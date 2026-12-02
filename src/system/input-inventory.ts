@@ -3,7 +3,7 @@
 import { DEFAULT_DISPATCH_POLICY } from '../incoming/dispatcher.js';
 import type { InputServices } from '../incoming/inputs.js';
 import type { DeliveryRecord } from '../incoming/store.js';
-import type { Input, Receipt } from '../incoming/types.js';
+import { INPUT_AUTH_WORD, type Input, type Receipt } from '../incoming/types.js';
 import type { TaskMetadata } from '../types/task.js';
 import type { Trigger } from '../types/trigger.js';
 import { reservedTaskId, ROUTINE_CONSUMER_KIND, startedUnrecorded } from './routine-handoff.js';
@@ -93,7 +93,7 @@ export function routineDestination(routine: Trigger): string {
 
 function describeInput({ input, latest, routines }: InputListing): string {
   const lines = [
-    `• ${inputName(input)} — ${input.state}, ${
+    `• ${inputName(input)} — ${input.state}, ${INPUT_AUTH_WORD[input.auth]}, ${
       input.owner ? `owned by <@${input.owner}>` : 'managed by the operator'
     }; ${latest ? `last delivery ${utc(latest.receivedAt)}` : 'no delivery on record'}`,
   ];

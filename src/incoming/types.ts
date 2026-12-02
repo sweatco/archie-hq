@@ -28,9 +28,15 @@ export const inputFilterSchema = z.array(pointerCheckSchema).max(16);
 /** One bounded test of an event. An event kind is a check on `/type`. */
 export type PointerCheck = z.infer<typeof pointerCheckSchema>;
 
-export const deliveryAuthSchema = z.enum(['url', 'bearer', 'signature']);
-/** How a delivery showed that its sender holds the input's key: in the callback URL, in the `Authorization` header, or with a Standard Webhooks signature. */
-export type DeliveryAuth = z.infer<typeof deliveryAuthSchema>;
+export const inputAuthSchema = z.enum(['standard_webhooks', 'bearer', 'url']);
+/** How a sender shows it holds the input's key: a Standard Webhooks signature, the `Authorization` header, or the last segment of the callback URL. */
+export type InputAuth = z.infer<typeof inputAuthSchema>;
+/** What the CLI and listings call each. */
+export const INPUT_AUTH_WORD: Record<InputAuth, string> = {
+  standard_webhooks: 'signed',
+  bearer: 'bearer',
+  url: 'url',
+};
 export type InputState = 'enabled' | 'paused' | 'deleted';
 
 /** The shape `createInput` mints. */
@@ -40,6 +46,7 @@ export interface Input {
   /** Random and unguessable; public enough to appear in the callback URL and in logs. */
   id: string;
   state: InputState;
+  auth: InputAuth;
   secretRefs: string[];
   /** Every check must pass before any consumer is asked to match. */
   filter: PointerCheck[];
@@ -79,8 +86,6 @@ export interface Receipt {
   /** `open` while a handoff is pending. */
   outcome: 'open' | 'closed' | 'ignored';
   ignoredReason: IgnoredReason | null;
-  /** Null on a receipt recorded before deliveries noted it. */
-  auth: DeliveryAuth | null;
   /** Deliveries that reused this key with different content. */
   conflicts: number;
   receivedAt: number;

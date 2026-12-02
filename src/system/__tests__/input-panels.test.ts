@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { keyForms } from '../../incoming/authenticate.js';
 import type { ConnectionStatus } from '../../incoming/inputs.js';
-import type { DeliveryAuth, Input } from '../../incoming/types.js';
+import type { Input, InputAuth } from '../../incoming/types.js';
 import { expectDefined } from '../../test-support/assertions.js';
 import type { Trigger } from '../../types/trigger.js';
 import type { InputListing } from '../input-inventory.js';
@@ -14,7 +14,6 @@ import {
   settingsNoticeView,
   settingsOrigin,
   settingsView,
-  shownConnection,
   withInputDeleted,
   withInputState,
 } from '../input-panels.js';
@@ -22,6 +21,7 @@ import {
 const INPUT: Input = {
   id: 'inp-AAAAAAAAAAAAAAAAAAAAAA',
   state: 'enabled',
+  auth: 'standard_webhooks',
   secretRefs: ['sec-1'],
   filter: [],
   routines: ['trg-20261124-0900-notes1'],
@@ -50,110 +50,73 @@ describe('the button under an approved routine', () => {
 });
 
 describe('the Settings window', () => {
-  const { token, signingSecret } = keyForms(KEY);
-  const received = (auth: DeliveryAuth): ConnectionStatus => ({
-    ...QUIET,
-    lastReceipt: {
-      receivedAt: 1_800_000_000_000,
-      outcome: 'closed',
-      ignoredReason: null,
-      auth,
-      started: true,
-    },
+  const { token } = keyForms(KEY);
+
+  it('shows a signed input its callback URL and a masked signing secret', () => {
+    const shown = text(settingsView({ input: INPUT, callback: CALLBACK, status: QUIET }));
+
+    expect(shown).toContain(`\`${CALLBACK.url}\``);
+    expect(shown).toContain('*Signing secret*');
+    expect(shown).toContain('input_show_key');
+    expect(shown).not.toContain(KEY);
   });
 
-  it('opens a new input on a URL alone, with its key masked', () => {
-    const view = settingsView({ input: INPUT, callback: CALLBACK, status: QUIET });
-    const shown = text(view);
+  it('masks the key inside the URL of a URL-only input until the owner asks', () => {
+    const shown = text(
+      settingsView({ input: { ...INPUT, auth: 'url' }, callback: CALLBACK, status: QUIET }),
+    );
 
     expect(shown).toContain(`\`${CALLBACK.url}/\`••••`);
     expect(shown).toContain('Show URL');
     expect(shown).toContain('Anyone who has this URL can send events.');
     expect(shown).not.toContain(token);
-    expect(shownConnection(view.private_metadata ?? '')).toBe('url');
   });
 
-  it.each<[DeliveryAuth, string]>([
-    ['url', `\`${CALLBACK.url}/${token}\``],
-    ['bearer', `\`Authorization: Bearer ${token}\``],
-    ['signature', `\`${signingSecret}\``],
-  ])(
-    'shows the key the %s way once the owner asked, with no second reveal',
-    (connection, value) => {
-      const shown = text(
-        settingsView({ input: INPUT, callback: CALLBACK, status: QUIET, connection, key: KEY }),
-      );
+  it.each<[InputAuth, string, string]>([
+    ['standard_webhooks', 'A signed webhook', `\`${KEY}\``],
+    ['bearer', 'A URL and a header', `\`Authorization: Bearer ${token}\``],
+    ['url', 'A URL only', `\`${CALLBACK.url}/${token}\``],
+  ])('shows a %s input its key the way its sender presents it', (auth, label, value) => {
+    const view = settingsView({
+      input: { ...INPUT, auth },
+      callback: CALLBACK,
+      status: QUIET,
+      key: KEY,
+    });
 
-      expect(shown).toContain(value);
-      expect(shown).not.toContain('input_show_key');
-    },
-  );
-
-  it.each<[DeliveryAuth, string]>([
-    ['bearer', '*Header*'],
-    ['signature', '*Signing secret*'],
-  ])('shows the plain callback URL and a masked key for %s', (connection, label) => {
-    const shown = text(
-      settingsView({ input: INPUT, callback: CALLBACK, status: QUIET, connection }),
-    );
-
-    expect(shown).toContain(`\`${CALLBACK.url}\``);
-    expect(shown).toContain(label);
-    expect(shown).toContain('Show key');
-    expect(shown).not.toContain(token);
-    expect(shown).not.toContain(signingSecret);
-  });
-
-  it('opens on the way the last delivery used and marks it in the menu', () => {
-    const view = settingsView({ input: INPUT, callback: CALLBACK, status: received('bearer') });
-
-    const [, menu] = view.blocks;
-    expect(menu).toMatchObject({
+    expect(text(view)).toContain(value);
+    expect(view.blocks[1]).toMatchObject({
       block_id: INPUT.id,
       accessory: {
         action_id: 'input_choose_connection',
-        initial_option: { value: 'bearer' },
-        options: [
-          { text: { text: 'A URL only' }, value: 'url' },
-          { text: { text: 'A URL and a header · in use' }, value: 'bearer' },
-          { text: { text: 'A signed webhook' }, value: 'signature' },
-        ],
+        initial_option: { text: { text: label }, value: auth },
       },
     });
-    expect(text(view)).toContain('*Header*');
   });
 
-  it('shows the way the owner chose, whatever the last delivery used', () => {
-    const view = settingsView({
-      input: INPUT,
-      callback: CALLBACK,
-      status: received('bearer'),
-      connection: 'signature',
-    });
+  it('offers the three ways to connect and asks before changing', () => {
+    const [, menu] = settingsView({ input: INPUT, callback: CALLBACK, status: QUIET }).blocks;
 
-    expect(shownConnection(view.private_metadata ?? '')).toBe('signature');
-    expect(text(view)).toContain('*Signing secret*');
-    expect(text(view)).toContain('A URL and a header · in use');
+    expect(menu).toMatchObject({
+      accessory: {
+        options: [{ value: 'standard_webhooks' }, { value: 'bearer' }, { value: 'url' }],
+        confirm: { title: { text: 'Change how the sender connects?' } },
+      },
+    });
+  });
+
+  it('shows the key once the owner asked for it, and offers no second reveal', () => {
+    const shown = text(settingsView({ input: INPUT, callback: CALLBACK, status: QUIET, key: KEY }));
+
+    expect(shown).toContain(KEY);
+    expect(shown).not.toContain('input_show_key');
   });
 
   it('keeps the key out of what Slack sends back with a click', () => {
     const view = settingsView({ input: INPUT, callback: CALLBACK, status: QUIET, key: KEY });
 
-    expect(view.private_metadata).toBe('{"connection":"url"}');
-    expect(text(view.blocks.filter((block) => block.type === 'actions'))).not.toContain(token);
-  });
-
-  it('says why in place of a key that cannot be shown', () => {
-    const shown = text(
-      settingsView({
-        input: INPUT,
-        callback: CALLBACK,
-        status: QUIET,
-        keyNotice: 'The key can be shown only to the owner of this input.',
-      }),
-    );
-
-    expect(shown).toContain('"*URL*\\nThe key can be shown only to the owner of this input."');
+    expect(view.private_metadata).toBe('{}');
+    expect(text(view.blocks.filter((block) => block.type === 'actions'))).not.toContain(KEY);
   });
 
   it('gives the path when the deployment has no public URL configured', () => {
@@ -162,7 +125,6 @@ describe('the Settings window', () => {
         input: INPUT,
         callback: { path: '/webhooks/incoming/inp-AAAAAAAAAAAAAAAAAAAAAA' },
         status: QUIET,
-        connection: 'signature',
       }),
     );
 
@@ -179,7 +141,6 @@ describe('the Settings window', () => {
           receivedAt: 1_800_000_000_000,
           outcome: 'closed',
           ignoredReason: null,
-          auth: 'signature',
           started: true,
         },
       },
@@ -193,7 +154,6 @@ describe('the Settings window', () => {
           receivedAt: 1_800_000_000_000,
           outcome: 'closed',
           ignoredReason: null,
-          auth: 'signature',
           started: false,
         },
       },
@@ -207,7 +167,6 @@ describe('the Settings window', () => {
           receivedAt: 1_800_000_000_000,
           outcome: 'ignored',
           ignoredReason: 'filtered',
-          auth: 'signature',
           started: false,
         },
       },
@@ -227,6 +186,7 @@ describe('the Settings window', () => {
     const view = settingsView({ input: INPUT, callback: CALLBACK, status: QUIET });
 
     expect(view.blocks.map((block) => block.type)).toEqual([
+      'section',
       'section',
       'section',
       'section',

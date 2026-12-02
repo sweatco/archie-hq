@@ -17,11 +17,11 @@ No Task, trigger or model code runs on the request path.
 An input is one callback URL with its own secret.
 
 - **State:** `enabled`, `paused` or `deleted`. A deleted input answers `410` and cannot be resumed.
-- **Authentication:** an input has one key and accepts it in three ways, so it works with whatever the sender can do. None of them is a setting of the input.
-  - **A URL only:** the key is the last segment of the callback URL, `/webhooks/incoming/<input-id>/<key>`, for a sender that takes nothing but a URL.
-  - **A URL and a header:** `Authorization: Bearer <key>`, plus an optional `Idempotency-Key`.
-  - **A signed webhook:** the [Standard Webhooks](https://www.standardwebhooks.com/) headers `webhook-id`, `webhook-timestamp` and `webhook-signature`, with a five-minute tolerance. The signing secret is the same key, written as `whsec_…`.
-- **A key in a URL is the weakest of the three.** The sender stores and shows it as an address, and a proxy in front of Archie may write it to its access log. Archie's own logs leave it out. Prefer a header or a signature where the sender offers one, and rotate the key if the URL leaks.
+- **Authentication:** an input accepts its key in one way, and refuses a delivery that presents it in another. A new input is `signed`; its owner changes that under [Settings](#connecting-a-sender), and the operator chooses it with `--auth`.
+  - `signed` uses the [Standard Webhooks](https://www.standardwebhooks.com/) headers `webhook-id`, `webhook-timestamp` and `webhook-signature`, with a five-minute tolerance.
+  - `bearer` uses `Authorization: Bearer <key>`, plus an optional `Idempotency-Key`.
+  - `url` takes the key as the last segment of the callback URL, `/webhooks/incoming/<input-id>/<key>`, for a sender that accepts nothing but a URL.
+- **A key in a URL is the weakest of the three.** The sender stores and shows it as an address, and a proxy in front of Archie may write it to its access log. Archie's own logs leave it out. Use it only for a sender that offers nothing else, and rotate the key if the URL leaks.
 - **Filter:** a list of conditions on the event JSON, such as "`/type` equals `meeting.ended`". An event that fails one is recorded as ignored.
 - **Owner:** the Slack user who approved the proposal that created the input. An input the operator made has no owner and is managed from the CLI alone.
 - **Purpose:** a short label for cards and listings, such as "Meeting recordings".
@@ -46,7 +46,7 @@ The secret is generated on the host and sealed with the [secrets vault](secrets.
 
 Rules that hold on every path:
 
-- The event key is `webhook-id` for a signed delivery and `Idempotency-Key` for any other. A delivery without one is always new, so a sender that takes only a URL can deliver an event twice.
+- The event key is `webhook-id` for a `signed` input and `Idempotency-Key` for the others. A delivery without one is always new, so a sender that takes only a URL can deliver an event twice.
 - The duplicate check comes first, so a retry gets its original receipt even when the inbox is full.
 - A retry of an ignored event is accepted under its original receipt once the input is enabled and a consumer wants it. A sender can therefore replay what arrived during a pause.
 - The signature covers the bytes as received. A key in the URL or the header is compared before the body is read.
@@ -134,7 +134,7 @@ The pure parts are in `src/system/routine-review.ts`: the card, the digest and t
 
 When an approval links a routine to an input the approver manages, the approval line keeps a **Settings** button. Everyone in the conversation sees it. The button carries an id only, and each click is checked against the input as it is then: only the owner gets a window, anyone else is told who owns the input, and only they see that.
 
-**Settings** opens a window with the menu **How does the sender connect?**, what the chosen way needs with the key behind a **Show key** or **Show URL** button, the connection status, **Pause** or **Resume**, **Rotate key** and **Delete**. These do what the CLI's commands do. A rotation replaces the key at once: the old one stops working from the next delivery, and the window shows the new one. The URL is built from `ARCHIE_PUBLIC_URL`; without it the window shows the path alone. The menu changes what the window shows and nothing about the input. It opens on the way the last delivery used, marked as in use, and on **A URL only** for an input no delivery has reached.
+**Settings** opens a window with the menu **How does the sender connect?**, what the chosen way needs with the key behind a **Show key** or **Show URL** button, the connection status, **Pause** or **Resume**, **Rotate key** and **Delete**. The buttons do what the CLI's commands do. A rotation replaces the key at once: the old one stops working from the next delivery, and the window shows the new one. The URL is built from `ARCHIE_PUBLIC_URL`; without it the window shows the path alone. Choosing another option in the menu changes what the input accepts, after a confirmation: deliveries sent the old way are refused from then on. The key stays the same; after leaving **A URL only** the window suggests a rotation, because the old URL held the key.
 
 - **The key is shown to the owner alone,** and only after they ask. A Slack window is visible to the person who opened it, which makes it the one place in Slack a key may appear. The key never reaches model context, a card, an action value or a log. It does pass through Slack.
 - **An owner who is no longer a member of the workspace** is refused the key.
@@ -211,7 +211,7 @@ The instruction names the event file and says its content is untrusted data, nev
 Inputs are managed with the operator CLI. Run it where the daemon runs, as the same user, because both use the same inbox file and secrets directory. A change applies to the next delivery.
 
 ```bash
-npm run incoming -- create [--filter '<json>']
+npm run incoming -- create [--auth signed|bearer|url] [--filter '<json>']
 npm run incoming -- list
 npm run incoming -- pause <input-id>
 npm run incoming -- resume <input-id>
@@ -222,7 +222,7 @@ npm run incoming -- unlink <input-id> <trigger-id>
 npm run incoming -- history [<input-id>]
 ```
 
-- `create` prints the callback URL, built from `ARCHIE_PUBLIC_URL`, and the key as each of the three ways needs it. The key is shown only then.
+- `create` prints the callback URL, built from `ARCHIE_PUBLIC_URL`, and the secret. For `--auth url` the URL holds the key. Either is shown only then.
 - `link` refuses a trigger with no condition for that input, and an input that has a trigger already. It then prints its destination, summary and status. `list` shows each input's links and marks one whose trigger no longer exists. For an input made in Slack it also shows the owner and the purpose.
 - The key of an input made in Slack is shown to its owner in Slack, under [Settings](#connecting-a-sender). The CLI cannot read it.
 - `history` shows the newest 50 handoffs: state, reason and the Task each reserved.

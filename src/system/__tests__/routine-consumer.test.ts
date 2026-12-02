@@ -55,7 +55,10 @@ let baseUrl: string;
 let deliveries: number;
 
 async function sender(filter?: PointerCheck[]): Promise<Sender> {
-  const { input, secret } = await createInput({ store, secrets }, { filter });
+  const { input, secret } = await createInput(
+    { store, secrets },
+    { auth: 'standard_webhooks', filter },
+  );
   return { inputId: input.id, secret };
 }
 

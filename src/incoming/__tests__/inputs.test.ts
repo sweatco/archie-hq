@@ -13,6 +13,7 @@ import {
   mayManageInput,
   revealKey,
   rotateKey,
+  setInputAuth,
 } from '../inputs.js';
 import { noteRefusedDelivery } from '../refusals.js';
 import { vaultInputSecrets, type InputSecrets } from '../secrets.js';
@@ -43,13 +44,13 @@ it('removes the sealed secret when the input row cannot be saved', async () => {
     throw new Error('disk is full');
   });
 
-  await expect(createInput({ store, secrets }, {})).rejects.toThrow('disk is full');
+  await expect(createInput({ store, secrets }, { auth: 'bearer' })).rejects.toThrow('disk is full');
 
   expect(readdirSync(secretsDir)).toEqual([]);
 });
 
 it('finishes removing secrets when an interrupted deletion is repeated', async () => {
-  const { input } = await createInput({ store, secrets }, {});
+  const { input } = await createInput({ store, secrets }, { auth: 'standard_webhooks' });
   vi.spyOn(secrets, 'remove').mockRejectedValueOnce(new Error('file is busy'));
 
   await expect(deleteInput({ store, secrets }, input.id)).rejects.toThrow('file is busy');
@@ -68,7 +69,7 @@ const ROUTINE_ID = 'trg-20261124-0900-notes1';
 it('keeps the owner, the purpose and the routine it was created for', async () => {
   const { input } = await createInput(
     { store, secrets },
-    { owner: 'U0DANA', purpose: 'Deploys', routine: ROUTINE_ID },
+    { auth: 'bearer', owner: 'U0DANA', purpose: 'Deploys', routine: ROUTINE_ID },
   );
 
   expect(store.input(input.id)).toMatchObject({
@@ -79,7 +80,7 @@ it('keeps the owner, the purpose and the routine it was created for', async () =
 });
 
 it('discards an input no delivery reached, leaving no record and no secret', async () => {
-  const { input } = await createInput({ store, secrets }, { owner: 'U0DANA' });
+  const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
 
   await discardInput({ store, secrets }, input.id);
 
@@ -89,12 +90,11 @@ it('discards an input no delivery reached, leaving no record and no secret', asy
 });
 
 it('deletes an input a delivery already reached when it is discarded', async () => {
-  const { input } = await createInput({ store, secrets }, { owner: 'U0DANA' });
+  const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
   store.receive(
     {
       inputId: input.id,
       binding: 'generic',
-      auth: 'bearer',
       digest: 'd1',
       body: Buffer.from('{}'),
       eventKey: 'msg_1',
@@ -110,7 +110,7 @@ it('deletes an input a delivery already reached when it is discarded', async () 
 });
 
 it('gives an input made without an owner to the operator alone', async () => {
-  const { input } = await createInput({ store, secrets }, {});
+  const { input } = await createInput({ store, secrets }, { auth: 'bearer' });
 
   expect(store.input(input.id)).toMatchObject({ owner: null, purpose: '' });
   expect(mayManageInput(input, OPERATOR)).toBe(true);
@@ -118,7 +118,7 @@ it('gives an input made without an owner to the operator alone', async () => {
 });
 
 it('lets the owner and the operator link a routine, and nobody else', async () => {
-  const { input } = await createInput({ store, secrets }, { owner: 'U0DANA' });
+  const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
 
   expect(linkRoutine(store, EVE, input.id, ROUTINE_ID)).toEqual({
     status: 'refused',
@@ -132,7 +132,7 @@ it('lets the owner and the operator link a routine, and nobody else', async () =
 });
 
 it('gives an input to one routine, even for those who manage it', async () => {
-  const { input } = await createInput({ store, secrets }, { owner: 'U0DANA' });
+  const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
   linkRoutine(store, DANA, input.id, ROUTINE_ID);
 
   for (const actor of [DANA, OPERATOR])
@@ -144,7 +144,7 @@ it('gives an input to one routine, even for those who manage it', async () => {
 });
 
 it('refuses a link to an input that is unknown or deleted', async () => {
-  const { input } = await createInput({ store, secrets }, { owner: 'U0DANA' });
+  const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
   await deleteInput({ store, secrets }, input.id);
 
   expect(linkRoutine(store, DANA, input.id, ROUTINE_ID)).toEqual({
@@ -158,7 +158,10 @@ it('refuses a link to an input that is unknown or deleted', async () => {
 });
 
 it('shows a key to the owner and to nobody else', async () => {
-  const { input, secret } = await createInput({ store, secrets }, { owner: 'U0DANA' });
+  const { input, secret } = await createInput(
+    { store, secrets },
+    { auth: 'bearer', owner: 'U0DANA' },
+  );
 
   await expect(revealKey({ store, secrets }, DANA, input.id)).resolves.toEqual({
     status: 'revealed',
@@ -175,7 +178,7 @@ it('shows a key to the owner and to nobody else', async () => {
 });
 
 it('says so when a key cannot be read', async () => {
-  const { input } = await createInput({ store, secrets }, { owner: 'U0DANA' });
+  const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
   vi.spyOn(secrets, 'read').mockRejectedValue(new Error('bad key file'));
 
   await expect(revealKey({ store, secrets }, DANA, input.id)).resolves.toEqual({
@@ -186,7 +189,7 @@ it('says so when a key cannot be read', async () => {
 });
 
 it('reports the newest delivery and the last refusal of an input, and nothing for a new one', async () => {
-  const { input } = await createInput({ store, secrets }, { owner: 'U0DANA' });
+  const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
   expect(await connectionStatus({ store, secrets }, input)).toEqual({
     keyReadable: true,
     lastReceipt: null,
@@ -194,13 +197,7 @@ it('reports the newest delivery and the last refusal of an input, and nothing fo
   });
 
   // No routine is linked, so an authenticated delivery is recorded and not acted on.
-  const delivery = {
-    inputId: input.id,
-    binding: 'generic',
-    auth: 'bearer' as const,
-    digest: 'd1',
-    body: Buffer.from('{}'),
-  };
+  const delivery = { inputId: input.id, binding: 'generic', digest: 'd1', body: Buffer.from('{}') };
   store.receive({ ...delivery, eventKey: 'msg_1', receivedAt: 1000 }, []);
   store.receive({ ...delivery, eventKey: 'msg_2', receivedAt: 2000 }, []);
   noteRefusedDelivery(input.id, 3000);
@@ -211,7 +208,6 @@ it('reports the newest delivery and the last refusal of an input, and nothing fo
       receivedAt: 2000,
       outcome: 'ignored',
       ignoredReason: 'filtered',
-      auth: 'bearer',
       started: false,
     },
     lastRefusedAt: 3000,
@@ -219,13 +215,12 @@ it('reports the newest delivery and the last refusal of an input, and nothing fo
 });
 
 it('tells a delivery that started its routine from one that was skipped', async () => {
-  const { input } = await createInput({ store, secrets }, { owner: 'U0DANA' });
+  const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
   const routine = [{ kind: 'routine', consumerId: 'trg-20261121-0900-notes1', snapshot: '{}' }];
   const delivered = async (eventKey: string, state: 'accepted' | 'skipped') => {
     const delivery = {
       inputId: input.id,
       binding: 'generic',
-      auth: 'bearer' as const,
       digest: 'd1',
       body: Buffer.from('{}'),
     };
@@ -241,8 +236,37 @@ it('tells a delivery that started its routine from one that was skipped', async 
   expect(await delivered('msg_2', 'skipped')).toMatchObject({ outcome: 'closed', started: false });
 });
 
+it('makes a signed input unless told otherwise', async () => {
+  const { input, secret } = await createInput({ store, secrets }, {});
+
+  expect(input.auth).toBe('standard_webhooks');
+  expect(secret).toMatch(/^whsec_/);
+});
+
+it('changes how the sender connects for those who manage the input, and nobody else', async () => {
+  const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
+
+  expect(setInputAuth(store, EVE, input.id, 'url')).toBeNull();
+  expect(store.input(input.id)?.auth).toBe('bearer');
+
+  expect(setInputAuth(store, DANA, input.id, 'url')).toMatchObject({
+    auth: 'url',
+    revision: input.revision + 1,
+  });
+  expect(setInputAuth(store, OPERATOR, input.id, 'url')).toMatchObject({
+    revision: input.revision + 1,
+  });
+  expect(store.input(input.id)?.auth).toBe('url');
+
+  await deleteInput({ store, secrets }, input.id);
+  expect(setInputAuth(store, DANA, input.id, 'bearer')).toBeNull();
+});
+
 it('replaces the key for the owner and for the operator, and removes the old one', async () => {
-  const { input, secret } = await createInput({ store, secrets }, { owner: 'U0DANA' });
+  const { input, secret } = await createInput(
+    { store, secrets },
+    { auth: 'standard_webhooks', owner: 'U0DANA' },
+  );
   const [oldRef] = input.secretRefs;
 
   const byOwner = await rotateKey({ store, secrets }, DANA, input.id);
@@ -261,7 +285,10 @@ it('replaces the key for the owner and for the operator, and removes the old one
 });
 
 it('rotates nothing for anyone else, or for an input that is unknown or deleted', async () => {
-  const { input, secret } = await createInput({ store, secrets }, { owner: 'U0DANA' });
+  const { input, secret } = await createInput(
+    { store, secrets },
+    { auth: 'bearer', owner: 'U0DANA' },
+  );
 
   expect(await rotateKey({ store, secrets }, EVE, input.id)).toBeNull();
   expect(await revealKey({ store, secrets }, DANA, input.id)).toEqual({
@@ -276,7 +303,7 @@ it('rotates nothing for anyone else, or for an input that is unknown or deleted'
 });
 
 it('still hands over the new key when the old file cannot be removed', async () => {
-  const { input } = await createInput({ store, secrets }, { owner: 'U0DANA' });
+  const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
   const [oldRef] = input.secretRefs;
   vi.spyOn(secrets, 'remove').mockRejectedValueOnce(new Error('file is busy'));
 

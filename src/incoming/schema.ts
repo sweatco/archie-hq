@@ -59,8 +59,11 @@ const MIGRATIONS: readonly string[] = [
     ALTER TABLE inputs ADD COLUMN purpose TEXT NOT NULL DEFAULT '';
   `,
   `
-    ALTER TABLE inputs DROP COLUMN auth;
-    ALTER TABLE receipts ADD COLUMN auth TEXT CHECK(auth IN ('url','bearer','signature'));
+    ALTER TABLE inputs RENAME COLUMN auth TO auth_v1;
+    ALTER TABLE inputs ADD COLUMN auth TEXT NOT NULL DEFAULT 'standard_webhooks'
+      CHECK(auth IN ('standard_webhooks','bearer','url'));
+    UPDATE inputs SET auth = auth_v1;
+    ALTER TABLE inputs DROP COLUMN auth_v1;
   `,
 ];
 

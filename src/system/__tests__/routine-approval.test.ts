@@ -341,7 +341,9 @@ describe('a card that no longer shows the proposal', () => {
     const approval = await approve(await stored(card), EVE);
 
     expect(approval.status).toBe('approved');
-    expect(inputs()).toMatchObject([{ owner: 'U0EVE', purpose: 'Deploys' }]);
+    expect(inputs()).toMatchObject([
+      { owner: 'U0EVE', purpose: 'Deploys', auth: 'standard_webhooks' },
+    ]);
   });
 });
 
