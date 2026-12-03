@@ -179,7 +179,7 @@ Opening a pin needs no new tool: the PM already has `read_thread` for a message,
 With `ARCHIE_CONVERSATION_RECORD=true` (off by default), every task with a Slack destination gets a `<conversation_record>` block at spawn, built by `src/connectors/slack/conversation-record.ts`:
 
 - **Recent messages.** The last 20 top-level messages of the conversation, read live with `fetchChannelHistory`, each cut to 400 characters. In a channel this includes messages that did not address Archie. They are read only when a task spawns; they never wake one.
-- **Other tasks.** Up to 10 rows from the conversation's [work index](persistence.md#work-index): thread, state, title, requester and the last thing the task told the user.
+- **Other tasks.** Up to 10 rows from the conversation's [work index](persistence.md#work-index): thread, state, title, requester and the last thing the task told the user, with a link to the thread once the workspace address is known. The link is built when the block is rendered and is not stored on the row.
 
 A [home](#home) gets the block whatever the flag says: the record is how a home remembers its conversation.
 

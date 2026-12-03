@@ -9,7 +9,7 @@ import { logger } from '../../system/logger.js';
 import { loadWorkRows } from '../../tasks/work-index.js';
 import type { TaskMetadata } from '../../types/task.js';
 import { escapeXml } from './channel-pins.js';
-import { fetchChannelHistory, isChannelShared } from './client.js';
+import { buildThreadUrl, fetchChannelHistory, isChannelShared } from './client.js';
 import { renderMessageBody, shouldRedact } from './message-body.js';
 import { normalisePinText, truncateTo } from './pin-summary.js';
 
@@ -86,12 +86,15 @@ export function renderConversationRecord(record: ConversationRecord): string {
       `<message${attr('ts', message.ts)}${attr('at', minute(Number(message.ts) * 1000))}${attr('by', message.author)}>` +
       `${escapeXml(message.text)}</message>`,
   );
-  const tasks = record.work.map(
-    (row) =>
+  const tasks = record.work.map((row) => {
+    // The link is built here and not stored on the row: it depends only on the workspace, and a stored one would be missing from every row written before it was known.
+    const url = buildThreadUrl(record.conversation, row.threadTs) ?? undefined;
+    return (
       `<task${attr('thread_ts', row.threadTs)}${attr('state', row.state)}${attr('title', row.title)}` +
-      `${attr('requested_by', row.requestedBy)}${attr('updated', minute(Date.parse(row.updatedAt)))}>` +
-      `${escapeXml(normalisePinText(row.lastReply ?? ''))}</task>`,
-  );
+      `${attr('requested_by', row.requestedBy)}${attr('updated', minute(Date.parse(row.updatedAt)))}${attr('url', url)}>` +
+      `${escapeXml(normalisePinText(row.lastReply ?? ''))}</task>`
+    );
+  });
   const stream =
     record.stream === null
       ? '<recent_messages unavailable="true"/>'
@@ -103,7 +106,7 @@ export function renderConversationRecord(record: ConversationRecord): string {
     '`recent_messages` are its latest top-level messages, oldest first, whether or not they addressed you. ' +
     "`other_tasks` are Archie's other tasks here, newest first; each line is the last thing that task told the user, cut short. " +
     '`working` is running now, `waiting` has replied and waits on a person (not necessarily finished), `stopped` was stopped. ' +
-    'To rely on a thread, open it first with `read_thread`, passing channel_id and its ts or thread_ts.">\n' +
+    'To rely on a thread, open it first with `read_thread`, passing channel_id and its ts or thread_ts. `url` opens the thread in Slack.">\n' +
     `${stream}\n${block('other_tasks', tasks)}\n` +
     '</conversation_record>'
   );
