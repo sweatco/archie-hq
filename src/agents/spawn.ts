@@ -973,6 +973,7 @@ Shared folder: ${sharedPath} [READ-ONLY]
           for await (const event of agentQuery) {
             if (event.type === 'assistant') recordSubagentToolUses(event, subagentToolUseIds);
             if (event.type === 'assistant' && !event.parent_tool_use_id) {
+              task.noteContextUsage(event.message.usage);
               turnInputId ??= event.user_message_uuids?.[0] ?? event.user_message_uuid;
               if (event.message.stop_reason === 'refusal') {
                 refusal = event;
