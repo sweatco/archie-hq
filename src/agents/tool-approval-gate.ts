@@ -389,7 +389,7 @@ async function decideCall(
   if (outcome === 'unavailable') {
     return deny(
       `\`${call.tool}\` needs human approval, and an approval can only be requested from a work thread, not from here. ` +
-        `Nothing ran and nothing was posted. Tell the person this request needs a thread of its own.`,
+        `Nothing ran and nothing was posted. If the person's request needs this call, hand the request to a work task with start_work.`,
     );
   }
 
