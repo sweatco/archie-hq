@@ -71,9 +71,9 @@ import { MessageQueue } from '../../agents/message-queue.js';
 import { AGENT_PROMPTS } from '../../agents/prompts.js';
 import { loadChannelStore } from '../../system/channel-store.js';
 import { expectDefined } from '../../test-support/assertions.js';
-import type { SlackAuthor, SlackThread } from '../../types/task.js';
+import type { SlackAuthor, SlackChannel, SlackThread } from '../../types/task.js';
 import { withHome } from '../home.js';
-import { APPROVAL_OUTCOMES, PAUSE_OUTCOMES } from '../outcomes.js';
+import { APPROVAL_OUTCOMES, PAUSE_OUTCOMES, WORK_ASK_MAX_CHARS } from '../outcomes.js';
 import {
   RELAY_URGENT_WINDOW_MS,
   RELAY_WINDOW_MS,
@@ -147,6 +147,11 @@ function reportWakes(): string[] {
   return delivered.mock.calls
     .map(([wake]) => wake)
     .filter((wake) => wake.includes('<work_reports'));
+}
+
+/** The wakes that carried what work asks of the home, oldest first. */
+function askWakes(): string[] {
+  return delivered.mock.calls.map(([wake]) => wake).filter((wake) => wake.includes('<work_asks'));
 }
 
 async function outbox(): Promise<{ taskId: string; state: string }[]> {
@@ -479,6 +484,120 @@ describe('who reports', () => {
     await work.reportOutcome('done', 'Fixed.');
 
     expect(work.metadata.outcome).toBeUndefined();
+    expect(await outbox()).toEqual([]);
+  });
+});
+
+// A work task cannot post in the stream or start separate work. It can ask the home, and the ask travels the road its reports travel, so the home meets it in a turn in which it can post and cannot start work.
+describe('a work task asking the home', () => {
+  const ASK = 'The Android build has the same bug. Ask whether a separate task should fix it.';
+
+  it('reaches the home in a block of its own, in a wake that opens no request', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    const parked = await withHome(DM, async (home) => home.taskId);
+
+    expect(await work.askHome(ASK)).toBe(true);
+    await pass(RELAY_WINDOW_MS - 1);
+    expect(askWakes()).toEqual([]);
+    await pass(1);
+
+    const wakes = askWakes();
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]).toContain(`<ask task="${work.taskId}" title="CI on main"`);
+    expect(wakes[0]).toContain(ASK);
+    expect(wakes[0]).toContain(
+      'Work you handed over asks you for something. No person wrote to you',
+    );
+    expect(wakes[0]).not.toContain('<work_reports');
+    expect(await outbox()).toEqual([]);
+    const home = expectDefined(activeTasks.get(parked));
+    expect(home.metadata.home?.open_ts ?? []).toEqual([]);
+    expect(await startWork(home, { request: FIRST, brief: 'Fix Android too.' })).toEqual({
+      outcome: 'refused',
+      reason: 'request_closed',
+    });
+  });
+
+  it('waits beside the task’s report, and a newer ask replaces an older one', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+
+    await work.askHome('First thought.');
+    await work.reportOutcome('done', 'Fixed.');
+    await work.askHome('Second thought.');
+
+    expect(await outbox()).toEqual([
+      { taskId: work.taskId, state: 'done' },
+      { taskId: work.taskId, state: 'ask' },
+    ]);
+    await pass(RELAY_WINDOW_MS);
+    expect(askWakes()).toHaveLength(1);
+    expect(askWakes()[0]).toContain('Second thought.');
+    expect(askWakes()[0]).not.toContain('First thought.');
+    expect(askWakes()[0]).toContain('<work_reports');
+    expect(askWakes()[0]).toContain('Fixed.');
+  });
+
+  // An ask is not a statement about the work that a later message could make untrue, so nothing withdraws it.
+  it('still reaches the home after the task heard from someone', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+
+    await work.askHome(ASK);
+    await work.sendMessage('The person wrote in the thread.');
+    await pass(RELAY_WINDOW_MS);
+
+    expect(askWakes()).toHaveLength(1);
+  });
+
+  // The bound on what a task that asks again and again can make the home post.
+  it('is held by the quiet rule, and comes with the person’s next stream message', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    await noteStreamPost(DM.id);
+    await noteStreamPost(DM.id);
+
+    await work.askHome(ASK);
+    await pass(RELAY_WINDOW_MS);
+    expect(askWakes()).toEqual([]);
+    expect(await outbox()).toEqual([{ taskId: work.taskId, state: 'ask' }]);
+
+    await homeWokenBy(SECOND);
+
+    expect(askWakes()).toHaveLength(1);
+    expect(askWakes()[0]).toContain('New message for you');
+    expect(askWakes()[0]).toContain(ASK);
+    // The person's message is an open request, and the ask must not borrow it.
+    expect(askWakes()[0]).toContain('start nothing for it in this turn');
+    expect(await outbox()).toEqual([]);
+  });
+
+  it('is stored as one bounded line', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+
+    await work.askHome(`Please say:\n\n${'x'.repeat(900)}`);
+
+    const ask = expectDefined((await loadChannelStore(DM.id))?.homeOutbox?.[0]);
+    expect(ask.summary.startsWith('Please say: xxx')).toBe(true);
+    expect(ask.summary).toHaveLength(WORK_ASK_MAX_CHARS);
+  });
+
+  it('is refused for a task that no home started, with the flag off, and when it says nothing', async () => {
+    const ordinary = await Task.create();
+    await ordinary.append(requestThread(FIRST));
+    expect(await ordinary.askHome(ASK)).toBe(false);
+
+    const work = await workStartedFor(SECOND, 'CI on main');
+    expect(await work.askHome('  \n ')).toBe(false);
+    vi.stubEnv('ARCHIE_HOME', 'false');
+    expect(await work.askHome(ASK)).toBe(false);
+
+    expect(await outbox()).toEqual([]);
+  });
+
+  // Told to step out of its thread, a task does not get to speak in the main conversation through the home instead.
+  it('is refused for a task that was muted in its own thread', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    (work.metadata.channels[`slack:${DM.id}:${FIRST}`] as SlackChannel).muted = true;
+
+    expect(await work.askHome(ASK)).toBe(false);
     expect(await outbox()).toEqual([]);
   });
 });

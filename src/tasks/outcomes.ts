@@ -13,6 +13,9 @@ export function cleanSummary(summary: string): string {
   return summary.replace(/\s+/g, ' ').trim().slice(0, WORK_SUMMARY_MAX_CHARS);
 }
 
+/** What a work task asks of its conversation's home is a short note of at most this many characters. */
+export const WORK_ASK_MAX_CHARS = 600;
+
 /** An approval card posted in the work thread: the work waits on a person. Keyed by the card's kind. */
 export const APPROVAL_OUTCOMES = {
   edit_mode: 'Waiting in its thread for approval to change code.',
