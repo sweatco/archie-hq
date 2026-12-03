@@ -96,6 +96,8 @@ Work started this way reports back. Its `report_completion` takes an `outcome` a
 
 A home can also pass a stream message on to work that already has a thread in its conversation. `forward_to_work` calls `forwardToWork()` (`src/tasks/forward-work.ts`), which writes the person's message to the work task's log and wakes the task through `sendMessage`, under the same limits as a start. In the other direction, work that a home started can call `ask_home`, and the ask rides the relay to the home like a report. See [Steering running work](slack-integration.md#steering-running-work).
 
+A home's SDK session is not kept for the life of its conversation. When a home parks, `complete()` settles what becomes of the session (`settleHomeSession` in `src/tasks/rotation.ts`): past a bound of activations, context size or idle time, the home is woken once more to save its [notes](slack-integration.md#conversation-notes), and the park that ends that turn drops the session, so the next wake spawns a fresh one. See [Session rotation](slack-integration.md#session-rotation).
+
 Thread replies without an @mention are handled via the `message` listener and follow the same pipeline. In channels, messages containing the bot mention are skipped by the `message` handler (`app_mention` handles them); in DMs the `message` handler processes them too, because `app_mention` does not fire for DMs.
 
 ### Wakes carry their content

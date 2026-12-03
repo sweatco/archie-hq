@@ -89,6 +89,8 @@ Rejected summaries produce no task file and no overview row. Tasks with no desti
 
 A conversation's [home](slack-integration.md#home) is not extracted. It parks after every reply and never finishes, so each park would summarise the same growing stream again as if it were one completed task. The work tasks of the conversation are extracted as usual. A home still reads memory like any task of its destination.
 
+What a home keeps of its conversation is its [notes](slack-integration.md#conversation-notes), and those are not memory. They are one text in the conversation's channel store, written only by the home's `save_notes` and shown only to tasks whose host-resolved destination is that conversation. Nothing extracts them, searches them or copies them into `WORKDIR/memory/`, they carry no author, and no memory tool reads or writes them.
+
 ## Agent recall
 
 ```text
