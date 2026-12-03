@@ -269,6 +269,7 @@ describe('a home’s session', () => {
     expect(system).toContain('Never note a secret, a token or a password');
     expect(system).toContain('note it only once a person here has confirmed it');
     expect(system).toContain('`save_notes` replaces the whole text');
+    expect(system).toContain('That turn is not a request');
   });
 });
 
@@ -354,6 +355,48 @@ describe('the notes of a conversation, at spawn', () => {
     vi.stubEnv('ARCHIE_HOME', 'false');
 
     expect(prompt(await spawnedOptions(threadMetadata()))).not.toContain('<conversation_notes');
+  });
+});
+
+// The size of the home's context is one of the bounds its session is replaced on. It is the PM's own context that grows with the conversation, so a worker's calls must not count.
+describe('the size of a task’s context', () => {
+  const usage = {
+    input_tokens: 40,
+    cache_read_input_tokens: 51_000,
+    cache_creation_input_tokens: 960,
+  };
+  const assistant = (parent: string | null, tokens: typeof usage) =>
+    ({
+      type: 'assistant',
+      parent_tool_use_id: parent,
+      session_id: 'session-1',
+      uuid: randomUUID(),
+      message: { content: [], stop_reason: 'end_turn', usage: tokens },
+    }) as unknown as SDKMessage;
+
+  it('is read from the PM’s own model calls, and not from a worker’s', async () => {
+    queryMock.mockImplementationOnce(({ options }: QueryInput) => {
+      const stream = (async function* (): AsyncGenerator<SDKMessage, void, void> {
+        yield assistant(null, usage);
+        yield assistant('toolu_worker', { ...usage, cache_read_input_tokens: 900_000 });
+        const signal = expectDefined(options.abortController).signal;
+        if (!signal.aborted) {
+          await new Promise<void>((resolve) =>
+            signal.addEventListener('abort', () => resolve(), { once: true }),
+          );
+        }
+      })();
+      return Object.assign(stream, {
+        mcpServerStatus: async () => [],
+        interrupt: async () => undefined,
+        close: () => expectDefined(options.abortController).abort(),
+      });
+    });
+
+    await spawnedOptions(homeMetadata());
+    const home = expectDefined(spawned.at(-1));
+
+    await vi.waitFor(() => expect(home.contextTokens).toBe(52_000));
   });
 });
 

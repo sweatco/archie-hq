@@ -420,6 +420,16 @@ export const AGENT_PROMPTS = {
   },
 
   /**
+   * The wake a home gets before its session is replaced (`src/tasks/rotation.ts`): the one chance to move what the old session knows into the notes. No person wrote, and the wake opens no request.
+   */
+  saveNotes: (): string =>
+    [
+      'Your session in this conversation is about to be replaced by a fresh one. No person wrote to you, so there is no request in this turn: nothing to answer and no work to start.',
+      'The fresh session has your instructions, the conversation record and your notes, and nothing else of what was said here. Look over this session for what should last and is not in your notes yet: a decision, a standing preference, a pitfall someone pointed out, something you were asked to remember. If there is any, save the notes with `save_notes`, in full, keeping what still holds. If there is none, save nothing.',
+      'Then finish with report_completion() and no message. Post nothing in the stream.',
+    ].join('\n\n'),
+
+  /**
    * A stream message that the conversation's home passed on to work already under way (`forward_to_work`): the message as the person wrote it, then the home's note if it added one.
    */
   forwardedRequest: (entry: string, note?: string): string =>

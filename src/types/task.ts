@@ -143,6 +143,9 @@ export interface WorkOutcomeRecord {
   at: string;
 }
 
+/** Which bound a home's SDK session passed: a number of activations, a context size, or a day without a word. */
+export type RotationReason = 'activations' | 'context' | 'idle';
+
 /**
  * What a home keeps about its stream — the counterpart of what a thread task keeps on its `SlackChannel`, for a task that has no thread of its own.
  */
@@ -157,6 +160,10 @@ export interface HomeState {
   forwarded?: string[];
   /** The stream message currently holding the `:eyes:` acknowledgment. */
   ack_ts?: string;
+  /** How many times the home has been activated on its present SDK session. One of the bounds on that session (`src/tasks/rotation.ts`); starts over when the session is dropped. */
+  activations?: number;
+  /** Present while the home's session is due to be replaced, with what made it due. `saving` once the home has been woken to save its notes: the park that ends that turn drops the session. */
+  rotation?: { reason: RotationReason; saving?: boolean };
   /** Snapshot of last observed Slack-Connect / shared-channel state for the conversation. */
   isShared?: boolean;
   /** User IDs already shown the shared-channel ephemeral warning in this conversation's stream. */
