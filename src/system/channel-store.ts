@@ -90,6 +90,13 @@ export interface ChannelStreamCounters {
   postsSince: number;
 }
 
+/** The notes a conversation's home keeps about it, as one text. `src/connectors/slack/conversation-notes.ts` is the only writer. */
+export interface ChannelNotes {
+  text: string;
+  /** ISO time of the last save. */
+  updatedAt: string;
+}
+
 export interface ChannelStore {
   canvases: ChannelCanvasEntry[];
   /** file_id → true once an adopt/ignore announcement has been posted. */
@@ -111,6 +118,8 @@ export interface ChannelStore {
   /** Reports from work tasks that the home has not been given yet, oldest first. `src/tasks/relay.ts` is the only writer of this and of `homeStream`. */
   homeOutbox?: ChannelWorkReport[];
   homeStream?: ChannelStreamCounters;
+  /** What the home keeps about the conversation across its sessions. Absent until the home saves something. */
+  homeNotes?: ChannelNotes;
 }
 
 function emptyStore(): ChannelStore {
