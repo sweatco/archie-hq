@@ -167,7 +167,7 @@ describe('Task.linkRelayedRequest', () => {
       messages: [
         {
           user: { id: 'U07ARCHIE1', username: 'archie', realName: 'Archie', isBot: true },
-          ownText: '<@U07ADA0001> asked through MCP: hello',
+          ownText: 'hello',
           ts: ROOT_TS,
         },
         {

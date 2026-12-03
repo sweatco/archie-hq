@@ -5,14 +5,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MockInstance } from 'vitest';
 import type { AgentDef } from '../../../types/agent.js';
-import type { SlackAuthor, TaskMetadata } from '../../../types/task.js';
+import type { SlackAuthor, SlackThread, TaskMetadata } from '../../../types/task.js';
 import { expectDefined } from '../../../test-support/assertions.js';
 
-const { postMock, channelInfoMock, classifyMock, appendMock } = vi.hoisted(() => ({
+const { postMock, channelInfoMock, classifyMock, appendMock, titleMock } = vi.hoisted(() => ({
   postMock: vi.fn(),
   channelInfoMock: vi.fn(),
   classifyMock: vi.fn(),
   appendMock: vi.fn(),
+  titleMock: vi.fn(),
 }));
 
 vi.mock('../../../system/logger.js', () => ({
@@ -36,6 +37,7 @@ vi.mock('../../slack/client.js', async (importOriginal) => ({
   getChannelInfo: channelInfoMock,
   classifySlackMemoryScope: classifyMock,
 }));
+vi.mock('../../../tasks/title-generator.js', () => ({ generateTitleAndSync: titleMock }));
 vi.mock('../../../tasks/persistence.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../tasks/persistence.js')>()),
   appendSlackMessage: appendMock,
@@ -100,17 +102,21 @@ describe('startAsk', () => {
     });
     classifyMock.mockResolvedValue({ kind: 'user', user_id: CALLER.slackUserId });
     appendMock.mockResolvedValue('[ts] <@U07ADA0001:Ada Lovelace> in DM | msg:1 — hi');
+    titleMock.mockResolvedValue(undefined);
   });
 
-  it('posts one root in the DM, naming the caller, with their text escaped', async () => {
+  it('posts one root in the DM with only the escaped request and the MCP mark in the footer', async () => {
     await startAsk(CALLER, 'Is <!channel> & <@U999> safe?');
 
     expect(postMock).toHaveBeenCalledTimes(1);
-    const args = expectDefined(postMock.mock.calls[0])[0] as { channel: string; text: string };
+    const args = expectDefined(postMock.mock.calls[0])[0] as {
+      channel: string;
+      text: string;
+      footer?: string;
+    };
     expect(args.channel).toBe(CALLER.dmChannelId);
-    expect(args.text).toContain('<@U07ADA0001>');
-    expect(args.text).toContain('MCP');
-    expect(args.text).toContain('Is &lt;!channel&gt; &amp; &lt;@U999&gt; safe?');
+    expect(args.text).toBe('Is &lt;!channel&gt; &amp; &lt;@U999&gt; safe?');
+    expect(args.footer).toBe('Asked through MCP');
   });
 
   it('shortens only the Slack copy of a long request', async () => {
@@ -157,6 +163,30 @@ describe('startAsk', () => {
     expect(expectDefined(save.mock.invocationCallOrder[0])).toBeLessThan(
       expectDefined(send.mock.invocationCallOrder[0]),
     );
+  });
+
+  it('starts title generation from the full request authored by the caller', async () => {
+    const long = 'y'.repeat(ASK_SLACK_COPY_MAX_CHARS + 500);
+
+    await startAsk(CALLER, long);
+
+    expect(titleMock).toHaveBeenCalledTimes(1);
+    const [titledTask, thread] = expectDefined(titleMock.mock.calls[0]) as [Task, SlackThread];
+    expect(titledTask).toBe(task);
+    expect(thread.channel.id).toBe(CALLER.dmChannelId);
+    expect(thread.threadId).toBe(ROOT_TS);
+    expect(thread.messages).toHaveLength(1);
+    const root = expectDefined(thread.messages[0]);
+    expect(root.user.id).toBe(CALLER.slackUserId);
+    expect(root.user.realName).toBe(CALLER.displayName);
+    expect(root.ownText).toBe(long);
+    expect(root.ts).toBe(ROOT_TS);
+  });
+
+  it('does not fail the ask when title generation fails', async () => {
+    titleMock.mockRejectedValue(new Error('haiku down'));
+
+    await expect(startAsk(CALLER, 'hello')).resolves.toEqual({ taskId: task.taskId });
   });
 
   it('creates no task when Slack does not confirm the post', async () => {

@@ -10,6 +10,7 @@
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { z, toJSONSchema } from 'zod';
 import type { SlackThread } from '../types/index.js';
+import type { Task } from './task.js';
 import {
   messageBody,
   shouldRedact,
@@ -148,5 +149,27 @@ Respond with JSON only.`;
   } catch (err) {
     logger.warn('title-generator', `unexpected failure: ${err}`);
     return null;
+  }
+}
+
+/**
+ * Fire-and-forget title generation + Slack sync.
+ *
+ * Generates a Haiku-authored title for the task and persists it on metadata.
+ * For DM-originated tasks, also pushes the title to Slack via
+ * `agents.sessions.rename` so the bot's DM list shows a meaningful name.
+ *
+ * Errors are swallowed by the called helpers — title is best-effort.
+ */
+export async function generateTitleAndSync(task: Task, thread: SlackThread): Promise<void> {
+  const title = await generateTaskTitle(thread);
+  if (!title) return;
+
+  task.metadata.title = title;
+  task.debouncedSave();
+  logger.system(`Task ${task.taskId} title set: "${title}"`);
+
+  if (thread.channel.id.startsWith('D')) {
+    await task.sendSlackTitle(thread.channel.id, thread.threadId);
   }
 }

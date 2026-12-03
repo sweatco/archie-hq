@@ -1,6 +1,9 @@
 import { AGENT_PROMPTS } from '../../agents/prompts.js';
+import { logger } from '../../system/logger.js';
 import { plain } from '../../system/routine-review.js';
 import { Task } from '../../tasks/task.js';
+import { generateTitleAndSync } from '../../tasks/title-generator.js';
+import type { SlackThread } from '../../types/task.js';
 import { getChannelInfo, postSlackMessage } from '../slack/client.js';
 import type { Caller } from './caller.js';
 
@@ -11,12 +14,12 @@ import type { Caller } from './caller.js';
  */
 export const ASK_SLACK_COPY_MAX_CHARS = 2000;
 
-function renderRequestRoot(slackUserId: string, message: string): string {
+function renderRequestRoot(message: string): string {
   const copy =
     message.length > ASK_SLACK_COPY_MAX_CHARS
       ? `${message.slice(0, ASK_SLACK_COPY_MAX_CHARS)}… (shortened here; I have the full request)`
       : message;
-  return `<@${slackUserId}> asked through MCP:\n\n${plain(copy)}`;
+  return plain(copy);
 }
 
 /**
@@ -27,17 +30,34 @@ export async function startAsk(caller: Caller, message: string): Promise<{ taskI
   const channel = await getChannelInfo(caller.dmChannelId);
   const rootTs = await postSlackMessage({
     channel: caller.dmChannelId,
-    text: renderRequestRoot(caller.slackUserId, message),
+    text: renderRequestRoot(message),
+    footer: 'Asked through MCP',
   });
   if (!rootTs) throw new Error('Slack returned no timestamp for the request post');
 
   const task = await Task.create();
-  const entries = await task.linkRelayedRequest(
-    { id: channel.id, name: channel.name },
-    rootTs,
-    { id: caller.slackUserId, displayName: caller.displayName },
-    message,
+  const dmChannel = { id: channel.id, name: channel.name };
+  const member = { id: caller.slackUserId, displayName: caller.displayName };
+  const entries = await task.linkRelayedRequest(dmChannel, rootTs, member, message);
+
+  const thread: SlackThread = {
+    threadId: rootTs,
+    channel: dmChannel,
+    shared: false,
+    messages: [
+      {
+        user: { id: member.id, username: member.displayName, realName: member.displayName },
+        ownText: message,
+        ts: rootTs,
+      },
+    ],
+    currentMessageTs: rootTs,
+    rootAuthorWasBot: true,
+  };
+  generateTitleAndSync(task, thread).catch((err) =>
+    logger.warn('title-generator', `pipeline failed: ${err}`),
   );
+
   await task.sendMessage(AGENT_PROMPTS.inboundNewTask(entries));
   return { taskId: task.taskId };
 }
