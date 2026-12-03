@@ -21,7 +21,7 @@ function incoming(args: string[], env: Record<string, string> = {}) {
       ARCHIE_SECRETS_DIR: join(root, 'secrets'),
       ARCHIE_SECRETS_KEY: randomBytes(32).toString('base64'),
       ARCHIE_PUBLIC_URL: 'https://archie.example.test',
-      ARCHIE_INCOMING_EVENTS: 'on',
+      ARCHIE_INCOMING_EVENTS: 'true',
       ...env,
     },
   });
@@ -52,8 +52,8 @@ it.each([
   [
     'an unknown flag value',
     ['create'],
-    { ARCHIE_INCOMING_EVENTS: 'true' },
-    /must be "off" or "on"/,
+    { ARCHIE_INCOMING_EVENTS: 'on' },
+    /must be "true" or "false"/,
   ],
   ['a missing vault key', ['create'], { ARCHIE_SECRETS_KEY: '' }, /ARCHIE_SECRETS_KEY/],
   ['a mistyped command', ['crate'], {}, /Unknown command: crate/],

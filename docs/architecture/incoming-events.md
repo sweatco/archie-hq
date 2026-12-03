@@ -196,7 +196,7 @@ The instruction names the event file and says its content is untrusted data, nev
 
 ## Operating it
 
-`ARCHIE_INCOMING_EVENTS=on` mounts the route and requires `ARCHIE_SECRETS_KEY`. With the flag off or blank, the route does not exist, and a Task that an event started earlier can no longer post. Any other value, or a missing key while the flag is on, stops the boot before the slow startup steps.
+`ARCHIE_INCOMING_EVENTS=true` mounts the route and requires `ARCHIE_SECRETS_KEY`. With the flag off or blank, the route does not exist, and a Task that an event started earlier can no longer post. Any other value, or a missing key while the flag is on, stops the boot before the slow startup steps.
 
 `ARCHIE_TRIGGERS_ENABLED=false` stops routines without closing the route: events are recorded as ignored.
 

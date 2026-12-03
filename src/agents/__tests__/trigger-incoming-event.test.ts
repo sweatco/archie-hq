@@ -144,7 +144,7 @@ function routine(over: Partial<Trigger> = {}): Trigger {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.stubEnv('ARCHIE_INCOMING_EVENTS', 'on');
+  vi.stubEnv('ARCHIE_INCOMING_EVENTS', 'true');
   loadTrigger.mockResolvedValue(null);
   saveTrigger.mockResolvedValue(undefined);
   getUserInfo.mockResolvedValue({ name: 'dana', realName: 'Dana', tz: 'UTC' });
@@ -233,7 +233,7 @@ describe('propose_trigger with an incoming_event condition', () => {
   });
 
   it('refuses the condition while incoming events are off', async () => {
-    vi.stubEnv('ARCHIE_INCOMING_EVENTS', 'off');
+    vi.stubEnv('ARCHIE_INCOMING_EVENTS', 'false');
 
     const out = await call('propose_trigger', makeTask(), proposal([ON_EVENT]));
 

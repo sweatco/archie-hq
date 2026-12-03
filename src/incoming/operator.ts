@@ -58,7 +58,7 @@ Usage:
 Environment:
   ARCHIE_SECRETS_KEY       32-byte master key (base64)                  (required)
   ARCHIE_PUBLIC_URL        Public URL of this Archie deployment         (for the callback URL)
-  ARCHIE_INCOMING_EVENTS   on, or the daemon does not mount the route
+  ARCHIE_INCOMING_EVENTS   true, or the daemon does not mount the route
 `;
 
 const AUTH_BY_FLAG = new Map<string, InputAuth>(

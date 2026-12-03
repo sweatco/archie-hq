@@ -100,7 +100,7 @@ npm run oauth:revoke  <server-name>   # delete a record
 
 ### Incoming events CLI
 
-With `ARCHIE_INCOMING_EVENTS=on`, the daemon accepts webhooks at `POST /webhooks/incoming/:inputId`. Manage inputs where the daemon runs, as the same user, with `ARCHIE_SECRETS_KEY` set. Under docker compose that is inside the container: prefix the commands with `docker compose exec -u archie archie`. See [Incoming Events](../architecture/incoming-events.md).
+With `ARCHIE_INCOMING_EVENTS=true`, the daemon accepts webhooks at `POST /webhooks/incoming/:inputId`. Manage inputs where the daemon runs, as the same user, with `ARCHIE_SECRETS_KEY` set. Under docker compose that is inside the container: prefix the commands with `docker compose exec -u archie archie`. See [Incoming Events](../architecture/incoming-events.md).
 
 ```bash
 npm run incoming -- create            # prints the callback URL and the secret, once
