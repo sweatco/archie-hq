@@ -45,6 +45,10 @@ vi.mock('../../system/event-bus.js', () => ({
 vi.mock('../../system/workdir.js', () => ({ SESSIONS_DIR: '/tmp/sessions' }));
 // Homes are off in this suite: stream messages route as they always have.
 vi.mock('../../tasks/home.js', () => ({ isHomeEnabled: () => false, withHome: vi.fn() }));
+vi.mock('../../tasks/relay.js', () => ({
+  takeAlongWorkReports: vi.fn(),
+  settleWorkReports: vi.fn(),
+}));
 
 vi.mock('../../tasks/task.js', () => ({
   Task: { get: vi.fn() },
