@@ -274,13 +274,14 @@ describe('home MCP server contracts', () => {
     );
   });
 
-  it('orchestration-tools keeps completion, the two handoffs, usage and the read side of triggers', () => {
+  it('orchestration-tools keeps completion, the two handoffs, the notes, usage and the read side of triggers', () => {
     const registered = getRegisteredToolNames(createOrchestrationMcpServer(pmAgent(), makeHome()));
     expect(registered.sort()).toEqual(
       [
         'report_completion',
         'start_work',
         'forward_to_work',
+        'save_notes',
         'get_task_usage',
         'list_triggers',
         'get_trigger',
@@ -528,6 +529,71 @@ describe('home MCP server contracts', () => {
       expect(result.isError).toBe(true);
       expect(result.text).toContain('slack is down');
       expect(result.text).toContain('Assume the work does not have it');
+    });
+  });
+
+  // The notes are the home's own account of its conversation, shown to every task in it. A work task that could write them would be writing what its siblings are told.
+  describe('save_notes', () => {
+    const homeThatSaves = (saveNotes: Task['saveNotes']): Task =>
+      ({ ...makeHome(), saveNotes }) as unknown as Task;
+    const toolOf = (task: Task) =>
+      registeredMcpTools(createOrchestrationMcpServer(pmAgent(), task))['save_notes'];
+    const call = async (saveNotes: Task['saveNotes'], notes: string) => {
+      const result = await toolOf(homeThatSaves(saveNotes))?.callback({ notes });
+      return { text: result?.content[0]?.text ?? '', isError: result?.isError === true };
+    };
+
+    it('is given to a home, and to no other task', () => {
+      expect(toolOf(makeHome())?.inputKeys).toEqual(['notes']);
+      expect(toolOf(makeTask())).toBeUndefined();
+    });
+
+    it('passes the whole text to the task and says how much room is used', async () => {
+      const saveNotes = vi
+        .fn<Task['saveNotes']>()
+        .mockResolvedValue({ outcome: 'saved', chars: 41 });
+
+      const result = await call(saveNotes, 'Igor wants release notes in British English.');
+
+      expect(saveNotes).toHaveBeenCalledExactlyOnceWith(
+        'Igor wants release notes in British English.',
+      );
+      expect(result.isError).toBe(false);
+      expect(result.text).toContain('Saved: 41 of 8000 characters');
+    });
+
+    it('says so when the notes were cleared', async () => {
+      const saveNotes = vi
+        .fn<Task['saveNotes']>()
+        .mockResolvedValue({ outcome: 'cleared', chars: 0 });
+
+      const result = await call(saveNotes, '');
+
+      expect(saveNotes).toHaveBeenCalledExactlyOnceWith('');
+      expect(result.isError).toBe(false);
+      expect(result.text).toBe('The notes are cleared.');
+    });
+
+    // The schema does not bound the text, so that a text over the limit reaches the task and gets an answer the home can act on: how long it is, and that the old notes stand.
+    it('takes a text over the limit and answers with how far over it is', async () => {
+      const saveNotes = vi
+        .fn<Task['saveNotes']>()
+        .mockResolvedValue({ outcome: 'too_long', chars: 9120 });
+
+      expect(toolOf(makeHome())?.accepts({ notes: 'x'.repeat(9120) })).toBe(true);
+      const result = await call(saveNotes, 'x'.repeat(9120));
+
+      expect(saveNotes).toHaveBeenCalledOnce();
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain('The notes are 9120 characters and the limit is 8000');
+      expect(result.text).toContain('the notes stand as they were');
+    });
+
+    it('says nothing was saved when the task turns out not to be a home', async () => {
+      const result = await call(vi.fn<Task['saveNotes']>().mockResolvedValue(null), 'A note.');
+
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain('Nothing was saved');
     });
   });
 

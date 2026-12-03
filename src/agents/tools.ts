@@ -18,6 +18,7 @@ import type { Task } from '../tasks/task.js';
 import type { StartWorkRefusal, StartWorkResult } from '../tasks/start-work.js';
 import type { ForwardRefusal, ForwardResult } from '../tasks/forward-work.js';
 import { WORK_ASK_MAX_CHARS, WORK_SUMMARY_MAX_CHARS } from '../tasks/outcomes.js';
+import { CONVERSATION_NOTES_MAX_CHARS } from '../connectors/slack/conversation-notes.js';
 import type { Agent } from './agent.js';
 import { HOME_NOTE_MAX_CHARS, WORK_BRIEF_MAX_CHARS } from './prompts.js';
 import { isAutoMergeRepo } from './registry.js';
@@ -1144,6 +1145,45 @@ function createForwardToWorkTool(agent: Agent, task: Task) {
           ? `Passed to the work in its thread${where}. It has the message as the person wrote it and answers there. `
           : `That message was already passed to that work${where}; nothing was sent again. `) +
           'Tell the person in one line that their message went to that thread, with its link, and do not answer the message yourself.',
+      );
+    },
+  );
+}
+
+function createSaveNotesTool(agent: Agent, task: Task) {
+  return tool(
+    'save_notes',
+    'Replace the notes you keep for this conversation. They are what you still know once your session is replaced, and every work task in this conversation is shown them. ' +
+      'Pass the whole text as it should stand: what you leave out is gone. An empty text clears the notes.',
+    {
+      // No schema bound: a text over the limit gets an answer that says how far over it is.
+      notes: z
+        .string()
+        .describe(`The notes in full, at most ${CONVERSATION_NOTES_MAX_CHARS} characters`),
+    },
+    async (args) => {
+      const result = await task.saveNotes(args.notes);
+      if (!result) {
+        return {
+          ...err("Only a conversation's home keeps notes. Nothing was saved."),
+          isError: true,
+        };
+      }
+      if (result.outcome === 'too_long') {
+        return {
+          ...err(
+            `The notes are ${result.chars} characters and the limit is ${CONVERSATION_NOTES_MAX_CHARS}. Nothing was saved, and the notes stand as they were. ` +
+              'Drop what no longer holds, say the rest in fewer words, and save again.',
+          ),
+          isError: true,
+        };
+      }
+      logger.agentAction(agent.def.id, 'Saved notes', `${result.chars} characters`);
+      task.touch();
+      return ok(
+        result.outcome === 'cleared'
+          ? 'The notes are cleared.'
+          : `Saved: ${result.chars} of ${CONVERSATION_NOTES_MAX_CHARS} characters. Every task of this conversation sees them from its next wake.`,
       );
     },
   );
@@ -4161,7 +4201,7 @@ function createMountRepoTool(agent: Agent, task: Task) {
 /**
  * Task orchestration (completion, edit mode, max mode, usage, repos, triggers).
  *
- * A home coordinates and does not work: it can finish its turn, hand a request to a work task (`start_work`) or pass it on to one already under way (`forward_to_work`), both of which only a home is given, see its usage and read which triggers exist. Edit mode, max mode, repositories and every trigger change belong to a work task, which has the thread their approval cards need.
+ * A home coordinates and does not work: it can finish its turn, hand a request to a work task (`start_work`) or pass it on to one already under way (`forward_to_work`), both of which only a home is given, keep its notes on the conversation (`save_notes`), see its usage and read which triggers exist. Edit mode, max mode, repositories and every trigger change belong to a work task, which has the thread their approval cards need.
  */
 export function createOrchestrationMcpServer(agent: Agent, task: Task) {
   if (task.metadata.home) {
@@ -4172,6 +4212,7 @@ export function createOrchestrationMcpServer(agent: Agent, task: Task) {
         createReportCompletionTool(agent, task),
         createStartWorkTool(agent, task),
         createForwardToWorkTool(agent, task),
+        createSaveNotesTool(agent, task),
         createGetTaskUsageTool(task),
         createListTriggersTool(task),
         createGetTriggerTool(task),

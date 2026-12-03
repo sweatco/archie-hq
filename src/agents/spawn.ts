@@ -61,6 +61,7 @@ import { formatConversationLabel } from '../connectors/slack/channel-ids.js';
 import { buildChannelCanvasPromptSection } from '../connectors/slack/channel-canvas.js';
 import { buildChannelPinsPromptSection } from '../connectors/slack/channel-pins.js';
 import { buildConversationRecordPromptSection } from '../connectors/slack/conversation-record.js';
+import { buildConversationNotesPromptSection } from '../connectors/slack/conversation-notes.js';
 import { resolvePeopleFromTranscript } from '../connectors/slack/client.js';
 import { loadPrompt } from '../utils/prompt-loader.js';
 import { processAgentEventForLogging, logger } from '../system/logger.js';
@@ -579,6 +580,14 @@ Shared folder: ${sharedPath} [READ-ONLY]
   const conversationRecordSection = await buildConversationRecordPromptSection(metadata);
   if (conversationRecordSection) {
     systemPrompt = `${systemPrompt}\n\n${conversationRecordSection}`;
+  }
+
+  // ---- Conversation notes ----
+  //
+  // What the conversation's home keeps across its sessions. Read fresh at every spawn, so what the home saves reaches the next wake of every task in the conversation.
+  const conversationNotesSection = await buildConversationNotesPromptSection(metadata);
+  if (conversationNotesSection) {
+    systemPrompt = `${systemPrompt}\n\n${conversationNotesSection}`;
   }
 
   // ---- Channel pinned messages ----

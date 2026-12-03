@@ -126,6 +126,10 @@ import { approvedReplyConversation } from './destination.js';
 import { recordWorkRow } from './work-index.js';
 import type { StartWorkResult } from './start-work.js';
 import type { ForwardResult } from './forward-work.js';
+import {
+  saveConversationNotes,
+  type SaveNotesResult,
+} from '../connectors/slack/conversation-notes.js';
 import { APPROVAL_OUTCOMES, PAUSE_OUTCOMES, cleanSummary } from './outcomes.js';
 import { isMemoryHumanUserId, isMemoryReady } from '../memory/paths.js';
 
@@ -996,6 +1000,13 @@ export class Task {
     // Lazy import: the relay builds on this module.
     const { queueWorkAsk } = await import('./relay.js');
     return queueWorkAsk(this.metadata, note);
+  }
+
+  /** Replace the notes this home keeps for its conversation. Null for a task that is not a home: only a home writes notes. */
+  async saveNotes(text: string): Promise<SaveNotesResult | null> {
+    const conversation = this.metadata.home ? this.metadata.home_channel : undefined;
+    if (!conversation) return null;
+    return saveConversationNotes(conversation.channel_id, text);
   }
 
   /**

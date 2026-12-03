@@ -12,10 +12,7 @@ import { logger } from '../system/logger.js';
 import { generateTaskId, loadMetadata } from './persistence.js';
 import { Task } from './task.js';
 
-/** Deployment flag, off by default: set ARCHIE_HOME=true to route stream requests to a home. With it off, stream messages route as before and any home left on disk is inert. */
-export function isHomeEnabled(): boolean {
-  return process.env.ARCHIE_HOME === 'true';
-}
+export { isHomeEnabled } from './home-flag.js';
 
 /**
  * Per-conversation serialization of everything that hands a message to a home.
