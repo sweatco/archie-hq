@@ -3,16 +3,20 @@ import type { ChannelWorkRow } from '../../../system/channel-store.js';
 import type { SlackThreadMessage, TaskMetadata } from '../../../types/task.js';
 import { expectDefined } from '../../../test-support/assertions.js';
 
-const { fetchChannelHistory, isChannelShared, loadWorkRows } = vi.hoisted(() => ({
+const { fetchChannelHistory, isChannelShared, loadWorkRows, workspace } = vi.hoisted(() => ({
   fetchChannelHistory: vi.fn<typeof import('../client.js').fetchChannelHistory>(),
   isChannelShared: vi.fn<typeof import('../client.js').isChannelShared>(),
   loadWorkRows: vi.fn<typeof import('../../../tasks/work-index.js').loadWorkRows>(),
+  // The workspace address the Slack client learned at startup, or null before it has.
+  workspace: { url: null as string | null },
 }));
 
 vi.mock('../client.js', () => ({
   fetchChannelHistory,
   isChannelShared,
   isExternalUser: (user: { teamId?: string }) => user.teamId === 'T_OTHER',
+  buildThreadUrl: (channelId: string, threadTs: string) =>
+    workspace.url ? `${workspace.url}/archives/${channelId}/p${threadTs.replace('.', '')}` : null,
 }));
 vi.mock('../../../tasks/work-index.js', () => ({ loadWorkRows }));
 vi.mock('../../../system/logger.js', () => ({ logger: { warn: vi.fn() } }));
@@ -73,6 +77,7 @@ beforeEach(() => {
   fetchChannelHistory.mockResolvedValue({ channel: { id: 'C1', name: 'c1' }, messages: [] });
   isChannelShared.mockResolvedValue(false);
   loadWorkRows.mockResolvedValue([]);
+  workspace.url = null;
   process.env.ARCHIE_CONVERSATION_RECORD = 'true';
 });
 
@@ -199,6 +204,19 @@ describe('prompt section', () => {
     );
     expect(section).toContain(
       '<task thread_ts="1790000000.000100" state="waiting" title="Fix login" requested_by="Dana" updated="2026-11-01T10:00Z">Merged the fix.</task>',
+    );
+  });
+
+  // Asked how a piece of work is going, a home answers from the row and links the thread. The row has no address of its own.
+  it('gives each work row a link to its thread once the workspace is known', async () => {
+    fetchChannelHistory.mockResolvedValue({ channel: { id: 'C1', name: 'c1' }, messages: [] });
+    loadWorkRows.mockResolvedValue([row('task-other', { title: 'Fix login' })]);
+
+    workspace.url = 'https://acme.slack.com';
+    const section = await buildConversationRecordPromptSection(metadata());
+
+    expect(section).toContain(
+      'updated="2026-11-01T10:00Z" url="https://acme.slack.com/archives/C1/p1790000000000100">',
     );
   });
 

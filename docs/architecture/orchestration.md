@@ -90,11 +90,13 @@ Slack webhook (POST /webhooks/slack)
 
 With `ARCHIE_HOME=true`, a top-level message addressed to Archie goes to the conversation's [home](slack-integration.md#home), a long-lived task that answers in the stream, instead of starting a task of its own. A home is an ordinary `Task` with `metadata.home` set: it runs the same PM session, parks through `complete()` after every reply and is reopened by the next stream message, so its lifecycle below is the usual one repeated. It is found through the channel store and never through `findTaskByThread`.
 
+A home is also the only task that can start another. When a stream request needs real work, the home calls `start_work`, and `startWork()` (`src/tasks/start-work.ts`) creates an ordinary task in the thread under the request and wakes it with `AGENT_PROMPTS.startedWork(brief, entries)`. The limits on that, and how the start survives a restart, are in [Starting work](slack-integration.md#starting-work).
+
 Thread replies without an @mention are handled via the `message` listener and follow the same pipeline. In channels, messages containing the bot mention are skipped by the `message` handler (`app_mention` handles them); in DMs the `message` handler processes them too, because `app_mention` does not fire for DMs.
 
 ### Wakes carry their content
 
-`task.append()` returns the lines it just wrote to `knowledge.log`, and the caller hands **those same strings** to the PM inline through a builder in `src/agents/prompts.ts` (`inboundNewTask`, `inboundActivity`, `streamRequest`, `githubActivity`, `systemNotice`, `triggered`, `reminder`, `recovery`, `reinforcePM`). The PM is never told to go and read a file. One renderer produces both copies, so the author line, the `msg:<ts>` id, the `[Attachments: …]` suffix and the redaction placeholder are identical in the log and in the PM's stream.
+`task.append()` returns the lines it just wrote to `knowledge.log`, and the caller hands **those same strings** to the PM inline through a builder in `src/agents/prompts.ts` (`inboundNewTask`, `inboundActivity`, `streamRequest`, `startedWork`, `githubActivity`, `systemNotice`, `triggered`, `reminder`, `recovery`, `reinforcePM`). The PM is never told to go and read a file. One renderer produces both copies, so the author line, the `msg:<ts>` id, the `[Attachments: …]` suffix and the redaction placeholder are identical in the log and in the PM's stream.
 
 ### The one-time migration notice
 

@@ -55,7 +55,7 @@ import { getPlugins } from '../system/plugin-loader.js';
 import { appendDeploymentContext } from './registry.js';
 import { ensureTriggerDataDir } from '../system/trigger-store.js';
 import { createRecoverableInputGenerator } from './message-queue.js';
-import { buildSessionResetNotice } from './prompts.js';
+import { buildSessionResetNotice, renderWorkBrief } from './prompts.js';
 import { getArchieAttributionIdentity } from '../connectors/github/client.js';
 import { formatConversationLabel } from '../connectors/slack/channel-ids.js';
 import { buildChannelCanvasPromptSection } from '../connectors/slack/channel-canvas.js';
@@ -466,6 +466,13 @@ export async function spawnAgent(agent: Agent, task: Task): Promise<void> {
       contextLines.push(
         `This task was started by an incoming event for trigger ${metadata.triggered_by}. Its instruction:`,
         `<triggered_task_brief>${triggeredBriefCopy(metadata.triggered_start.brief).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</triggered_task_brief>`,
+      );
+    }
+    if (metadata.started_by) {
+      // Rides here for the life of the task, as a triggered start's instruction does: a start interrupted before its first wake leaves only the recovery prompt, and a session that had to start fresh has lost the wake that carried the brief.
+      contextLines.push(
+        `This task was started by the home of its conversation (task ${metadata.started_by.home}), for the message that opens this task's thread.`,
+        renderWorkBrief(metadata.started_by.brief),
       );
     }
     if (metadata.home && metadata.home_channel) {

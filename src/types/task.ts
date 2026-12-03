@@ -137,6 +137,10 @@ export interface SlackChannel extends ChannelBase {
 export interface HomeState {
   /** Stream messages already taken in, oldest first and bounded, so a redelivered Slack event is not answered twice. A list and not a watermark: two events can be handled out of order, and a watermark would drop the earlier one. */
   seen_ts: string[];
+  /**
+   * Stream messages that woke the home and that it has not parked on since: the requests it may start work for. Marked when the message is delivered, emptied on every park and stop, so a wake that no person's message caused finds it empty. Absent on a home written before work could be started from the stream.
+   */
+  open_ts?: string[];
   /** The stream message currently holding the `:eyes:` acknowledgment. */
   ack_ts?: string;
   /** Snapshot of last observed Slack-Connect / shared-channel state for the conversation. */
@@ -320,6 +324,18 @@ export interface TaskMetadata {
   };
   /** Author of the Slack message that created the task. */
   requested_by?: { id: string; name: string };
+  /**
+   * Set on a work task that a conversation's home started with `start_work`, and never on a home. The task's thread is the one under `request_ts`, the stream message that asked for the work. `brief` is what the home understood the person to want; the spawn carries it for the life of the task, so a start interrupted before its first wake, and a session that had to start fresh, still have it. See `src/tasks/start-work.ts`.
+   */
+  started_by?: {
+    /** Task id of the home. */
+    home: string;
+    /** The stream message that asked for the work, which is the root of this task's thread. */
+    request_ts: string;
+    /** Slack user id of that message's author. */
+    requester: string;
+    brief: string;
+  };
   /** Excerpt of the last message an agent posted to the user. */
   last_reply?: string;
   title?: string; // AI-generated one-line summary; absent on pre-feature tasks

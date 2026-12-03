@@ -1144,7 +1144,7 @@ export async function handleSlackEvent(event: {
 }
 
 /**
- * Hand a stream request to the conversation's home and wake it. The home answers in the stream; no task is created for the message and no thread is linked.
+ * Hand a stream request to the conversation's home and wake it. The home answers in the stream, or hands the request to a work task with `start_work`; no task is created here and no thread is linked.
  *
  * No title is generated: a title names one piece of work, and a home is a conversation.
  */
@@ -1172,7 +1172,8 @@ async function handleStreamRequest(
         shared,
       );
     }
-    await home.sendMessage(AGENT_PROMPTS.streamRequest(entries));
+    // Naming the message is what opens it as a request: the home may start work for it until it next parks.
+    await home.sendMessage(AGENT_PROMPTS.streamRequest(entries), event.ts);
   });
 }
 

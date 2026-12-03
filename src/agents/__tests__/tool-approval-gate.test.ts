@@ -320,6 +320,7 @@ describe('createToolApprovalHooks', () => {
     expect(isDeny(result)).toBe(true);
     expect(denialReason(result)).toContain('only be requested from a work thread');
     expect(denialReason(result)).toContain('Nothing ran and nothing was posted');
+    expect(denialReason(result)).toContain('start_work');
     expect(denialReason(result)).not.toContain('reactivated');
   });
 
