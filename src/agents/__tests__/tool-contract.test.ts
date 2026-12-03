@@ -237,3 +237,62 @@ describe('PM MCP server contracts', () => {
     expect(registered.sort()).toEqual(PM_SCHEDULING_TOOLS.sort());
   });
 });
+
+// A home answers its conversation and coordinates; it does not work. Its tool set is the contract for that: a tool listed here is one a home can call with no thread to post a card into, no repository and no approval. Adding one means checking it needs none of the three.
+describe('home MCP server contracts', () => {
+  const pmAgent = () => makeAgent({ isPm: true, id: 'pm-agent' });
+  const makeHome = (): Task => {
+    const task = makeTask();
+    return {
+      ...task,
+      metadata: {
+        ...task.metadata,
+        repositories: [],
+        edit_allowed: false,
+        default_channel: null,
+        home_channel: { channel_id: 'D0HOME001', channel_name: 'igor' },
+        home: { seen_ts: [] },
+      },
+    } as unknown as Task;
+  };
+
+  it('comms-tools keeps the reply, the read side and reactions', () => {
+    const registered = getRegisteredToolNames(createCommsMcpServer(pmAgent(), makeHome()));
+    expect(registered.sort()).toEqual(
+      [
+        'post_to_user',
+        'find_slack_user',
+        'find_slack_channel',
+        'list_channels',
+        'read_channel_history',
+        'read_thread',
+        'react_to_message',
+        'unreact_from_message',
+        'get_message_reactions',
+        'fetch_slack_reference',
+      ].sort(),
+    );
+  });
+
+  it('orchestration-tools keeps completion, usage and the read side of triggers', () => {
+    const registered = getRegisteredToolNames(createOrchestrationMcpServer(pmAgent(), makeHome()));
+    expect(registered.sort()).toEqual(
+      ['report_completion', 'get_task_usage', 'list_triggers', 'get_trigger'].sort(),
+    );
+  });
+
+  // A work task's post_to_user can name a linked channel. A home has one destination and it is not the caller's to choose.
+  it('post_to_user takes the message and nothing else', async () => {
+    const home = makeHome();
+    const tools = registeredMcpTools(createCommsMcpServer(pmAgent(), home));
+
+    expect(tools['post_to_user']?.inputKeys).toEqual(['message']);
+
+    const result = await tools['post_to_user']?.callback({ message: 'Deploys are on Thursdays.' });
+    expect(result?.content[0]?.text).toBe('Message posted.');
+    expect(home.postToUser).toHaveBeenCalledExactlyOnceWith(
+      'Deploys are on Thursdays.',
+      'pm-agent',
+    );
+  });
+});

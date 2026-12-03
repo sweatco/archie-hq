@@ -13,6 +13,8 @@ vi.mock('../channel-pins.js', () => ({ ensureChannelPins: vi.fn() }));
 vi.mock('../title.js', () => ({ setAssistantThreadTitle: vi.fn() }));
 vi.mock('../../../tasks/title-generator.js', () => ({ generateTaskTitle: vi.fn() }));
 vi.mock('../../../system/workdir.js', () => ({ SESSIONS_DIR: '/tmp/sessions' }));
+// Homes are off in this suite: stream messages route as they always have.
+vi.mock('../../../tasks/home.js', () => ({ isHomeEnabled: () => false, withHome: vi.fn() }));
 vi.mock('../../../tasks/task.js', () => ({ Task: { get: vi.fn() }, activeTasks: new Map() }));
 vi.mock('../../../tasks/persistence.js', () => ({ findTaskByThread: vi.fn() }));
 vi.mock('../../../system/logger.js', () => ({

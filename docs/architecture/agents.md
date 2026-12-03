@@ -34,6 +34,8 @@ Six in-process MCP servers are attached at spawn, plus every server in the plugi
 | `research-tools` | `web_research` |
 | `file-bridge` | forwards a local file's bytes into another MCP server's call without routing them through the model; always attached |
 
+A conversation's [home](slack-integration.md#home) is spawned with a reduced set: it answers and coordinates, and leaves work to tasks in threads. It gets no `scheduling-tools`, `repo-tools` or `research-tools`, no `Agent` tool, `comms-tools` without `post_files_to_user`, `post_to_channel` and `mute_channel`, and `orchestration-tools` reduced to `report_completion`, `get_task_usage`, `list_triggers` and `get_trigger`. `prompts/home-agent.md` is appended to its system prompt after the PM prompt.
+
 `Agent`, `Skill`, `Read`, `Bash`, `Write` and `Edit` come from the SDK itself. `WebSearch`, `WebFetch` and `Cron*` are in `disallowedTools` on every spawn, as are the write-side `repo-tools` before edit mode and every `deny`-tiered MCP tool ([tool-approvals.md](tool-approvals.md)).
 
 > **Caveat on `Glob` and `Grep`, pre-existing and unverified.** The filesystem guard's read check covers `Read`, `Glob` and `Grep`, but `Glob` is not actually present in this runtime — a live agent asking for it gets `No such tool available: Glob`. Nothing disallows it: the SDK ships as a native build, and native builds omit the dedicated `Grep`/`Glob` tools in favour of Bash `find`/`grep` unless they are named in `tools`/`allowedTools`, which this app does not do. `Grep` is very likely absent for the same reason, though that was never confirmed. Use `Bash` to enumerate a directory.
