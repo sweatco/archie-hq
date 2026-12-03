@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+/**
+ * Relay: how a work task's outcome reaches the home of its conversation, when, and what the home may do with it.
+ *
+ * Runs against a real temporary workdir with the real `Task`, as the handoff tests do: the rules are about what waits in the conversation's store between two tasks and what a parked home finds when it is woken. Slack and the agent process are the only stand-ins, and the clock is faked so that the batching windows can be crossed.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MockInstance } from 'vitest';
+import { mkdir, rm } from 'node:fs/promises';
+
+const fixture = await vi.hoisted(async () => {
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const root = mkdtempSync(join(tmpdir(), 'archie-relay-'));
+  return { root, sessions: join(root, 'sessions') };
+});
+
+vi.mock('../../system/workdir.js', async (original) => ({
+  ...(await original<typeof import('../../system/workdir.js')>()),
+  WORKDIR: fixture.root,
+  SESSIONS_DIR: fixture.sessions,
+}));
+vi.mock('../../system/logger.js', () => ({
+  logger: {
+    warn: vi.fn(),
+    system: vi.fn(),
+    error: vi.fn(),
+    debug: vi.fn(),
+    agent: vi.fn(),
+    slack: vi.fn(),
+    agentToSlack: vi.fn(),
+  },
+}));
+vi.mock('../../system/plugin-sync.js', () => ({ syncPlugins: vi.fn(async () => {}) }));
+vi.mock('../../agents/registry.js', () => ({
+  scanPmDef: () => ({
+    id: 'pm-agent',
+    key: 'pm',
+    role: 'PM',
+    expertise: '',
+    pluginName: 'core',
+    visibility: 'global',
+    isPm: true,
+  }),
+}));
+
+// The agent process: spawning hands the agent a live handle and nothing else, so a wake is "delivered" when it reaches the agent's queue.
+const spawn = vi.hoisted(() => ({
+  spawnAgent: vi.fn(async (agent: { handle?: unknown }) => {
+    agent.handle = { isRunning: true, running: new Promise<void>(() => {}), abort: () => {} };
+  }),
+}));
+vi.mock('../../agents/spawn.js', () => spawn);
+
+const slack = vi.hoisted(() => ({
+  fetchSlackThread: vi.fn<typeof import('../../connectors/slack/client.js').fetchSlackThread>(),
+  addReaction: vi.fn<typeof import('../../connectors/slack/client.js').addReaction>(),
+  removeReaction: vi.fn<typeof import('../../connectors/slack/client.js').removeReaction>(),
+  postSlackMessage: vi.fn<typeof import('../../connectors/slack/client.js').postSlackMessage>(),
+  postInteractiveToThread:
+    vi.fn<typeof import('../../connectors/slack/client.js').postInteractiveToThread>(),
+}));
+vi.mock('../../connectors/slack/client.js', async (original) => ({
+  ...(await original<typeof import('../../connectors/slack/client.js')>()),
+  ...slack,
+  isExternalUser: (user: { teamId?: string }) => user.teamId === 'T_EXTERNAL',
+}));
+
+import { MessageQueue } from '../../agents/message-queue.js';
+import { AGENT_PROMPTS } from '../../agents/prompts.js';
+import { loadChannelStore } from '../../system/channel-store.js';
+import { expectDefined } from '../../test-support/assertions.js';
+import type { SlackAuthor, SlackThread } from '../../types/task.js';
+import { withHome } from '../home.js';
+import { APPROVAL_OUTCOMES, PAUSE_OUTCOMES } from '../outcomes.js';
+import {
+  RELAY_URGENT_WINDOW_MS,
+  RELAY_WINDOW_MS,
+  clearRelayTimers,
+  noteStreamPost,
+  relaysSettled,
+  resumeRelays,
+  settleWorkReports,
+  takeAlongWorkReports,
+} from '../relay.js';
+import { startWork } from '../start-work.js';
+import { Task, activeTasks } from '../task.js';
+import { loadWorkRows } from '../work-index.js';
+
+const DM = { id: 'D0HOME001', name: 'DM with Igor' };
+const FIRST = '1764763200.000100';
+const SECOND = '1764763260.000200';
+const THIRD = '1764763320.000300';
+
+const IGOR: SlackAuthor = {
+  id: 'U07IGOR001',
+  username: 'igor',
+  realName: 'Igor S',
+  teamId: 'T_HOME',
+  isBot: false,
+  isAppUser: false,
+};
+
+function requestThread(ts: string): SlackThread {
+  return {
+    threadId: ts,
+    channel: DM,
+    shared: false,
+    currentMessageTs: ts,
+    rootAuthorWasBot: false,
+    messages: [{ user: IGOR, ownText: 'Look into it', ts }],
+  };
+}
+
+/** Hand the stream message `ts` to the home the way the Slack handler does, reports and all, and return the live home. */
+async function homeWokenBy(ts: string): Promise<Task> {
+  return withHome(DM, async (home) => {
+    const entries = await home.appendStreamMessage(requestThread(ts));
+    home.ackStreamMessage(ts);
+    const reports = await takeAlongWorkReports(DM.id);
+    await home.sendMessage(AGENT_PROMPTS.streamRequest(entries, reports), ts);
+    await settleWorkReports(DM.id, reports);
+    return expectDefined(activeTasks.get(home.taskId));
+  });
+}
+
+/** A work task started by the home for the stream message `ts`, with the home parked again afterwards, which is where a home is when work reports back. */
+async function workStartedFor(ts: string, title: string): Promise<Task> {
+  const home = await homeWokenBy(ts);
+  const result = await startWork(home, { request: ts, brief: 'Find out why.', title });
+  if (result.outcome !== 'started') throw new Error(`work was not started: ${result.outcome}`);
+  await home.complete();
+  return expectDefined(activeTasks.get(result.taskId));
+}
+
+let delivered: MockInstance<MessageQueue['addMessage']>;
+
+/** Let `ms` pass and wait for any delivery it set off. The clock is faked and a delivery does real file I/O, so advancing the clock alone returns before the home has been woken. */
+async function pass(ms: number): Promise<void> {
+  await vi.advanceTimersByTimeAsync(ms);
+  await relaysSettled();
+}
+
+/** The wakes that carried work reports, oldest first. */
+function reportWakes(): string[] {
+  return delivered.mock.calls
+    .map(([wake]) => wake)
+    .filter((wake) => wake.includes('<work_reports'));
+}
+
+async function outbox(): Promise<{ taskId: string; state: string }[]> {
+  return ((await loadChannelStore(DM.id))?.homeOutbox ?? []).map(({ taskId, state }) => ({
+    taskId,
+    state,
+  }));
+}
+
+beforeEach(async () => {
+  vi.useFakeTimers({
+    toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+  });
+  vi.setSystemTime(new Date('2026-12-03T10:00:00.000Z'));
+  vi.stubEnv('ARCHIE_HOME', 'true');
+  await rm(fixture.root, { recursive: true, force: true });
+  await mkdir(fixture.sessions, { recursive: true });
+  activeTasks.clear();
+  clearRelayTimers();
+  slack.fetchSlackThread.mockReset();
+  slack.fetchSlackThread.mockImplementation(async (_channel, threadTs) => requestThread(threadTs));
+  slack.addReaction.mockReset();
+  slack.addReaction.mockResolvedValue(undefined);
+  slack.removeReaction.mockReset();
+  slack.removeReaction.mockResolvedValue(undefined);
+  slack.postSlackMessage.mockReset();
+  slack.postSlackMessage.mockResolvedValue('1764763999.000900');
+  slack.postInteractiveToThread.mockReset();
+  slack.postInteractiveToThread.mockResolvedValue('1764763999.000901');
+  spawn.spawnAgent.mockClear();
+  delivered = vi.spyOn(MessageQueue.prototype, 'addMessage');
+});
+
+afterEach(async () => {
+  clearRelayTimers();
+  await relaysSettled();
+  activeTasks.clear();
+  delivered.mockRestore();
+  vi.clearAllTimers();
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  await rm(fixture.root, { recursive: true, force: true });
+});
+
+describe('a work task reporting its outcome', () => {
+  it('reaches the home as one wake for two tasks that finish within the window', async () => {
+    const first = await workStartedFor(FIRST, 'CI on main');
+    const second = await workStartedFor(SECOND, 'Vendor comparison');
+
+    await first.reportOutcome('done', 'A flaky test; fix is in PR 12.');
+    await pass(30_000);
+    await second.reportOutcome('done', 'Vendor B is cheaper.');
+    expect(reportWakes()).toEqual([]);
+
+    await pass(RELAY_WINDOW_MS - 30_000);
+
+    const wakes = reportWakes();
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]).toContain(`task="${first.taskId}" outcome="done" title="CI on main"`);
+    expect(wakes[0]).toContain('A flaky test; fix is in PR 12.');
+    expect(wakes[0]).toContain(`task="${second.taskId}" outcome="done" title="Vendor comparison"`);
+    expect(wakes[0]).toContain(`requested_by="${IGOR.realName}" requester_id="${IGOR.id}"`);
+    // Delivered reports leave the outbox, so nothing is told twice.
+    expect(await outbox()).toEqual([]);
+    await pass(RELAY_WINDOW_MS);
+    expect(reportWakes()).toHaveLength(1);
+  });
+
+  it('reaches the home within the short window when the person is needed', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+
+    await work.reportOutcome('needs_input', 'Which branch should the fix go to?');
+    await pass(RELAY_URGENT_WINDOW_MS - 1);
+    expect(reportWakes()).toEqual([]);
+    await pass(1);
+
+    expect(reportWakes()).toHaveLength(1);
+    expect(reportWakes()[0]).toContain('outcome="needs_input"');
+    expect(reportWakes()[0]).toContain('Which branch should the fix go to?');
+  });
+
+  it('lets an urgent report pull a waiting one along, and never pushes delivery back', async () => {
+    const first = await workStartedFor(FIRST, 'CI on main');
+    const second = await workStartedFor(SECOND, 'Vendor comparison');
+
+    await first.reportOutcome('done', 'Fixed.');
+    await pass(5_000);
+    await second.reportOutcome('failed', 'No access to the billing system.');
+    await pass(RELAY_URGENT_WINDOW_MS);
+
+    expect(reportWakes()).toHaveLength(1);
+    expect(reportWakes()[0]).toContain('outcome="done"');
+    expect(reportWakes()[0]).toContain('outcome="failed"');
+
+    // A `done` that arrives while a short window is running does not extend it.
+    const third = await workStartedFor(THIRD, 'Docs');
+    await third.reportOutcome('needs_input', 'Which page?');
+    await pass(5_000);
+    await first.reportOutcome('done', 'Fixed and merged.');
+    await pass(5_000);
+    expect(reportWakes()).toHaveLength(2);
+    expect(reportWakes()[1]).toContain('Which page?');
+    expect(reportWakes()[1]).toContain('Fixed and merged.');
+  });
+
+  it('keeps only the newest report of a task that reports twice before delivery', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+
+    await work.reportOutcome('done', 'First reading.');
+    await pass(1_000);
+    await work.reportOutcome('done', 'Second reading.');
+    await pass(RELAY_WINDOW_MS);
+
+    expect(reportWakes()).toHaveLength(1);
+    expect(reportWakes()[0]).not.toContain('First reading.');
+    expect(reportWakes()[0]).toContain('Second reading.');
+  });
+
+  it('stores the summary as one bounded line', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+
+    await work.reportOutcome('done', `Fixed.\n\nDetails:\n${'x'.repeat(600)}`);
+
+    const summary = expectDefined(work.metadata.outcome).summary;
+    expect(summary.startsWith('Fixed. Details: xxx')).toBe(true);
+    expect(summary).toHaveLength(300);
+  });
+
+  it('shows the outcome on the work’s row in the conversation record', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+
+    await work.reportOutcome('needs_input', 'Which branch?');
+
+    expect(await loadWorkRows(DM.id)).toEqual([
+      expect.objectContaining({ taskId: work.taskId, outcome: 'needs_input' }),
+    ]);
+  });
+});
+
+describe('a wake that only reports caused', () => {
+  it('opens no request, so the home cannot start work in it', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    const parked = await withHome(DM, async (home) => home.taskId);
+
+    await work.reportOutcome('failed', 'Could not reach the CI logs.');
+    await pass(RELAY_URGENT_WINDOW_MS);
+
+    const home = expectDefined(activeTasks.get(parked));
+    expect(reportWakes()).toHaveLength(1);
+    expect(home.metadata.home?.open_ts ?? []).toEqual([]);
+    expect(await startWork(home, { request: FIRST, brief: 'Try again.' })).toEqual({
+      outcome: 'refused',
+      reason: 'request_closed',
+    });
+  });
+
+  it('says no person wrote and gives the stream counters', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    await noteStreamPost(DM.id);
+
+    await pass(3 * 60_000);
+    await work.reportOutcome('done', 'Fixed.');
+    await pass(RELAY_WINDOW_MS);
+
+    expect(reportWakes()[0]).toContain('No person wrote to you');
+    expect(reportWakes()[0]).toContain(
+      'A person last wrote to you in the stream 4 minutes ago, and you have posted 1 message there since.',
+    );
+  });
+
+  it('keeps a report in the outbox when the home could not be woken', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    await work.reportOutcome('needs_input', 'Which branch?');
+
+    spawn.spawnAgent.mockRejectedValueOnce(new Error('spawn failed'));
+    await pass(RELAY_URGENT_WINDOW_MS);
+
+    expect(reportWakes()).toEqual([]);
+    expect(await outbox()).toEqual([{ taskId: work.taskId, state: 'needs_input' }]);
+  });
+});
+
+describe('a report that no longer holds', () => {
+  it('is withdrawn when the person answers in the thread before the home is told', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+
+    await work.reportOutcome('needs_input', 'Which branch?');
+    await pass(4_000);
+    await work.sendMessage('The person answered in the thread.');
+    await pass(RELAY_URGENT_WINDOW_MS);
+
+    expect(reportWakes()).toEqual([]);
+    expect(await outbox()).toEqual([]);
+    // The record no longer says the work waits on the person either.
+    expect(work.metadata.outcome).toBeUndefined();
+    expect((await loadWorkRows(DM.id))[0]).not.toHaveProperty('outcome');
+  });
+
+  it('still tells the home of finished work that something reached afterwards', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+
+    await work.reportOutcome('done', 'Fixed.');
+    await work.sendMessage('CI finished for the pull request.');
+    await pass(RELAY_WINDOW_MS);
+
+    expect(reportWakes()).toHaveLength(1);
+    expect(reportWakes()[0]).toContain('Fixed.');
+  });
+});
+
+describe('the quiet rule', () => {
+  it('holds finished work after two posts nobody answered, but not a report that needs the person', async () => {
+    const first = await workStartedFor(FIRST, 'CI on main');
+    const second = await workStartedFor(SECOND, 'Vendor comparison');
+    await noteStreamPost(DM.id);
+    await noteStreamPost(DM.id);
+
+    await first.reportOutcome('done', 'Fixed.');
+    await pass(RELAY_WINDOW_MS);
+    expect(reportWakes()).toEqual([]);
+    expect(await outbox()).toEqual([{ taskId: first.taskId, state: 'done' }]);
+
+    await second.reportOutcome('needs_input', 'Which vendor list?');
+    await pass(RELAY_URGENT_WINDOW_MS);
+    expect(reportWakes()).toHaveLength(1);
+    expect(reportWakes()[0]).toContain('Which vendor list?');
+    expect(reportWakes()[0]).not.toContain('Fixed.');
+    expect(await outbox()).toEqual([{ taskId: first.taskId, state: 'done' }]);
+  });
+
+  it('gives held reports to the home with the person’s next stream message and starts the count over', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    await noteStreamPost(DM.id);
+    await noteStreamPost(DM.id);
+    await work.reportOutcome('done', 'Fixed.');
+    await pass(RELAY_WINDOW_MS);
+    expect(reportWakes()).toEqual([]);
+
+    await homeWokenBy(SECOND);
+
+    const wakes = reportWakes();
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]).toContain('New message for you');
+    expect(wakes[0]).toContain('Fixed.');
+    expect(await outbox()).toEqual([]);
+    expect((await loadChannelStore(DM.id))?.homeStream?.postsSince).toBe(0);
+  });
+
+  it('counts a message the home posts in the stream', async () => {
+    const home = await homeWokenBy(FIRST);
+
+    await home.postToUser('Here is the answer.', 'pm-agent');
+
+    expect(slack.postSlackMessage).toHaveBeenCalledTimes(1);
+    expect((await loadChannelStore(DM.id))?.homeStream?.postsSince).toBe(1);
+  });
+});
+
+describe('what the engine reports for a task', () => {
+  it('reports an approval card in the thread as waiting on the person', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+
+    await work.postInteractiveToUser('Approve edit mode?', [], 'edit_mode');
+    await pass(RELAY_URGENT_WINDOW_MS);
+
+    expect(reportWakes()).toHaveLength(1);
+    expect(reportWakes()[0]).toContain('outcome="needs_input"');
+    expect(reportWakes()[0]).toContain(APPROVAL_OUTCOMES.edit_mode);
+  });
+
+  it('reports work paused at its time limit as stopped short', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+
+    await pass(60 * 60_000);
+    // The time-limit check posts, parks and reports with real file I/O, which the faked clock does not wait for.
+    await vi.waitFor(async () =>
+      expect(await outbox()).toEqual([{ taskId: work.taskId, state: 'failed' }]),
+    );
+    await pass(RELAY_URGENT_WINDOW_MS);
+
+    expect(work.isActive).toBe(false);
+    expect(reportWakes()).toHaveLength(1);
+    expect(reportWakes()[0]).toContain('outcome="failed"');
+    expect(reportWakes()[0]).toContain(PAUSE_OUTCOMES.cap);
+  });
+
+  it('reports work paused after the model declined as stopped short', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    const agent = expectDefined(work.agent);
+    // Nothing else is waiting for the agent, so the refusal pauses the task.
+    vi.spyOn(agent.queue, 'hasMessages').mockReturnValue(false);
+
+    await work.pauseAfterRefusal(agent, async () => {}, 'The request was declined.');
+    await pass(RELAY_URGENT_WINDOW_MS);
+
+    expect(work.isActive).toBe(false);
+    expect(reportWakes()).toHaveLength(1);
+    expect(reportWakes()[0]).toContain('outcome="failed"');
+    expect(reportWakes()[0]).toContain(PAUSE_OUTCOMES.refusal);
+  });
+});
+
+describe('who reports', () => {
+  it('records nothing for a task that no home started', async () => {
+    const task = await Task.create();
+
+    await task.reportOutcome('done', 'Finished.');
+
+    expect(task.metadata.outcome).toBeUndefined();
+    expect(await loadChannelStore(DM.id)).toBeNull();
+  });
+
+  it('records nothing with the home flag off', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    vi.stubEnv('ARCHIE_HOME', 'false');
+
+    await work.reportOutcome('done', 'Fixed.');
+    await pass(RELAY_WINDOW_MS);
+
+    expect(work.metadata.outcome).toBeUndefined();
+    expect(await outbox()).toEqual([]);
+    expect(reportWakes()).toEqual([]);
+  });
+
+  it('stays silent for a task that was muted in its own thread', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    const thread = expectDefined(Object.values(work.metadata.channels)[0]);
+    if (thread.type === 'slack') thread.muted = true;
+
+    await work.reportOutcome('done', 'Fixed.');
+
+    expect(work.metadata.outcome).toBeUndefined();
+    expect(await outbox()).toEqual([]);
+  });
+});
+
+describe('after a restart', () => {
+  it('delivers the reports that were waiting when the process stopped', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    await work.reportOutcome('done', 'Fixed.');
+    // The process is gone: its timers with it, the outbox not.
+    clearRelayTimers();
+    await pass(RELAY_WINDOW_MS);
+    expect(reportWakes()).toEqual([]);
+
+    await resumeRelays();
+    await pass(RELAY_URGENT_WINDOW_MS);
+
+    expect(reportWakes()).toHaveLength(1);
+    expect(reportWakes()[0]).toContain('Fixed.');
+  });
+});

@@ -54,6 +54,7 @@ export function workRowFromMetadata(
       requestedBy: metadata.requested_by?.name,
       updatedAt: metadata.updated_at,
       lastReply: metadata.last_reply,
+      ...(metadata.outcome ? { outcome: metadata.outcome.state } : {}),
     },
   };
 }
