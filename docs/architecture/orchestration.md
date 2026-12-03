@@ -94,6 +94,8 @@ A home is also the only task that can start another. When a stream request needs
 
 Work started this way reports back. Its `report_completion` takes an `outcome` and a one-line `summary`, and the engine reports an approval card or a pause on its own (`Task.reportOutcome`). The relay (`src/tasks/relay.ts`) batches the reports per conversation and wakes the home with them, with no stream message named, so that turn can post a line and cannot start work. See [Work reports](slack-integration.md#work-reports).
 
+A home can also pass a stream message on to work that already has a thread in its conversation. `forward_to_work` calls `forwardToWork()` (`src/tasks/forward-work.ts`), which writes the person's message to the work task's log and wakes the task through `sendMessage`, under the same limits as a start. In the other direction, work that a home started can call `ask_home`, and the ask rides the relay to the home like a report. See [Steering running work](slack-integration.md#steering-running-work).
+
 Thread replies without an @mention are handled via the `message` listener and follow the same pipeline. In channels, messages containing the bot mention are skipped by the `message` handler (`app_mention` handles them); in DMs the `message` handler processes them too, because `app_mention` does not fire for DMs.
 
 ### Wakes carry their content

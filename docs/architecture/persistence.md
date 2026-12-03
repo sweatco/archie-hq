@@ -78,7 +78,7 @@ interface TaskMetadata {
   channels: Record<string, Channel>;   // active delivery targets, keyed by channel id
   default_channel: string | null;      // originating channel (null for CLI-originated tasks)
   home_channel?: { channel_id, channel_name };  // trigger-fired tasks: where to open the thread; a home: its conversation
-  home?: { seen_ts, open_ts?, ack_ts?, isShared?, warnedUsers?, forwardNotifiedUsers? };  // present on a conversation's home, and only there
+  home?: { seen_ts, open_ts?, forwarded?, ack_ts?, isShared?, warnedUsers?, forwardNotifiedUsers? };  // present on a conversation's home, and only there
   title?: string;                      // Haiku-authored one-liner, or the name a home gave the work it started; absent on pre-feature tasks
   requested_by?: { id, name };         // author of the Slack message that created the task
   started_by?: { home, request_ts, requester, brief };  // on a work task a home started with start_work
@@ -109,7 +109,7 @@ interface TaskMetadata {
 
 `src/types/task.ts` is the source of truth; a couple of minor fields are omitted above. Nothing validates or filters metadata on the way to disk — `save()` stringifies the whole object and `loadMetadata` is a bare `JSON.parse` — so an older build never drops a field a newer one wrote.
 
-`home` marks the task as a conversation's [home](slack-integration.md#home) and holds what a thread's `channels` entry holds for an ordinary task, since a home has no thread: `seen_ts`, the last 50 stream messages it took in (what keeps a redelivered event from being answered twice), `ack_ts`, the stream message carrying the 👀, and the shared-channel warning lists. `open_ts` lists the stream messages that woke the home since it last parked, which are the requests it may [start work](slack-integration.md#starting-work) for; it is written when a wake is delivered and emptied on every park and stop. A home has empty `channels` and a null `default_channel`; `home_channel` and `memory_destination` both name its conversation.
+`home` marks the task as a conversation's [home](slack-integration.md#home) and holds what a thread's `channels` entry holds for an ordinary task, since a home has no thread: `seen_ts`, the last 50 stream messages it took in (what keeps a redelivered event from being answered twice), `ack_ts`, the stream message carrying the 👀, and the shared-channel warning lists. `open_ts` lists the stream messages that woke the home since it last parked, which are the requests it may [start work](slack-integration.md#starting-work) for; it is written when a wake is delivered and emptied on every park and stop. `forwarded` lists what the home [passed on](slack-integration.md#steering-running-work) to running work in the same span, as `<message ts>:<task id>`, so one message reaches one task once; it is emptied with `open_ts`. A home has empty `channels` and a null `default_channel`; `home_channel` and `memory_destination` both name its conversation.
 
 `started_by` is on a work task that a home started: the home's task id, the stream message that asked for the work (the root of the task's thread), that message's author, and the home's brief. The spawn reads the brief from here on every start of the task's session.
 
@@ -174,7 +174,7 @@ Task metadata is authoritative and the index is a copy. `src/tasks/work-index.ts
 
 The same store holds `homeTaskId`, the task id of the conversation's [home](slack-integration.md#home). `src/tasks/home.ts` is its only writer. It is written before the home is created, so a crash in between leaves a pointer at nothing, which the next lookup replaces; a pointer is trusted only when the task it names says it is that conversation's home.
 
-Two more fields belong to the [relay](slack-integration.md#work-reports), and `src/tasks/relay.ts` is their only writer. `homeOutbox` lists the reports of work tasks that the home has not been given yet (`taskId`, `state`, `summary`, `at`), at most 20. `homeStream` holds `lastRequestAt`, when a person last wrote to the home in the stream, and `postsSince`, how many messages the home has posted there since.
+Two more fields belong to the [relay](slack-integration.md#work-reports), and `src/tasks/relay.ts` is their only writer. `homeOutbox` lists the reports of work tasks that the home has not been given yet (`taskId`, `state`, `summary`, `at`), at most 20. `state` is the work's outcome, or `ask` for what a task [asks of the home](slack-integration.md#steering-running-work), with the ask in `summary`; a task has at most one of each waiting. `homeStream` holds `lastRequestAt`, when a person last wrote to the home in the stream, and `postsSince`, how many messages the home has posted there since.
 
 ---
 
