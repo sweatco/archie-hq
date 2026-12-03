@@ -37,6 +37,7 @@ import {
 } from './task-routing.js';
 import { Task, activeTasks } from '../../tasks/task.js';
 import { isHomeEnabled, withHome } from '../../tasks/home.js';
+import { settleWorkReports, takeAlongWorkReports } from '../../tasks/relay.js';
 import { registerMemoryPreferenceHandlers } from '../../memory/slack-approval.js';
 import { inputServices, routineMayUseInput } from '../../incoming/access.js';
 import { registerInputControlHandlers } from '../../system/input-controls.js';
@@ -1147,8 +1148,17 @@ async function handleStreamRequest(
         shared,
       );
     }
+    // Reports from work that were waiting for the home ride along: one wake and one answer, where a separate wake would have the home speak twice.
+    const reports = await takeAlongWorkReports(thread.channel.id);
     // Naming the message is what opens it as a request: the home may start work for it until it next parks.
-    await home.sendMessage(AGENT_PROMPTS.streamRequest(entries), event.ts);
+    await home.sendMessage(AGENT_PROMPTS.streamRequest(entries, reports), event.ts);
+    await settleWorkReports(thread.channel.id, reports).catch((error: unknown) =>
+      logger.warn(
+        'relay',
+        `Delivered work reports of ${thread.channel.id} were not cleared`,
+        error,
+      ),
+    );
   });
 }
 

@@ -6,9 +6,11 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const { homeEnabled, withHomeMock } = vi.hoisted(() => ({
+const { homeEnabled, withHomeMock, takeAlongMock, settleMock } = vi.hoisted(() => ({
   homeEnabled: { value: true },
   withHomeMock: vi.fn(),
+  takeAlongMock: vi.fn(),
+  settleMock: vi.fn(),
 }));
 
 vi.mock('../client.js', () => ({
@@ -46,6 +48,11 @@ vi.mock('../../../system/workdir.js', () => ({ SESSIONS_DIR: '/tmp/sessions' }))
 vi.mock('../../../tasks/home.js', () => ({
   isHomeEnabled: () => homeEnabled.value,
   withHome: withHomeMock,
+}));
+
+vi.mock('../../../tasks/relay.js', () => ({
+  takeAlongWorkReports: takeAlongMock,
+  settleWorkReports: settleMock,
 }));
 
 vi.mock('../../../tasks/task.js', () => ({
@@ -170,6 +177,8 @@ beforeEach(() => {
   vi.mocked(getUserInfo).mockResolvedValue(AUTHOR as never);
   vi.mocked(isChannelShared).mockResolvedValue(false);
   vi.mocked(findTaskByThread).mockResolvedValue(null);
+  takeAlongMock.mockResolvedValue([]);
+  settleMock.mockResolvedValue(undefined);
 });
 
 describe('a stream request, with homes enabled', () => {
@@ -227,6 +236,36 @@ describe('a stream request, with homes enabled', () => {
     expect(home.ackStreamMessage).not.toHaveBeenCalled();
     expect(home.sendMessage).not.toHaveBeenCalled();
     expect(Task.create).not.toHaveBeenCalled();
+    // A redelivered event is not a person writing again: it takes no reports and does not restart the quiet count.
+    expect(takeAlongMock).not.toHaveBeenCalled();
+  });
+
+  // One wake and one answer: a separate wake for the reports would have the home speak twice in a row.
+  it('takes waiting work reports along in the same wake, and clears them once the home has them', async () => {
+    const home = fakeHome();
+    homeIs(home);
+    const report = {
+      taskId: 'task-20261203-1000-ci',
+      at: '2026-12-03T10:05:00.000Z',
+      state: 'done',
+      summary: 'Fixed in PR 12.',
+    };
+    takeAlongMock.mockResolvedValue([report]);
+    settleMock.mockImplementation(async () => {
+      expect(home.sendMessage).toHaveBeenCalledTimes(1);
+    });
+    vi.mocked(fetchSlackThread).mockResolvedValue(threadOf(DM, TS, TS));
+
+    await handleSlackEvent(event({ type: 'message', channel: DM }));
+
+    expect(takeAlongMock).toHaveBeenCalledExactlyOnceWith(DM);
+    const [wake, requestTs] = home.sendMessage.mock.calls[0] ?? [];
+    expect(wake).toContain('<line for the message>');
+    expect(wake).toContain('<work_reports');
+    expect(wake).toContain('Fixed in PR 12.');
+    // The person's message is still what the home may start work for.
+    expect(requestTs).toBe(TS);
+    expect(settleMock).toHaveBeenCalledExactlyOnceWith(DM, [report]);
   });
 
   it('wakes nothing when the message carries no content', async () => {
