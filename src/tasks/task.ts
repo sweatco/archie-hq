@@ -125,6 +125,7 @@ import {
 import { approvedReplyConversation } from './destination.js';
 import { recordWorkRow } from './work-index.js';
 import type { StartWorkResult } from './start-work.js';
+import type { ForwardResult } from './forward-work.js';
 import { APPROVAL_OUTCOMES, PAUSE_OUTCOMES, cleanSummary } from './outcomes.js';
 import { isMemoryHumanUserId, isMemoryReady } from '../memory/paths.js';
 
@@ -955,6 +956,39 @@ export class Task {
     return startWork(this, input);
   }
 
+  /** Pass the stream request `request` on to work that already has a thread in this conversation. Only a home can; the rules are in `src/tasks/forward-work.ts`. */
+  async forwardToWork(input: {
+    request: string;
+    work: string;
+    note?: string;
+  }): Promise<ForwardResult> {
+    // Lazy import: forward-work builds on this module.
+    const { forwardToWork } = await import('./forward-work.js');
+    return forwardToWork(this, input);
+  }
+
+  /** Record that this home passed a stream message to a task, as `<message ts>:<task id>`, so it is not sent there twice. Emptied with the open requests. */
+  async noteForwarded(key: string): Promise<void> {
+    const home = this.metadata.home;
+    if (!home) return;
+    home.forwarded = [...(home.forwarded ?? []).filter((sent) => sent !== key), key].slice(
+      -HOME_SEEN_MAX,
+    );
+    await this.save(true);
+  }
+
+  /**
+   * Take in a message that a home passed on from its conversation's stream, and return the line written.
+   *
+   * The message is written to this task's log with its own author and id, as a reply in the thread would be. Its thread is not linked to this task: the message is top-level in the stream, and whatever is replied under it is not this task's to take.
+   */
+  async appendForwarded(thread: SlackThread, message: SlackThreadMessage): Promise<string> {
+    await this.recordMemoryAuthors(thread.channel.id, [message]);
+    // Flushed before the write below for the same reason `append` flushes.
+    await this.save(true);
+    return this.writeThreadMessage(thread, message);
+  }
+
   /**
    * Ask the home of this task's conversation for something only it can do. False when the ask was not queued: only a task that a home started has a home to ask (`queueWorkAsk`).
    */
@@ -1608,7 +1642,9 @@ export class Task {
 
   /** A home that parks or stops is no longer awake for any request: whatever wakes it next has to be a new message before it may start work. Saved by the caller. */
   private closeRequests(): void {
-    if (this.metadata.home?.open_ts?.length) this.metadata.home.open_ts = [];
+    const home = this.metadata.home;
+    if (home?.open_ts?.length) home.open_ts = [];
+    if (home?.forwarded?.length) home.forwarded = [];
   }
 
   /**

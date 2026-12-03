@@ -475,6 +475,7 @@ export async function spawnAgent(agent: Agent, task: Task): Promise<void> {
         renderWorkBrief(metadata.started_by.brief),
         'The home does not see this thread, and the person may be watching the main conversation instead of it. When a turn ends with the work finished, blocked on the person or stopped short, say so on report_completion with `outcome` and a one-line `summary`: the home then tells the main conversation. Leave `outcome` out when nothing changed. An approval you ask for is reported for you.',
         'For something only the home can do, such as a message in the main conversation or asking the person there whether separate work should start, use ask_home.',
+        'A message the person wrote in the main conversation may be passed on to you by the home; it is theirs, and a note the home adds to it is not.',
       );
     }
     if (metadata.home && metadata.home_channel) {

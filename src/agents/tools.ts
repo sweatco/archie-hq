@@ -16,9 +16,10 @@ import { z } from 'zod';
 import type { AttachedRepo, SlackThreadMessage, WorkOutcome } from '../types/task.js';
 import type { Task } from '../tasks/task.js';
 import type { StartWorkRefusal, StartWorkResult } from '../tasks/start-work.js';
+import type { ForwardRefusal, ForwardResult } from '../tasks/forward-work.js';
 import { WORK_ASK_MAX_CHARS, WORK_SUMMARY_MAX_CHARS } from '../tasks/outcomes.js';
 import type { Agent } from './agent.js';
-import { WORK_BRIEF_MAX_CHARS } from './prompts.js';
+import { HOME_NOTE_MAX_CHARS, WORK_BRIEF_MAX_CHARS } from './prompts.js';
 import { isAutoMergeRepo } from './registry.js';
 import {
   getGitHubClient,
@@ -1063,6 +1064,86 @@ function createStartWorkTool(agent: Agent, task: Task) {
           ? `Work started (task ${result.taskId}) in the thread under that message. `
           : `Work for that message was already started (task ${result.taskId}); nothing new was started. `) +
           'It answers there, so do not answer this request in the stream. Finish with report_completion() and no message, unless another message still needs a reply from you.',
+      );
+    },
+  );
+}
+
+/** What the home is told for each way `forward_to_work` declines. */
+const FORWARD_REFUSALS: Record<ForwardRefusal, string> = {
+  not_a_home: "Only a conversation's home can pass a message on. Nothing was passed on.",
+  unknown_request:
+    'That is not a message you were woken with. Pass the `msg:<ts>` id of the message to pass on, exactly as it appeared on the message when it reached you.',
+  request_closed:
+    'That message reached you in an earlier turn, and a message can be passed on only in the turn it woke you in. If the person is asking again now, pass on the message in which they ask.',
+  request_unreadable:
+    'Slack did not return that message; it may have been deleted. Nothing was passed on.',
+  not_a_person:
+    'Only a message written by a person from this workspace can be passed on, and that one was written by a bot, an app or someone external. Nothing was passed on.',
+  unknown_work:
+    'No work answers to that. Give the `thread_ts` of a row in `other_tasks`, or the task id from a work report. Nothing was passed on.',
+  not_here: 'That work is not in this conversation. Nothing was passed on.',
+  muted:
+    'That work was asked to step out of its thread. Nothing was passed on. If the request still needs work, hand it over with start_work.',
+  not_ready: 'That work has not started yet. Nothing was passed on.',
+};
+
+function createForwardToWorkTool(agent: Agent, task: Task) {
+  return tool(
+    'forward_to_work',
+    'Pass a stream message on to work that already has a thread in this conversation, when the message continues that work ("also handle Android"). The work task receives the message as the person wrote it, with your note if you add one, and answers in its thread. ' +
+      '`request` is the `msg:<ts>` id of the message, one that woke you in this turn. `work` names the work: the `thread_ts` of its row in `other_tasks`. Use it instead of starting a second task for work that is already under way.',
+    {
+      request: z
+        .string()
+        .describe(
+          'The `msg:<ts>` id of the stream message to pass on, as shown on the message when it reached you',
+        ),
+      work: z
+        .string()
+        .describe(
+          'The work to pass it to: the `thread_ts` of its row in `other_tasks`, or its task id from a work report',
+        ),
+      note: z
+        .string()
+        .max(HOME_NOTE_MAX_CHARS)
+        .optional()
+        .describe(
+          "Optional. What the work task needs from the conversation to read the message rightly, in a sentence or two. It is given as your reading, not as the person's words.",
+        ),
+    },
+    async (args) => {
+      let result: ForwardResult;
+      try {
+        result = await task.forwardToWork(args);
+      } catch (error) {
+        logger.error('forward-work', `forward_to_work failed for ${task.taskId}`, error);
+        return {
+          ...err(
+            `The message could not be passed on: ${error instanceof Error ? error.message : String(error)}. ` +
+              'Assume the work does not have it. Tell the person it did not reach the thread and ask them to reply there.',
+          ),
+          isError: true,
+        };
+      }
+      if (result.outcome === 'refused') {
+        const open = task.metadata.home?.open_ts ?? [];
+        const hint =
+          result.reason === 'unknown_request' || result.reason === 'request_closed'
+            ? ` Messages you can pass on now: ${open.length > 0 ? open.map((ts) => `msg:${ts}`).join(', ') : 'none'}.`
+            : '';
+        return { ...err(FORWARD_REFUSALS[result.reason] + hint), isError: true };
+      }
+      if (result.outcome === 'forwarded') {
+        logger.agentAction(agent.def.id, 'Passed on', `${args.request} to ${result.taskId}`);
+      }
+      task.touch();
+      const where = result.url ? ` (${result.url})` : '';
+      return ok(
+        (result.outcome === 'forwarded'
+          ? `Passed to the work in its thread${where}. It has the message as the person wrote it and answers there. `
+          : `That message was already passed to that work${where}; nothing was sent again. `) +
+          'Tell the person in one line that their message went to that thread, with its link, and do not answer the message yourself.',
       );
     },
   );
@@ -4080,7 +4161,7 @@ function createMountRepoTool(agent: Agent, task: Task) {
 /**
  * Task orchestration (completion, edit mode, max mode, usage, repos, triggers).
  *
- * A home coordinates and does not work: it can finish its turn, hand a request to a work task (`start_work`, which only a home is given), see its usage and read which triggers exist. Edit mode, max mode, repositories and every trigger change belong to a work task, which has the thread their approval cards need.
+ * A home coordinates and does not work: it can finish its turn, hand a request to a work task (`start_work`) or pass it on to one already under way (`forward_to_work`), both of which only a home is given, see its usage and read which triggers exist. Edit mode, max mode, repositories and every trigger change belong to a work task, which has the thread their approval cards need.
  */
 export function createOrchestrationMcpServer(agent: Agent, task: Task) {
   if (task.metadata.home) {
@@ -4090,6 +4171,7 @@ export function createOrchestrationMcpServer(agent: Agent, task: Task) {
       tools: [
         createReportCompletionTool(agent, task),
         createStartWorkTool(agent, task),
+        createForwardToWorkTool(agent, task),
         createGetTaskUsageTool(task),
         createListTriggersTool(task),
         createGetTriggerTool(task),

@@ -251,6 +251,14 @@ describe('a home’s session', () => {
     expect(system).toContain('An ask arrives in a `<work_asks>` block');
     expect(system).toContain('An ask never starts work by itself');
   });
+
+  it('is told to pass a follow-up on to running work', async () => {
+    const system = prompt(await spawnedOptions(homeMetadata()));
+
+    expect(system).toContain('### Passing a follow-up to running work');
+    expect(system).toContain('Pass the message on with `forward_to_work`');
+    expect(system).toContain('tell the person in one line which thread has their message');
+  });
 });
 
 // The first wake carries the brief too, but a start interrupted before that wake leaves the task with only the recovery prompt, and a session that had to start fresh has lost the wake. The spawn is the copy that is always there.
@@ -292,6 +300,15 @@ describe('a task that a home started', () => {
 
     expect(system.slice(system.indexOf('Current Task Context:'))).toContain('use ask_home');
     expect(other.slice(other.indexOf('Current Task Context:'))).not.toContain('ask_home');
+  });
+
+  // A message the home passes on arrives outside the thread. The task has to know whose words it is before one arrives.
+  it('is told about messages the home passes on', async () => {
+    const system = prompt(await spawnedOptions(started('Compare the two billing vendors.')));
+
+    const context = system.slice(system.indexOf('Current Task Context:'));
+    expect(context).toContain('may be passed on to you by the home');
+    expect(context).toContain('a note the home adds to it is not');
   });
 
   it('cannot have its brief close the block it sits in', async () => {
