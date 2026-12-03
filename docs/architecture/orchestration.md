@@ -92,6 +92,8 @@ With `ARCHIE_HOME=true`, a top-level message addressed to Archie goes to the con
 
 A home is also the only task that can start another. When a stream request needs real work, the home calls `start_work`, and `startWork()` (`src/tasks/start-work.ts`) creates an ordinary task in the thread under the request and wakes it with `AGENT_PROMPTS.startedWork(brief, entries)`. The limits on that, and how the start survives a restart, are in [Starting work](slack-integration.md#starting-work).
 
+Work started this way reports back. Its `report_completion` takes an `outcome` and a one-line `summary`, and the engine reports an approval card or a pause on its own (`Task.reportOutcome`). The relay (`src/tasks/relay.ts`) batches the reports per conversation and wakes the home with them, with no stream message named, so that turn can post a line and cannot start work. See [Work reports](slack-integration.md#work-reports).
+
 Thread replies without an @mention are handled via the `message` listener and follow the same pipeline. In channels, messages containing the bot mention are skipped by the `message` handler (`app_mention` handles them); in DMs the `message` handler processes them too, because `app_mention` does not fire for DMs.
 
 ### Wakes carry their content

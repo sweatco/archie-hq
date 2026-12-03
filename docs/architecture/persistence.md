@@ -82,6 +82,7 @@ interface TaskMetadata {
   title?: string;                      // Haiku-authored one-liner, or the name a home gave the work it started; absent on pre-feature tasks
   requested_by?: { id, name };         // author of the Slack message that created the task
   started_by?: { home, request_ts, requester, brief };  // on a work task a home started with start_work
+  outcome?: { state, summary, at };    // on such a task: how its work stands, as last reported to the home
   last_reply?: string;                 // excerpt (300 chars) of the last message an agent posted to the user
   agent_sessions: Record<string, AgentSessionState | string>;  // one entry: 'pm-agent'
   repositories: AttachedRepo[];        // flat — one entry per mounted repo
@@ -111,6 +112,8 @@ interface TaskMetadata {
 `home` marks the task as a conversation's [home](slack-integration.md#home) and holds what a thread's `channels` entry holds for an ordinary task, since a home has no thread: `seen_ts`, the last 50 stream messages it took in (what keeps a redelivered event from being answered twice), `ack_ts`, the stream message carrying the 👀, and the shared-channel warning lists. `open_ts` lists the stream messages that woke the home since it last parked, which are the requests it may [start work](slack-integration.md#starting-work) for; it is written when a wake is delivered and emptied on every park and stop. A home has empty `channels` and a null `default_channel`; `home_channel` and `memory_destination` both name its conversation.
 
 `started_by` is on a work task that a home started: the home's task id, the stream message that asked for the work (the root of the task's thread), that message's author, and the home's brief. The spawn reads the brief from here on every start of the task's session.
+
+`outcome` is on the same kind of task: `done`, `needs_input` or `failed`, the one-line summary, and when it was reported. It is written when the task says how a turn ended or the engine parks it, and cleared when anything is delivered to the task again. The [relay](slack-integration.md#work-reports) reads it to tell whether a queued `needs_input` still holds.
 
 `runtime_version` stamps which engine generation last wrote the file: `2` is the flat single-PM runtime, and an absent stamp means the folder was written by the multi-agent engine that preceded it. `stampRuntimeVersion()` (`src/tasks/task.ts`) adds the stamp the first time a legacy task is **activated** under 0.2.0, sets `migration_notice_pending` alongside it, and that activation persists both in the same write as the `repositories` migration — completed and stopped tasks included, since a resumed one needs the notice just as much. A read-only `Task.get()` (webhook resolution, comment dedup) runs the same in-memory migration but never persists it, so such a task's on-disk shape is untouched until it is actually activated. `Task.create()` writes `runtime_version` directly and never sets the flag, so a task created by this build is never mistaken for a legacy one.
 
@@ -165,11 +168,13 @@ interface AgentSessionState {
 
 ## Work index
 
-`${ARCHIE_WORKDIR}/slack/channels/<channelId>.json` (the per-channel store, `src/system/channel-store.ts`) holds `work`: one row per task of that conversation, with `taskId`, `threadTs`, `title`, `state`, `requestedBy`, `updatedAt` and `lastReply`. `state` is `working` (`preparing` or `in_progress`), `waiting` (`completed`: parked after a reply, waiting on a person) or `stopped`.
+`${ARCHIE_WORKDIR}/slack/channels/<channelId>.json` (the per-channel store, `src/system/channel-store.ts`) holds `work`: one row per task of that conversation, with `taskId`, `threadTs`, `title`, `state`, `requestedBy`, `updatedAt` and `lastReply`, and `outcome` while the task's last report holds. `state` is `working` (`preparing` or `in_progress`), `waiting` (`completed`: parked after a reply, waiting on a person) or `stopped`.
 
 Task metadata is authoritative and the index is a copy. `src/tasks/work-index.ts` is its only writer: a task writes its row on activation, when it opens its home thread, when its title is set, and on every `complete()` and `stop()`. The store keeps the 50 most recently updated rows. `rebuildWorkIndex` derives the same rows from task metadata, and the first read of a conversation's index runs it once, which backfills tasks older than the index. The [conversation record](slack-integration.md#conversation-record) is its reader. A conversation's home writes no row: it is the conversation, not a piece of work in it.
 
 The same store holds `homeTaskId`, the task id of the conversation's [home](slack-integration.md#home). `src/tasks/home.ts` is its only writer. It is written before the home is created, so a crash in between leaves a pointer at nothing, which the next lookup replaces; a pointer is trusted only when the task it names says it is that conversation's home.
+
+Two more fields belong to the [relay](slack-integration.md#work-reports), and `src/tasks/relay.ts` is their only writer. `homeOutbox` lists the reports of work tasks that the home has not been given yet (`taskId`, `state`, `summary`, `at`), at most 20. `homeStream` holds `lastRequestAt`, when a person last wrote to the home in the stream, and `postsSince`, how many messages the home has posted there since.
 
 ---
 
