@@ -4,6 +4,8 @@
  *
  * A work task that a home started says how its work stands (`Task.reportOutcome`). The report waits in an outbox and reaches the home as one wake per batch, so three threads that finish together make one stream message. The home is told what happened and is never shown the thread.
  *
+ * What such a task asks of the home (`Task.askHome`) travels the same road, as a report of kind `ask`.
+ *
  * The outbox is in the conversation's channel store and not on the home. A parked home is rebuilt from disk by whoever loads it, and a report written through one copy could be overwritten by another; the channel store serialises its own writes.
  *
  * This module owns the outbox, its timers and the counters the home's quiet rule reads. What the home is told is rendered by `AGENT_PROMPTS`.
@@ -21,15 +23,16 @@ import {
 import { logger } from '../system/logger.js';
 import { getIsShuttingDown } from '../system/shutdown.js';
 import type { SlackChannel, TaskMetadata, WorkOutcome } from '../types/task.js';
+import { WORK_ASK_MAX_CHARS } from './outcomes.js';
 import { activeTasks } from './active-tasks.js';
 import { isHomeEnabled, withHome } from './home.js';
 import { loadMetadata } from './persistence.js';
 
-/** How long a `done` report waits for others before the home is woken. */
+/** How long a `done` report or an ask waits for others before the home is woken. */
 export const RELAY_WINDOW_MS = 60_000;
 /** The wait for a report that someone is blocked or that work stopped short. Long enough to drop a question that is answered at once in its thread, short enough that the person is not left waiting. */
 export const RELAY_URGENT_WINDOW_MS = 10_000;
-/** After this many stream posts by the home since a person last wrote to it there, `done` reports wait for the person's next stream message. */
+/** After this many stream posts by the home since a person last wrote to it there, `done` reports and asks wait for the person's next stream message. */
 export const RELAY_HOLD_AFTER_POSTS = 2;
 /** Reports kept per conversation. The oldest drop out; each work thread still has what its task said. */
 export const RELAY_OUTBOX_MAX = 20;
@@ -38,11 +41,11 @@ interface Conversation {
   name: string;
 }
 
-/** One report as the home is shown it. `taskId` and `at` identify the report in the outbox. */
+/** One report as the home is shown it. `taskId` and `at` identify the report in the outbox. `state` is `ask` when the task asks the home for something, and `summary` is then the ask. */
 export interface WorkReportRow {
   taskId: string;
   at: string;
-  state: WorkOutcome;
+  state: WorkOutcome | 'ask';
   summary: string;
   title?: string;
   /** Link to the work thread. */
@@ -77,6 +80,10 @@ function threadUrl(work: TaskMetadata): string | undefined {
   if (!thread) return undefined;
   return thread.url ?? buildThreadUrl(thread.channel_id, thread.thread_id) ?? undefined;
 }
+
+/** A report that someone is blocked or that work stopped short. It takes the short window and is never held. Finished work and an ask can wait. */
+const isUrgent = (state: ChannelWorkReport['state']) =>
+  state === 'needs_input' || state === 'failed';
 
 const sameReport = (a: { taskId: string; at: string }, b: { taskId: string; at: string }) =>
   a.taskId === b.taskId && a.at === b.at;
@@ -134,6 +141,21 @@ export async function relaysSettled(): Promise<void> {
 
 // ---- Outbox ----
 
+/** Put `report` in the outbox of the conversation that holds `thread`, in place of the same task's earlier one of its kind, and arrange delivery. An outcome and an ask are different kinds, so neither replaces the other. */
+async function queue(thread: SlackChannel, report: ChannelWorkReport): Promise<void> {
+  const isAsk = report.state === 'ask';
+  await updateChannelStore(thread.channel_id, (store) => {
+    const others = (store.homeOutbox ?? []).filter(
+      (queued) => queued.taskId !== report.taskId || (queued.state === 'ask') !== isAsk,
+    );
+    store.homeOutbox = [...others, report].slice(-RELAY_OUTBOX_MAX);
+  });
+  scheduleRelay(
+    { id: thread.channel_id, name: thread.channel_name },
+    isUrgent(report.state) ? RELAY_URGENT_WINDOW_MS : RELAY_WINDOW_MS,
+  );
+}
+
 /**
  * Queue a work task's current outcome for the home of its conversation and arrange its delivery. A newer report from the same task replaces the one still waiting.
  */
@@ -141,21 +163,31 @@ export async function queueWorkReport(work: TaskMetadata): Promise<void> {
   const outcome = work.outcome;
   const thread = workThread(work);
   if (!outcome || !thread || !isHomeEnabled()) return;
-  await updateChannelStore(thread.channel_id, (store) => {
-    const others = (store.homeOutbox ?? []).filter((queued) => queued.taskId !== work.task_id);
-    const report: ChannelWorkReport = { taskId: work.task_id, ...outcome };
-    store.homeOutbox = [...others, report].slice(-RELAY_OUTBOX_MAX);
+  await queue(thread, { taskId: work.task_id, ...outcome });
+}
+
+/**
+ * Queue what a work task asks of the home of its conversation: something only the home can do, such as a message in the stream. It reaches the home in a report wake, so the home can answer it with a message and cannot start work for it. It travels as finished work does, within the long window and subject to the quiet rule, which bounds what a task that asks again and again can make the home post.
+ *
+ * False when nothing was queued: the task was not started by a home, it was asked to step out of its thread, or the ask is empty.
+ */
+export async function queueWorkAsk(work: TaskMetadata, note: string): Promise<boolean> {
+  const thread = workThread(work);
+  const ask = note.replace(/\s+/g, ' ').trim().slice(0, WORK_ASK_MAX_CHARS);
+  if (!thread || thread.muted || !ask || !isHomeEnabled()) return false;
+  await queue(thread, {
+    taskId: work.task_id,
+    state: 'ask',
+    summary: ask,
+    at: new Date().toISOString(),
   });
-  scheduleRelay(
-    { id: thread.channel_id, name: thread.channel_name },
-    outcome.state === 'done' ? RELAY_WINDOW_MS : RELAY_URGENT_WINDOW_MS,
-  );
+  return true;
 }
 
 /**
  * The reports the home should be given now, and what the stream counters say.
  *
- * The quiet rule is applied here: once the home has posted `RELAY_HOLD_AFTER_POSTS` times since a person last wrote to it, `done` reports stay queued. A person's next stream message starts the count over (`takeAlongWorkReports`), which is what releases them.
+ * The quiet rule is applied here: once the home has posted `RELAY_HOLD_AFTER_POSTS` times since a person last wrote to it, `done` reports and asks stay queued. A person's next stream message starts the count over (`takeAlongWorkReports`), which is what releases them.
  *
  * Reports that no longer hold are removed here and never delivered: a `needs_input` whose task has heard from someone since it asked, and a report whose task is gone. Call under the conversation's `withHome` lock, and pass what was delivered to `settleWorkReports`.
  */
@@ -175,7 +207,7 @@ export async function claimWorkReports(
         }
       : {}),
   };
-  const holdDone = stream.postsSince >= RELAY_HOLD_AFTER_POSTS;
+  const quiet = stream.postsSince >= RELAY_HOLD_AFTER_POSTS;
 
   const reports: WorkReportRow[] = [];
   const stale: ChannelWorkReport[] = [];
@@ -186,7 +218,7 @@ export async function claimWorkReports(
       stale.push(report);
       continue;
     }
-    if (holdDone && report.state === 'done') continue;
+    if (quiet && !isUrgent(report.state)) continue;
     reports.push({
       taskId: report.taskId,
       at: report.at,

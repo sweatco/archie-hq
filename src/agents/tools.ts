@@ -16,7 +16,7 @@ import { z } from 'zod';
 import type { AttachedRepo, SlackThreadMessage, WorkOutcome } from '../types/task.js';
 import type { Task } from '../tasks/task.js';
 import type { StartWorkRefusal, StartWorkResult } from '../tasks/start-work.js';
-import { WORK_SUMMARY_MAX_CHARS } from '../tasks/outcomes.js';
+import { WORK_ASK_MAX_CHARS, WORK_SUMMARY_MAX_CHARS } from '../tasks/outcomes.js';
 import type { Agent } from './agent.js';
 import { WORK_BRIEF_MAX_CHARS } from './prompts.js';
 import { isAutoMergeRepo } from './registry.js';
@@ -1063,6 +1063,31 @@ function createStartWorkTool(agent: Agent, task: Task) {
           ? `Work started (task ${result.taskId}) in the thread under that message. `
           : `Work for that message was already started (task ${result.taskId}); nothing new was started. `) +
           'It answers there, so do not answer this request in the stream. Finish with report_completion() and no message, unless another message still needs a reply from you.',
+      );
+    },
+  );
+}
+
+function createAskHomeTool(agent: Agent, task: Task) {
+  return tool(
+    'ask_home',
+    "Ask the home of this conversation, the Archie task that answers its top-level messages, for something only it can do: say something in the conversation's main stream, or ask the person there whether a separate piece of work should be started. " +
+      'The home decides what to do with the ask, and it cannot start work until the person says so in the main stream. Not for the result of this work or a question about it: those go in your thread, and on report_completion as `outcome`.',
+    {
+      note: z
+        .string()
+        .min(1)
+        .max(WORK_ASK_MAX_CHARS)
+        .describe(
+          'What you ask of the home and why, in a few sentences. The home has not seen this thread.',
+        ),
+    },
+    async (args) => {
+      const asked = await task.askHome(args.note);
+      if (!asked) return ok('There is no home to ask in this conversation. Nothing was sent.');
+      logger.agentAction(agent.def.id, 'Asked the home', '');
+      return ok(
+        'The home has been asked. It decides what to do, and you will not hear back from it: carry on with your work.',
       );
     },
   );
@@ -4071,6 +4096,8 @@ export function createOrchestrationMcpServer(agent: Agent, task: Task) {
     version: '1.0.0',
     tools: [
       createReportCompletionTool(agent, task),
+      // Only work that a home started has a home to ask.
+      ...(task.metadata.started_by ? [createAskHomeTool(agent, task)] : []),
       createRequestEditModeTool(agent, task),
       createRequestMaxModeTool(agent, task),
       createGetTaskUsageTool(task),

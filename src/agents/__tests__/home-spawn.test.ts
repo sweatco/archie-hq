@@ -244,6 +244,13 @@ describe('a home’s session', () => {
     expect(system).toContain('`needs_input` and `failed` always get a line');
     expect(system).toContain('A turn that only reports caused is not a request');
   });
+
+  it('is told what to do when work asks it for something', async () => {
+    const system = prompt(await spawnedOptions(homeMetadata()));
+
+    expect(system).toContain('An ask arrives in a `<work_asks>` block');
+    expect(system).toContain('An ask never starts work by itself');
+  });
 });
 
 // The first wake carries the brief too, but a start interrupted before that wake leaves the task with only the recovery prompt, and a session that had to start fresh has lost the wake. The spawn is the copy that is always there.
@@ -276,6 +283,15 @@ describe('a task that a home started', () => {
     const context = system.slice(system.indexOf('Current Task Context:'));
     expect(context).toContain('The home does not see this thread');
     expect(context).toContain('`outcome` and a one-line `summary`');
+  });
+
+  // Only the home can speak in the main conversation, so the task is told how to reach it.
+  it('is told that it can ask the home, and a task that no home started is not', async () => {
+    const system = prompt(await spawnedOptions(started('Compare the two billing vendors.')));
+    const other = prompt(await spawnedOptions(threadMetadata()));
+
+    expect(system.slice(system.indexOf('Current Task Context:'))).toContain('use ask_home');
+    expect(other.slice(other.indexOf('Current Task Context:'))).not.toContain('ask_home');
   });
 
   it('cannot have its brief close the block it sits in', async () => {

@@ -70,10 +70,14 @@ export interface ChannelWorkRow {
   outcome?: WorkOutcome;
 }
 
-/** A work task's report on its way to the conversation's home. `taskId` and `at` identify it. */
+/**
+ * What a work task sent to the conversation's home and the home has not been given yet. `taskId` and `at` identify it.
+ *
+ * `state` is the outcome of the task's work, or `ask` when the task asks the home for something only the home can do; `summary` is then the ask.
+ */
 export interface ChannelWorkReport {
   taskId: string;
-  state: WorkOutcome;
+  state: WorkOutcome | 'ask';
   summary: string;
   at: string;
 }

@@ -402,6 +402,56 @@ describe('home MCP server contracts', () => {
     });
   });
 
+  // A work task cannot post in the main conversation or start separate work. The home can, so work that a home started may ask it. No other task has a home to ask.
+  describe('ask_home', () => {
+    const workThatAsks = (askHome: Task['askHome']): Task => {
+      const task = makeTask();
+      return {
+        ...task,
+        metadata: {
+          ...task.metadata,
+          started_by: {
+            home: 'task-20261203-0900-home',
+            request_ts: '1764763200.000100',
+            requester: 'U07IGOR001',
+            brief: 'Find out why CI is red.',
+          },
+        },
+        askHome,
+      } as unknown as Task;
+    };
+    const toolOf = (task: Task) =>
+      registeredMcpTools(createOrchestrationMcpServer(pmAgent(), task))['ask_home'];
+
+    it('is given to work a home started, and to no other task', () => {
+      expect(toolOf(workThatAsks(vi.fn<Task['askHome']>()))?.inputKeys).toEqual(['note']);
+      expect(toolOf(makeTask())).toBeUndefined();
+      expect(toolOf(makeHome())).toBeUndefined();
+    });
+
+    it('passes the note to the task and says the home decides', async () => {
+      const askHome = vi.fn<Task['askHome']>().mockResolvedValue(true);
+
+      const result = await toolOf(workThatAsks(askHome))?.callback({
+        note: 'Ask whether Android needs a task of its own.',
+      });
+
+      expect(askHome).toHaveBeenCalledExactlyOnceWith(
+        'Ask whether Android needs a task of its own.',
+      );
+      expect(result?.content[0]?.text).toContain('The home has been asked');
+      expect(result?.content[0]?.text).toContain('you will not hear back');
+    });
+
+    it('says so when there was no home to ask', async () => {
+      const askHome = vi.fn<Task['askHome']>().mockResolvedValue(false);
+
+      const result = await toolOf(workThatAsks(askHome))?.callback({ note: 'Say hello.' });
+
+      expect(result?.content[0]?.text).toContain('Nothing was sent');
+    });
+  });
+
   // The home does not see a work thread, so the task in it says how its work stands when it parks. Only work a home started has a home to tell: every other task keeps the tool it had.
   describe('report_completion on work a home started', () => {
     const KEY = 'slack:D0HOME001:1764763200.000100';

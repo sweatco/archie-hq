@@ -886,6 +886,15 @@ export class Task {
   }
 
   /**
+   * Ask the home of this task's conversation for something only it can do. False when the ask was not queued: only a task that a home started has a home to ask (`queueWorkAsk`).
+   */
+  async askHome(note: string): Promise<boolean> {
+    // Lazy import: the relay builds on this module.
+    const { queueWorkAsk } = await import('./relay.js');
+    return queueWorkAsk(this.metadata, note);
+  }
+
+  /**
    * Record that the stream message `messageTs` woke this home, which is what lets the home start work for it. A home may start work only for a request in this list, so a turn that no person's message caused, such as a recovery or a nudge, cannot start any.
    *
    * Called from `deliver`, under the activation lock and after activation, and emptied where the home parks (`complete`, `stop`). Marking it earlier, when the message is taken in, would let a park that lands between the two wipe the mark of the very message that is about to wake the home. Flushed, so a restart in the middle of the turn leaves the request open for the recovered home.
