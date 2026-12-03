@@ -120,7 +120,7 @@ import {
   scopeForSlackChannel,
 } from './memory-scope.js';
 import { approvedReplyConversation } from './destination.js';
-import { isMemoryReady } from '../memory/paths.js';
+import { isMemoryHumanUserId, isMemoryReady } from '../memory/paths.js';
 
 // ---- Global state ----
 
@@ -815,6 +815,49 @@ export class Task {
     existing.last_processed_ts = thread.currentMessageTs;
     this.debouncedSave();
     return { linkedNewThread: false, entries };
+  }
+
+  /**
+   * Link a DM thread whose root Archie posted on a member's behalf, and log their request as a
+   * message from them. Returns the written lines for the PM, as `append` does.
+   *
+   * `member` must already be verified as a full member of the home workspace. The request is
+   * deliberately absent from `memory_message_authors`: it did not arrive as that member's own
+   * Slack message, so it cannot be cited as the source of a profile write.
+   */
+  async linkRelayedRequest(
+    channel: { id: string; name: string },
+    rootTs: string,
+    member: { id: string; displayName: string },
+    request: string,
+  ): Promise<string[]> {
+    if (!channel.id.startsWith('D') || !/^\d+\.\d+$/.test(rootTs))
+      throw new Error('A relayed request requires a DM thread');
+    this.setMemoryDestination(channel.id);
+    if (isMemoryReady() && isMemoryHumanUserId(member.id)) {
+      const memoryScope = scopeForSlackChannel(
+        await classifySlackMemoryScope(channel.id),
+        channel.id,
+      );
+      if (isAuthorizedMemoryScope(this.metadata.memory_destination, memoryScope)) {
+        this.metadata.memory_authors ??= {};
+        this.metadata.memory_authors[member.id] = member.displayName;
+      }
+    }
+    // The root is Archie's own post and becomes the watermark; flushing lets a quick Slack reply
+    // find this task on disk instead of starting another, without the root a second time.
+    this.linkSlackThread(channel.id, rootTs, channel.name);
+    await this.save(true);
+
+    const author: SlackAuthor = {
+      id: member.id,
+      username: member.displayName,
+      realName: member.displayName,
+    };
+    const entry = await appendSlackMessage(this.taskId, channel, rootTs, author, request, {
+      ts: rootTs,
+    });
+    return [entry];
   }
 
   /**
@@ -1663,9 +1706,10 @@ export class Task {
    * Link an existing Slack thread to this task and promote it to the default
    * channel. Posts nothing — this is how a task takes ownership of a thread it is
    * about to speak in, so every human reply to that thread routes back here. Its
-   * only caller is `openHomeThread`, which links the thread it just rooted in the
-   * task's home channel. Idempotent; mirrors the channel-registration shape used
-   * by `append`. Returns the channel key.
+   * callers link a thread whose root Archie just posted: `openHomeThread` in the
+   * task's home channel, `linkRelayedRequest` in a member's DM. Idempotent;
+   * mirrors the channel-registration shape used by `append`. Returns the
+   * channel key.
    */
   linkSlackThread(channelId: string, threadTs: string, channelName: string): string {
     const key = `slack:${channelId}:${threadTs}`;
