@@ -41,7 +41,7 @@ import { initRegistry, getPmDef } from './agents/registry.js';
 import { recoverActiveTasks } from './tasks/recovery.js';
 import { initEventPersistence } from './tasks/persistence.js';
 import { initReminderScheduler } from './system/reminder-scheduler.js';
-import { initTriggerScheduler } from './system/trigger-scheduler.js';
+import { dailyRunCap, initTriggerScheduler } from './system/trigger-scheduler.js';
 import { initMemory } from './memory/index.js';
 import {
   initInitiative,
@@ -74,8 +74,9 @@ function loadConfig(): AppConfig {
   if (!process.env.ANTHROPIC_API_KEY) {
     throw new Error('ANTHROPIC_API_KEY environment variable is required');
   }
-  // Checked here so a bad incoming events setting stops the boot before the slow steps.
+  // Checked here so a bad setting stops the boot before the slow steps.
   validateIncomingEventsConfig();
+  dailyRunCap();
 
   return {
     slackBotToken,

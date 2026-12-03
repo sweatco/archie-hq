@@ -15,14 +15,9 @@ import type { Task } from '../tasks/task.js';
 import { appendSlackMessage, generateTaskId } from '../tasks/persistence.js';
 import type { SlackThread } from '../types/task.js';
 import type { Trigger, TriggerBinding, TriggerCondition } from '../types/trigger.js';
+import { describeCheck } from '../incoming/filter.js';
 import type { PointerCheck } from '../incoming/types.js';
-import {
-  listTriggers,
-  saveTrigger,
-  deleteTrigger,
-  countActiveTriggers,
-  updateLiveTrigger,
-} from './trigger-store.js';
+import { listTriggers, saveTrigger, deleteTrigger, updateLiveTrigger } from './trigger-store.js';
 import { AGENT_PROMPTS } from '../agents/prompts.js';
 import { emitEvent } from './event-bus.js';
 import { logger } from './logger.js';
@@ -40,11 +35,14 @@ import { formatConversationLabel } from '../connectors/slack/channel-ids.js';
 
 /** Recurring schedule triggers must fire no more often than once per hour. */
 export const MIN_RECURRING_INTERVAL_MS = 60 * 60_000;
-/** Per-account cap on fired runs per calendar day (runaway-loop backstop). */
-const DAILY_FIRE_CAP = 200;
-/** Caps on concurrently-enabled triggers. */
-export const MAX_TRIGGERS_PER_USER = 20;
-export const MAX_TRIGGERS_PER_CHANNEL = 20;
+/** The most runs triggers may start in a UTC day, from ARCHIE_TRIGGERS_DAILY_RUN_CAP. Null when unset: no cap. */
+export function dailyRunCap(): number | null {
+  const raw = (process.env.ARCHIE_TRIGGERS_DAILY_RUN_CAP ?? '').trim();
+  if (!raw) return null;
+  if (!/^[1-9]\d*$/.test(raw))
+    throw new Error('ARCHIE_TRIGGERS_DAILY_RUN_CAP must be a whole number of 1 or more');
+  return Number(raw);
+}
 
 /** Global kill switch — set ARCHIE_TRIGGERS_ENABLED=false (or 0) to disable. */
 export function triggersEnabled(): boolean {
@@ -67,7 +65,8 @@ function withinDailyCap(): boolean {
     fireDay = today;
     fireCount = 0;
   }
-  if (fireCount >= DAILY_FIRE_CAP) return false;
+  const cap = dailyRunCap();
+  if (cap !== null && fireCount >= cap) return false;
   fireCount++;
   return true;
 }
@@ -314,8 +313,7 @@ export function planTick(
 
 /**
  * Pure decision for how an `update_trigger` call should change a trigger's
- * enabled/paused state. Kept separate from the cap check (which is I/O) so the
- * intent rules are unit-testable.
+ * enabled/paused state, so the intent rules are unit-testable.
  *
  * - Explicit `status` wins.
  * - Otherwise, giving a *paused* trigger new conditions auto-resumes it — the
@@ -435,7 +433,7 @@ export async function fireTrigger(
   if (!withinDailyCap()) {
     logger.warn(
       'trigger-scheduler',
-      `Daily fire cap (${DAILY_FIRE_CAP}) reached — dropping trigger ${trigger.id}`,
+      `Daily fire cap (${dailyRunCap()}) reached — dropping trigger ${trigger.id}`,
     );
     await notifyCreator(
       trigger,
@@ -591,8 +589,7 @@ export interface EventFire {
   prepare(input: Parameters<typeof Task.prepareTriggered>[0]): Promise<TriggeredTask>;
 }
 
-export type FireResult =
-  { status: 'fired'; taskId: string } | { status: 'skipped'; reason: string };
+export type FireResult = { status: 'fired' } | { status: 'skipped'; reason: string };
 
 const skipped = (reason: string): FireResult => ({ status: 'skipped', reason });
 
@@ -624,7 +621,7 @@ export async function fireEvent(routine: Trigger, fire: EventFire): Promise<Fire
     if (!withinDailyCap()) {
       logger.warn(
         'trigger-scheduler',
-        `Daily fire cap (${DAILY_FIRE_CAP}) reached — skipping an event for trigger ${routine.id}`,
+        `Daily fire cap (${dailyRunCap()}) reached — skipping an event for trigger ${routine.id}`,
       );
       return skipped('daily_cap');
     }
@@ -668,7 +665,7 @@ export async function fireEvent(routine: Trigger, fire: EventFire): Promise<Fire
     });
     emitEvent('trigger:fired', taskId, { trigger_id: routine.id });
   }
-  return { status: 'fired', taskId };
+  return { status: 'fired' };
 }
 
 // ---- Announcements (config changes only — never firing) ----
@@ -830,6 +827,10 @@ function describeCondition(c: TriggerCondition, bindingChannelId?: string): stri
     const filter = c.filter?.length ? ` where ${describeEventFilter(c.filter)}` : '';
     return `on an event from input \`${c.input_id}\`${filter}`;
   }
+  if (c.type === 'new_input_event') {
+    const filter = c.filter?.length ? ` where ${describeEventFilter(c.filter)}` : '';
+    return `on an event from a new input “${c.purpose}”${filter}`;
+  }
   const where = c.channel_id === bindingChannelId ? '' : ` in <#${c.channel_id}>`;
   const filters: string[] = [];
   if (c.match?.contains) filters.push(`mentioning "${c.match.contains}"`);
@@ -851,13 +852,6 @@ function describeEventFilter(filter: readonly PointerCheck[]): string {
   return label.length > EVENT_FILTER_LABEL_MAX
     ? `${label.slice(0, EVENT_FILTER_LABEL_MAX - 1)}…`
     : label;
-}
-
-function describeCheck(check: PointerCheck): string {
-  const field = `\`${check.pointer || '/'}\``;
-  if (check.op === 'present') return `${field} is present`;
-  if (check.op === 'equals') return `${field} is ${JSON.stringify(check.value)}`;
-  return `${field} is one of ${check.values.map((value) => JSON.stringify(value)).join(', ')}`;
 }
 
 /** First sentence / clipped form of the internal prompt — fallback when no summary was set. */
@@ -884,25 +878,7 @@ export function triggerWhere(trigger: Trigger): string {
   return formatConversationLabel(trigger.binding.channel_name);
 }
 
-// Caps count enabled triggers only, so they must be re-checked at approval, not just at proposal.
-export async function triggerCapExceeded(trigger: Trigger): Promise<boolean> {
-  const overChannel =
-    trigger.binding.type === 'channel' &&
-    (await countActiveTriggers(
-      (t) =>
-        t.binding.type === 'channel' &&
-        t.binding.channel_id === (trigger.binding as { channel_id: string }).channel_id,
-    )) >= MAX_TRIGGERS_PER_CHANNEL;
-  if (overChannel) return true;
-  return Boolean(
-    trigger.created_by &&
-    trigger.created_by !== 'unknown' &&
-    (await countActiveTriggers((t) => t.created_by === trigger.created_by)) >=
-      MAX_TRIGGERS_PER_USER,
-  );
-}
-
-// `notice` replaces the heading but keeps the buttons: a cap refusal is the one non-terminal outcome.
+// `notice` replaces the heading but keeps the buttons, for an approval that left the proposal pending.
 export function buildTriggerApprovalBlocks(trigger: Trigger, notice?: string): unknown[] {
   return [
     { type: 'section', text: { type: 'mrkdwn', text: notice ?? '*Set up this automation?*' } },

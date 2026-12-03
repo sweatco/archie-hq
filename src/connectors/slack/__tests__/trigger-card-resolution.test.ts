@@ -5,7 +5,7 @@
  * proposal re-posts a card under the same trigger id, and a task can propose
  * more than once, so several live cards for one trigger is the normal state.
  * Everything here follows from that — a click can land on a card whose proposal
- * has since been approved, paused, withdrawn, or blocked by a cap, and the card
+ * has since been approved, paused, withdrawn, or left pending, and the card
  * must report what actually happened rather than assert the outcome it was
  * built for.
  *
@@ -132,7 +132,6 @@ vi.mock('../../../system/trigger-scheduler.js', () => ({
   // asserting block CONTENT here would assert against this stub. The real output
   // is pinned in src/system/__tests__/trigger-approval-blocks.test.ts; what these
   // tests check is the WIRING — which branch passes blocks through, which clears them.
-  triggerCapExceeded: vi.fn().mockResolvedValue(false),
   buildTriggerApprovalBlocks: vi.fn((t: Trigger, notice?: string) => [
     { type: 'actions', triggerId: t.id, notice },
   ]),
@@ -190,6 +189,8 @@ vi.mock('../../../system/logger.js', () => ({
 }));
 
 import { mountSlackApp } from '../events.js';
+import { postEphemeral } from '../client.js';
+import { setInputServices } from '../../../incoming/access.js';
 import { expectDefined } from '../../../test-support/assertions.js';
 
 const TRIGGER_ID = 'trg-20260729-1056-6nd69p';
@@ -366,32 +367,26 @@ describe('approve_trigger — the card reads the real state instead of guessing'
     expect(cardText()).toContain('no longer around');
   });
 
-  it('names the cap as the reason when the proposal is still sitting there pending', async () => {
-    // The cap path deliberately leaves the proposal PENDING rather than deleting
-    // it, which is the only thing that lets this branch distinguish "a limit was
-    // reached" from "it was withdrawn" — the two the old copy had to guess between.
+  it('says a proposal that is still pending could not be enabled', async () => {
     withTask(null);
     loadTrigger.mockResolvedValue(makeTrigger('pending'));
     await click('approve_trigger');
-    expect(cardText()).toContain('active-trigger limit was reached');
+    expect(cardText()).toContain('could not confirm it can deliver');
   });
 
-  it('KEEPS the buttons on a cap refusal, so freeing a slot and approving again works', async () => {
-    // The refusal leaves the proposal on disk precisely so the user can free a
-    // slot and approve this same one. Passing an empty blocks array here strips
-    // the action block from the card that says so, which left a proposal every
-    // listing called "awaiting approval" and nothing left to click.
+  it('KEEPS the buttons on a proposal that is still pending, so approving again works', async () => {
+    // Passing an empty blocks array here strips the action block from the card,
+    // which left a proposal every listing called "awaiting approval" and nothing
+    // left to click.
     withTask(null);
     loadTrigger.mockResolvedValue(makeTrigger('pending'));
     await click('approve_trigger');
 
     const blocks = cardBlocks();
-    expect(blocks.length, 'a cap refusal must re-render the card, not retire it').toBeGreaterThan(
-      0,
-    );
+    expect(blocks.length, 'a pending proposal must keep its card').toBeGreaterThan(0);
     expect(blocks).toMatchObject([{ type: 'actions', triggerId: TRIGGER_ID }]);
     // The notice is carried into the card, not only into the fallback text.
-    expect((blocks[0] as { notice?: string }).notice).toContain('active-trigger limit was reached');
+    expect((blocks[0] as { notice?: string }).notice).toContain('could not confirm it can deliver');
   });
 
   it('retires the buttons on every terminal outcome', async () => {
@@ -414,6 +409,170 @@ describe('approve_trigger — the card reads the real state instead of guessing'
   it('retires the buttons when the approval really enabled the trigger', async () => {
     withTask(makeTrigger('enabled'));
     await click('approve_trigger');
+    expect(cardBlocks()).toEqual([]);
+  });
+});
+
+describe('approve_trigger — an event routine is approved from the card that was clicked', () => {
+  const DIGEST = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+  const eventRoutine = (): Trigger => ({
+    ...makeTrigger('pending'),
+    conditions: [{ type: 'incoming_event', input_id: 'inp-AAAAAAAAAAAAAAAAAAAAAA' }],
+  });
+
+  async function clickCard(value: string): Promise<void> {
+    await expectDefined(bolt.actions.get('approve_trigger'))({
+      action: { value },
+      ack: vi.fn().mockResolvedValue(undefined),
+      body: clickBody,
+    });
+  }
+
+  function taskThatAnswers(approval: unknown) {
+    const task = {
+      approveEventRoutine: vi.fn().mockResolvedValue(approval),
+      handleTriggerApproval: vi.fn().mockResolvedValue(null),
+      updateSlackMessageSafely,
+    };
+    findTaskByThread.mockResolvedValue('task-1');
+    taskGet.mockResolvedValue(task);
+    return task;
+  }
+
+  it('passes the clicker and the digest the card carried', async () => {
+    const task = taskThatAnswers({ status: 'not_pending' });
+    loadTrigger.mockResolvedValue(null);
+
+    await clickCard(`${TRIGGER_ID}|${DIGEST}`);
+
+    expect(task.approveEventRoutine).toHaveBeenCalledWith(
+      { kind: 'slack_user', userId: 'U_CLICKER' },
+      TRIGGER_ID,
+      DIGEST,
+    );
+    expect(task.handleTriggerApproval).not.toHaveBeenCalled();
+  });
+
+  it('tells only the clicker about a refusal and leaves the card as it is', async () => {
+    taskThatAnswers({ status: 'refused', reason: 'not_internal' });
+
+    await clickCard(`${TRIGGER_ID}|${DIGEST}`);
+
+    expect(postEphemeral).toHaveBeenCalledWith(
+      'C_THREAD',
+      'U_CLICKER',
+      'Only a member of this workspace can approve an event routine.',
+      '1722249000.000100',
+    );
+    expect(updateSlackMessageSafely).not.toHaveBeenCalled();
+  });
+
+  it('retires an outdated card where it stands, for everyone to see', async () => {
+    taskThatAnswers({ status: 'refused', reason: 'stale_card' });
+
+    await clickCard(`${TRIGGER_ID}|${DIGEST}`);
+
+    expect(cardText()).toBe(
+      'ℹ️ This card is out of date: the proposal changed after it was posted. Use the newest card in this thread.',
+    );
+    expect(cardBlocks()).toEqual([]);
+    expect(postEphemeral).not.toHaveBeenCalled();
+  });
+
+  it('says who owns the new input when the approval created one', async () => {
+    taskThatAnswers({
+      status: 'approved',
+      trigger: { ...eventRoutine(), status: 'enabled' },
+      created: ['inp-AAAAAAAAAAAAAAAAAAAAAA'],
+      linked: ['inp-AAAAAAAAAAAAAAAAAAAAAA'],
+      awaitingOperator: [],
+    });
+
+    await clickCard(`${TRIGGER_ID}|${DIGEST}`);
+
+    const approved =
+      '✅ Approved by <@U_CLICKER> — *the standup digest* is now on. <@U_CLICKER> owns its new input.';
+    expect(cardText()).toBe(approved);
+    const [line, controls] = cardBlocks() as [
+      { text: { text: string } },
+      { elements: Array<{ action_id: string; value: string }> },
+    ];
+    expect(line.text.text).toBe(approved);
+    expect(controls.elements.map((button) => [button.action_id, button.value])).toEqual([
+      ['input_settings', 'inp-AAAAAAAAAAAAAAAAAAAAAA'],
+    ]);
+  });
+
+  it('says what waits for the operator on an operator-made input', async () => {
+    taskThatAnswers({
+      status: 'approved',
+      trigger: { ...eventRoutine(), status: 'enabled' },
+      created: [],
+      linked: [],
+      awaitingOperator: ['inp-AAAAAAAAAAAAAAAAAAAAAA'],
+    });
+
+    await clickCard(`${TRIGGER_ID}|${DIGEST}`);
+
+    expect(cardText()).toMatch(/is now on\. It receives events once an operator links it/);
+  });
+
+  it('keeps the Settings button when the card of a routine that is already on is clicked again', async () => {
+    taskThatAnswers({ status: 'not_pending' });
+    loadTrigger.mockResolvedValue({ ...eventRoutine(), status: 'enabled' });
+    const input = {
+      id: 'inp-AAAAAAAAAAAAAAAAAAAAAA',
+      state: 'enabled',
+      owner: 'U_OWNER',
+      routines: [TRIGGER_ID],
+    };
+    setInputServices({ store: { input: () => input } } as never);
+
+    try {
+      await clickCard(`${TRIGGER_ID}|${DIGEST}`);
+    } finally {
+      setInputServices(null);
+    }
+
+    expect(cardText()).toMatch(/is already on/);
+    const [, controls] = cardBlocks() as [unknown, { elements: Array<{ action_id: string }> }];
+    expect(controls.elements.map((button) => button.action_id)).toEqual(['input_settings']);
+  });
+
+  it('reports the approval, not a failure, when the card cannot be rewritten', async () => {
+    taskThatAnswers({
+      status: 'approved',
+      trigger: { ...eventRoutine(), status: 'enabled' },
+      created: [],
+      linked: ['inp-AAAAAAAAAAAAAAAAAAAAAA'],
+      awaitingOperator: [],
+    });
+    updateSlackMessageSafely.mockRejectedValueOnce(new Error('message_not_found'));
+
+    await clickCard(`${TRIGGER_ID}|${DIGEST}`);
+
+    expect(postEphemeral).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(postEphemeral).mock.calls[0]?.[2]).toMatch(/is now on/);
+  });
+
+  it('retires a review card whose proposal was edited into another kind of trigger', async () => {
+    taskThatAnswers({ status: 'not_pending' });
+    loadTrigger.mockResolvedValue(makeTrigger('pending'));
+
+    await clickCard(`${TRIGGER_ID}|${DIGEST}`);
+
+    expect(cardText()).toMatch(/This card is out of date/);
+    expect(cardBlocks()).toEqual([]);
+  });
+
+  it('retires a card that carries no digest', async () => {
+    const task = taskThatAnswers({ status: 'not_pending' });
+    loadTrigger.mockResolvedValue(eventRoutine());
+
+    await clickCard(TRIGGER_ID);
+
+    expect(task.approveEventRoutine).not.toHaveBeenCalled();
+    expect(cardText()).toMatch(/This card is out of date, so nothing was set up/);
     expect(cardBlocks()).toEqual([]);
   });
 });

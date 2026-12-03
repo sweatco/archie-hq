@@ -18,17 +18,15 @@ import type { Trigger } from '../../types/trigger.js';
 
 process.env.ARCHIE_TRIGGERS_ENABLED = 'false';
 
-const { listTriggers, deleteTrigger, saveTrigger, countActiveTriggers } = vi.hoisted(() => ({
+const { listTriggers, deleteTrigger, saveTrigger } = vi.hoisted(() => ({
   listTriggers: vi.fn(),
   deleteTrigger: vi.fn().mockResolvedValue(undefined),
   saveTrigger: vi.fn().mockResolvedValue(undefined),
-  countActiveTriggers: vi.fn().mockResolvedValue(0),
 }));
 vi.mock('../trigger-store.js', () => ({
   listTriggers,
   deleteTrigger,
   saveTrigger,
-  countActiveTriggers,
 }));
 
 vi.mock('../logger.js', () => ({

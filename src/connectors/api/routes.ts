@@ -28,7 +28,6 @@ import {
   loadTrigger,
   updateLiveTrigger,
   deleteTrigger,
-  countActiveTriggers,
   updatePendingTrigger,
   withdrawPendingTrigger,
 } from '../../system/trigger-store.js';
@@ -37,10 +36,10 @@ import {
   deindexTrigger,
   announceTriggerChange,
   describeTrigger,
-  MAX_TRIGGERS_PER_USER,
-  MAX_TRIGGERS_PER_CHANNEL,
 } from '../../system/trigger-scheduler.js';
 import type { Trigger } from '../../types/trigger.js';
+import { routineRefusalText } from '../../system/routine-approval.js';
+import { isEventRoutine, parseApprovalReference } from '../../system/routine-review.js';
 import { cancelReminder } from '../../system/reminder-scheduler.js';
 
 /**
@@ -327,26 +326,55 @@ export function mountApiRoutes(app: Application): void {
         // Approve/Deny buttons call. `ref` carries the specific trigger id (the
         // CLI echoes it from the approval event), so the right one resolves even
         // when several proposals are outstanding. Approver is the CLI operator.
-        if (approve) {
-          const trigger = await task.handleTriggerApproval('cli', ref);
-          if (!trigger) {
-            // A cap refusal leaves the proposal approvable, so keep the CLI prompt; anything else is
-            // settled and must emit approval:resolved, the only thing that clears the prompt.
-            const existing = ref ? await loadTrigger(ref) : null;
-            const capBlocked = existing?.status === 'pending';
-            if (!capBlocked) emitEvent('approval:resolved', taskId, { type, approve });
+        // An event routine's reference also carries the digest of the review that was shown.
+        const routine = ref ? parseApprovalReference(ref) : undefined;
+        if (approve && routine?.shown !== undefined) {
+          const approval = await task.approveEventRoutine(
+            { kind: 'operator' },
+            routine.triggerId,
+            routine.shown,
+          );
+          if (approval.status !== 'approved') {
+            // A refusal leaves the proposal approvable, so the CLI keeps its prompt.
+            const stillPending = approval.status === 'refused';
+            if (!stillPending) emitEvent('approval:resolved', taskId, { type, approve });
+            // A proposal edited into another kind of trigger is still pending, under a new reference.
+            const outdated =
+              !stillPending && (await loadTrigger(routine.triggerId))?.status === 'pending';
             res.status(409).json({
               ok: false,
               stale: true,
-              capBlocked,
-              error: capBlocked
-                ? `Trigger ${ref ?? '(none)'} was not enabled — the active-trigger limit was reached. Remove or pause another automation, then approve again.`
-                : `Trigger ${ref ?? '(none)'} was not enabled — it is already active or was withdrawn.`,
+              stillPending,
+              error: stillPending
+                ? `Trigger ${routine.triggerId} was not enabled — ${routineRefusalText(approval)}`
+                : outdated
+                  ? `Trigger ${routine.triggerId} was not enabled — ${routineRefusalText({ status: 'refused', reason: 'stale_card' })}`
+                  : `Trigger ${routine.triggerId} was not enabled — it is already active or was withdrawn.`,
+            });
+            return;
+          }
+        } else if (approve) {
+          const trigger = await task.handleTriggerApproval('cli', ref);
+          if (!trigger) {
+            // A proposal that is still pending stays approvable, so keep the CLI prompt; anything else is
+            // settled and must emit approval:resolved, the only thing that clears the prompt.
+            const existing = ref ? await loadTrigger(ref) : null;
+            const stillPending = existing?.status === 'pending';
+            if (!stillPending) emitEvent('approval:resolved', taskId, { type, approve });
+            res.status(409).json({
+              ok: false,
+              stale: true,
+              stillPending,
+              error: !stillPending
+                ? `Trigger ${ref ?? '(none)'} was not enabled — it is already active or was withdrawn.`
+                : isEventRoutine(existing)
+                  ? `Trigger ${ref ?? '(none)'} was not enabled — an event routine is approved with the reference from its approval event, not with its id alone.`
+                  : `Trigger ${ref ?? '(none)'} was not enabled — its delivery to the bound conversation could not be confirmed. It is still awaiting approval.`,
             });
             return;
           }
         } else {
-          const result = await task.handleTriggerDenial(ref);
+          const result = await task.handleTriggerDenial(routine?.triggerId ?? ref);
           if (result.outcome !== 'withdrawn') {
             emitEvent('approval:resolved', taskId, { type, approve });
             res.status(409).json({
@@ -471,31 +499,6 @@ export function mountApiRoutes(app: Application): void {
       let statusChange: 'paused' | 'resumed' | null = null;
       if (editedContent) trigger.action.prompt = action_prompt as string;
       if (status && status !== trigger.status) {
-        // Re-check caps on resume so pause→resume can't bypass the limit.
-        if (status === 'enabled') {
-          if (trigger.binding.type === 'channel') {
-            const channelId = trigger.binding.channel_id;
-            const perChannel = await countActiveTriggers(
-              (t) => t.binding.type === 'channel' && t.binding.channel_id === channelId,
-            );
-            if (perChannel >= MAX_TRIGGERS_PER_CHANNEL) {
-              res.status(409).json({
-                error: `Channel is at the maximum of ${MAX_TRIGGERS_PER_CHANNEL} active triggers.`,
-              });
-              return;
-            }
-          }
-          if (trigger.created_by && trigger.created_by !== 'unknown') {
-            const createdBy = trigger.created_by;
-            const perUser = await countActiveTriggers((t) => t.created_by === createdBy);
-            if (perUser >= MAX_TRIGGERS_PER_USER) {
-              res.status(409).json({
-                error: `User is at the maximum of ${MAX_TRIGGERS_PER_USER} active triggers.`,
-              });
-              return;
-            }
-          }
-        }
         trigger.status = status;
         statusChange = status === 'paused' ? 'paused' : 'resumed';
       }

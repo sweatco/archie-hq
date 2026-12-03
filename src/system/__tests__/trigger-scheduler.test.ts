@@ -3,14 +3,34 @@
  * (including a DST boundary) and the ≥1h recurring-interval floor.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import {
   computeNextRun,
+  dailyRunCap,
   validateRecurringInterval,
   MIN_RECURRING_INTERVAL_MS,
   describeSchedule,
   friendlyTz,
 } from '../trigger-scheduler.js';
+
+describe('dailyRunCap', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([undefined, '', '  '])('is off when the variable is %j', (value) => {
+    vi.stubEnv('ARCHIE_TRIGGERS_DAILY_RUN_CAP', value);
+    expect(dailyRunCap()).toBeNull();
+  });
+
+  it('reads a whole number of 1 or more', () => {
+    vi.stubEnv('ARCHIE_TRIGGERS_DAILY_RUN_CAP', ' 200 ');
+    expect(dailyRunCap()).toBe(200);
+  });
+
+  it.each(['0', '-5', '1.5', '2e3', 'none'])('rejects %j', (value) => {
+    vi.stubEnv('ARCHIE_TRIGGERS_DAILY_RUN_CAP', value);
+    expect(() => dailyRunCap()).toThrow(/ARCHIE_TRIGGERS_DAILY_RUN_CAP must be a whole number/);
+  });
+});
 
 describe('computeNextRun', () => {
   it('computes the next weekday-9am run after a given instant', () => {

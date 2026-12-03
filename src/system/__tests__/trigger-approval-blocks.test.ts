@@ -7,10 +7,9 @@
  * is pinned once here, and the handler tests check only which branch passes
  * blocks through and which clears them.
  *
- * The `notice` form carries the load-bearing case. An approval refused because a
- * trigger cap was reached leaves the proposal pending on purpose, so the user can
- * free a slot and approve that same proposal — which only works if the re-rendered
- * card still has its buttons.
+ * The `notice` form carries the load-bearing case. An approval that could not
+ * enable the proposal leaves it pending, so the same proposal can be approved
+ * later — which only works if the re-rendered card still has its buttons.
  */
 
 import { describe, it, expect } from 'vitest';
@@ -83,8 +82,8 @@ describe('buildTriggerApprovalBlocks', () => {
     expect(expectDefined(first.text).text).toBe('*Set up this automation?*');
   });
 
-  it('replaces the heading with a notice but KEEPS the buttons — the cap-refusal case', () => {
-    const notice = '⚠️ the active-trigger limit was reached';
+  it('replaces the heading with a notice but KEEPS the buttons', () => {
+    const notice = '⚠️ the automation could not be enabled';
     const blocks = buildTriggerApprovalBlocks(trigger(), notice);
 
     expect(expectDefined(expectDefined((blocks as Block[])[0]).text).text).toBe(notice);
