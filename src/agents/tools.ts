@@ -2966,7 +2966,7 @@ function buildConditions(
       if (bindingType === 'user') {
         return {
           error:
-            'A DM trigger can only run on a schedule — it cannot watch a channel for messages. Give it a schedule, or bind it to a channel instead.',
+            'A DM trigger cannot watch a channel for messages. Give it a schedule, or bind it to a channel instead.',
         };
       }
       if (!c.channel_id) return { error: 'A channel_message condition needs `channel_id`.' };

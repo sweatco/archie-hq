@@ -276,7 +276,7 @@ describe('a DM binding is refused when the request did not come from a DM', () =
   });
 });
 
-describe('a DM trigger can only run on a schedule', () => {
+describe('a DM trigger cannot watch a channel', () => {
   const WATCH = { type: 'channel_message' as const, channel_id: 'C0WATCHED' };
 
   it('refuses a channel_message condition at creation', async () => {
@@ -287,7 +287,7 @@ describe('a DM trigger can only run on a schedule', () => {
       await getOrchestrationHandler('propose_trigger', task)(proposal({ type: 'user' }, [WATCH])),
     );
 
-    expect(out).toMatch(/only run on a schedule/i);
+    expect(out).toMatch(/cannot watch a channel/i);
     expect(saveTrigger).not.toHaveBeenCalled();
     expect(task.metadata.pending_trigger_id).toBeUndefined();
   });
@@ -323,7 +323,7 @@ describe('a DM trigger can only run on a schedule', () => {
       }),
     );
 
-    expect(out).toMatch(/only run on a schedule/i);
+    expect(out).toMatch(/cannot watch a channel/i);
     expect(saveTrigger).not.toHaveBeenCalled();
   });
 });

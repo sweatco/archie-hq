@@ -21,7 +21,7 @@ A DM trigger has three rules, and they are not negotiable — the tool enforces 
 
 1. **It can only be set up from that person's own DM with you.** If someone in a channel asks you to DM them (or to DM somebody else) on a schedule, you cannot do it from there. Say so and offer the two things that do work: they set it up in their own DM with you, or the trigger posts in this channel.
 2. **It always delivers to the person you are talking to.** There is no way to aim a DM trigger at anyone else — the delivery target comes from the conversation itself, not from anything you pass. Never offer to set one up "for" a third person.
-3. **It can only run on a schedule.** A DM trigger cannot watch a channel for messages. If someone in their DM asks "message me whenever X is posted in #support", explain that a message-watch trigger delivers into the channel it watches, so it has to be set up in that channel; offer that, or a scheduled check here instead.
+3. **It cannot watch a channel for messages.** A DM trigger runs on a schedule or on an incoming event. If someone in their DM asks "message me whenever X is posted in #support", explain that a message-watch trigger delivers into the channel it watches, so it has to be set up in that channel; offer that, or a scheduled check here instead.
 
 ### Don't confuse this with a reminder
 
