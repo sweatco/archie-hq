@@ -19,6 +19,7 @@ import { existsSync } from 'fs';
 import { mkdir, readFile, writeFile, rename } from 'fs/promises';
 import { WORKDIR } from './workdir.js';
 import { logger } from './logger.js';
+import type { WorkOutcome } from '../types/task.js';
 
 /** Directory holding per-channel JSON stores for Slack. */
 export const SLACK_CHANNELS_DIR = join(WORKDIR, 'slack', 'channels');
@@ -65,6 +66,24 @@ export interface ChannelWorkRow {
   requestedBy?: string;
   updatedAt: string;
   lastReply?: string;
+  /** How the work stands, while the task's last report still holds. Only on work a home started. */
+  outcome?: WorkOutcome;
+}
+
+/** A work task's report on its way to the conversation's home. `taskId` and `at` identify it. */
+export interface ChannelWorkReport {
+  taskId: string;
+  state: WorkOutcome;
+  summary: string;
+  at: string;
+}
+
+/** What the relay counts about a conversation's stream, to keep the home quiet when nobody is answering it. */
+export interface ChannelStreamCounters {
+  /** ISO time of the last stream message a person addressed to the home. */
+  lastRequestAt?: string;
+  /** Messages the home has posted in the stream since then. */
+  postsSince: number;
 }
 
 export interface ChannelStore {
@@ -85,6 +104,9 @@ export interface ChannelStore {
   workRebuiltAt?: number;
   /** Task id of this conversation's home. `src/tasks/home.ts` is its only writer. */
   homeTaskId?: string;
+  /** Reports from work tasks that the home has not been given yet, oldest first. `src/tasks/relay.ts` is the only writer of this and of `homeStream`. */
+  homeOutbox?: ChannelWorkReport[];
+  homeStream?: ChannelStreamCounters;
 }
 
 function emptyStore(): ChannelStore {

@@ -14,6 +14,7 @@ import type {
   TaskMetadata,
   BranchState,
   FindingType,
+  WorkOutcome,
 } from '../types/task.js';
 import { CLI_CHANNEL_KEY } from '../types/task.js';
 import type { AgentDef } from '../types/agent.js';
@@ -124,6 +125,7 @@ import {
 import { approvedReplyConversation } from './destination.js';
 import { recordWorkRow } from './work-index.js';
 import type { StartWorkResult } from './start-work.js';
+import { APPROVAL_OUTCOMES, PAUSE_OUTCOMES, cleanSummary } from './outcomes.js';
 import { isMemoryReady } from '../memory/paths.js';
 
 // ---- Global state ----
@@ -745,8 +747,14 @@ export class Task {
    * holds the lock and picks the canonical instance.
    */
   private async deliver(message: string, streamRequestTs?: string): Promise<void> {
+    // Whatever reaches a task ends what it last reported: someone answered, an approval was decided, or the work moved on.
+    const reported = this.metadata.outcome !== undefined;
+    this.metadata.outcome = undefined;
     if (!this.isActive) {
       await this.activate();
+    } else if (reported) {
+      this.debouncedSave();
+      await this.syncWorkRow();
     }
     if (streamRequestTs) await this.openRequest(streamRequestTs);
     const wake = await this.withMigrationNotice(await this.withCapPauseNotice(message));
@@ -1201,6 +1209,12 @@ export class Task {
       undefined,
       footer,
     );
+    // Counted for the relay's quiet rule. The message is already posted, so a count that cannot be written must not fail the post.
+    await import('./relay.js')
+      .then(({ noteStreamPost }) => noteStreamPost(conversation.channel_id))
+      .catch((error: unknown) =>
+        logger.warn('task', `Stream post of home ${this.taskId} was not counted`, error),
+      );
     return null;
   }
 
@@ -1426,6 +1440,8 @@ export class Task {
       await this.prepareMemoryDelivery(ch.channel_id);
       const ts = await postInteractiveToThread(ch.channel_id, ch.thread_id, text, blocks);
       if (ts) onPosted?.({ channel_id: ch.channel_id, ts });
+      // A card in the thread waits on a person, who may be watching the stream and not the thread.
+      await this.reportOutcome('needs_input', APPROVAL_OUTCOMES[approvalType]);
       return true;
     }
     logger.slack(`POST (interactive): ${text}`);
@@ -1938,6 +1954,7 @@ export class Task {
       }
       // PR-card delivery must not hold the incoming-message lock.
       await this.stop(false);
+      await this.reportOutcome('failed', PAUSE_OUTCOMES.refusal);
       // Keep all reopen callers on this instance until its SDK iterator has closed.
       if (agent.handle) {
         activeTasks.set(this.taskId, this);
@@ -2065,6 +2082,32 @@ export class Task {
       } catch (error) {
         logger.warn('task', `Failed to cleanup clone for ${attached.github}: ${error}`);
       }
+    }
+  }
+
+  /**
+   * Record how this task's work stands and tell the home of its conversation, which is what says it in the stream. Only a task that a home started reports; for every other task, with the home flag off, and for a task muted in its own thread, this does nothing.
+   *
+   * Never throws: the thread already has what the task said, so a report that cannot be queued is logged and the caller's park goes on.
+   */
+  async reportOutcome(state: WorkOutcome, summary: string): Promise<void> {
+    if (!this.metadata.started_by || this.resolveSlackChannel()?.muted) return;
+    try {
+      // Lazy imports: both build on this module.
+      const { queueWorkReport } = await import('./relay.js');
+      const { isHomeEnabled } = await import('./home.js');
+      if (!isHomeEnabled()) return;
+      this.metadata.outcome = {
+        state,
+        summary: cleanSummary(summary),
+        at: new Date().toISOString(),
+      };
+      // Flushed: the relay reads this record to tell whether the report still holds, possibly through another copy of a parked task.
+      await this.save(true);
+      await this.syncWorkRow();
+      await queueWorkReport(this.metadata);
+    } catch (error) {
+      logger.warn('task', `Outcome of ${this.taskId} did not reach its home`, error);
     }
   }
 
@@ -3093,6 +3136,7 @@ export class Task {
       await this.complete();
       this.metadata.cap_pause_notice_pending = true;
       await this.save(true);
+      await this.reportOutcome('failed', PAUSE_OUTCOMES.cap);
       // complete() leaves an idle agent's process running while background
       // workers are in flight; past the cap they must not keep working.
       this.agent?.handle?.abort();

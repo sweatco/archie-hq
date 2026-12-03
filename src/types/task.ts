@@ -132,6 +132,18 @@ export interface SlackChannel extends ChannelBase {
 }
 
 /**
+ * How a piece of work stands for the person who asked for it: finished, waiting on them, or stopped short of a result.
+ */
+export type WorkOutcome = 'done' | 'needs_input' | 'failed';
+
+/** A work task's outcome with the one line that says what it is. `at` is the ISO time it was reported and identifies the report. */
+export interface WorkOutcomeRecord {
+  state: WorkOutcome;
+  summary: string;
+  at: string;
+}
+
+/**
  * What a home keeps about its stream — the counterpart of what a thread task keeps on its `SlackChannel`, for a task that has no thread of its own.
  */
 export interface HomeState {
@@ -336,6 +348,10 @@ export interface TaskMetadata {
     requester: string;
     brief: string;
   };
+  /**
+   * How this task's work stands, as last told to the conversation's home: set when the task says how a turn ended or the engine parks it, and cleared when anything reaches the task again. Only on a task a home started. See `src/tasks/relay.ts`.
+   */
+  outcome?: WorkOutcomeRecord;
   /** Excerpt of the last message an agent posted to the user. */
   last_reply?: string;
   title?: string; // AI-generated one-line summary; absent on pre-feature tasks

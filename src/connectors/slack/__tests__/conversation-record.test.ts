@@ -220,6 +220,21 @@ describe('prompt section', () => {
     );
   });
 
+  // `waiting` alone does not say whether work finished or is blocked on someone.
+  it('shows how a piece of work stands where its task said so', async () => {
+    fetchChannelHistory.mockResolvedValue({ channel: { id: 'C1', name: 'c1' }, messages: [] });
+    loadWorkRows.mockResolvedValue([
+      row('task-other', { title: 'Fix login', outcome: 'needs_input' }),
+      row('task-third', { title: 'Vendor comparison' }),
+    ]);
+
+    const section = await buildConversationRecordPromptSection(metadata());
+
+    expect(section).toContain('state="waiting" outcome="needs_input" title="Fix login"');
+    expect(section).toContain('state="waiting" title="Vendor comparison"');
+    expect(section).toContain('`needs_input` (it waits on a person in its thread)');
+  });
+
   it('cannot be closed or forged from inside a message, a name or a reply', async () => {
     fetchChannelHistory.mockResolvedValue({
       channel: { id: 'C1', name: 'c1' },

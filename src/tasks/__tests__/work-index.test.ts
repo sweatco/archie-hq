@@ -116,6 +116,18 @@ describe('workRowFromMetadata', () => {
     });
   });
 
+  // Parked work reads `waiting` whether it finished or is blocked. Where the task said which, the row carries it.
+  it('carries the outcome a task last reported, and none when it reported nothing', () => {
+    const reported = metadata('task-a', 'C1', '100.1', {
+      outcome: { state: 'needs_input', summary: 'Which branch?', at: '2026-11-01T10:00:00.000Z' },
+    });
+
+    expect(workRowFromMetadata(reported)?.row.outcome).toBe('needs_input');
+    expect(workRowFromMetadata(metadata('task-a', 'C1', '100.1'))?.row).not.toHaveProperty(
+      'outcome',
+    );
+  });
+
   it.each<[TaskStatus, string]>([
     ['preparing', 'working'],
     ['in_progress', 'working'],
