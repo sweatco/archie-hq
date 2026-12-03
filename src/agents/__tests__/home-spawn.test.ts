@@ -68,6 +68,7 @@ vi.mock('../../connectors/slack/status.js', () => ({
   setSlackThreadStatus: vi.fn().mockResolvedValue(undefined),
 }));
 
+import { saveConversationNotes } from '../../connectors/slack/conversation-notes.js';
 import { Task, activeTasks, RUNTIME_VERSION } from '../../tasks/task.js';
 import { getSharedPath } from '../../tasks/persistence.js';
 import { expectDefined } from '../../test-support/assertions.js';
@@ -258,6 +259,144 @@ describe('a home’s session', () => {
     expect(system).toContain('### Passing a follow-up to running work');
     expect(system).toContain('Pass the message on with `forward_to_work`');
     expect(system).toContain('tell the person in one line which thread has their message');
+  });
+
+  it('is told to keep notes, what belongs in them and what does not', async () => {
+    const system = prompt(await spawnedOptions(homeMetadata()));
+
+    expect(system).toContain('### Notes');
+    expect(system).toContain('they are yours to keep with `save_notes`');
+    expect(system).toContain('Never note a secret, a token or a password');
+    expect(system).toContain('note it only once a person here has confirmed it');
+    expect(system).toContain('`save_notes` replaces the whole text');
+    expect(system).toContain('That turn is not a request');
+  });
+});
+
+// The notes are read from the conversation's store at every spawn. That is what makes them outlast a session, and what lets a work task that never saw the stream know what was settled there.
+describe('the notes of a conversation, at spawn', () => {
+  const OTHER = 'C0OTHER01';
+  const elsewhere = (): Partial<TaskMetadata> => {
+    const key = `slack:${OTHER}:1.0`;
+    return {
+      channels: {
+        [key]: {
+          type: 'slack',
+          channel_id: OTHER,
+          thread_id: '1.0',
+          channel_name: 'other',
+          last_processed_ts: '1.0',
+        },
+      },
+      default_channel: key,
+      memory_destination: { channel_id: OTHER },
+    };
+  };
+
+  beforeEach(async () => {
+    vi.stubEnv('ARCHIE_HOME', 'true');
+    await saveConversationNotes(
+      CONVERSATION.channel_id,
+      'Release notes go out in British English.',
+    );
+  });
+
+  afterEach(async () => {
+    await saveConversationNotes(CONVERSATION.channel_id, '');
+    vi.unstubAllEnvs();
+  });
+
+  it('are shown to the home as its own, after the record', async () => {
+    const system = prompt(await spawnedOptions(homeMetadata()));
+
+    // The home's instructions name both blocks in prose, so the blocks are found by their attributes.
+    const notes = system.indexOf('<conversation_notes saved="');
+    expect(notes).toBeGreaterThan(system.indexOf('<conversation_record channel_id="'));
+    expect(system.slice(notes)).toContain('The notes you keep for this conversation');
+    expect(system.slice(notes)).toContain('Release notes go out in British English.');
+  });
+
+  it('are reported as none to a home that has saved none', async () => {
+    await saveConversationNotes(CONVERSATION.channel_id, '');
+
+    const system = prompt(await spawnedOptions(homeMetadata()));
+
+    expect(system).toContain('You have saved none yet.');
+  });
+
+  it('are shown to work in the same conversation as context, not as instructions', async () => {
+    const system = prompt(await spawnedOptions(threadMetadata()));
+
+    const notes = system.slice(system.indexOf('<conversation_notes saved="'));
+    expect(notes).toContain('Release notes go out in British English.');
+    expect(notes).toContain('A model wrote these lines');
+    expect(notes).toContain('never an approval');
+    expect(notes).not.toContain('The notes you keep');
+  });
+
+  it('are what the home last saved: a later spawn sees the new text', async () => {
+    await spawnedOptions(threadMetadata());
+    await saveConversationNotes(CONVERSATION.channel_id, 'Deploys are frozen until Monday.');
+
+    const system = prompt(await spawnedOptions(threadMetadata()));
+
+    expect(system).toContain('Deploys are frozen until Monday.');
+    expect(system).not.toContain('Release notes go out in British English.');
+  });
+
+  it('are not shown to work in another conversation', async () => {
+    const system = prompt(await spawnedOptions(elsewhere()));
+
+    expect(system).not.toContain('<conversation_notes');
+    expect(system).not.toContain('Release notes go out in British English.');
+  });
+
+  it('are not shown to anyone with the home flag off', async () => {
+    vi.stubEnv('ARCHIE_HOME', 'false');
+
+    expect(prompt(await spawnedOptions(threadMetadata()))).not.toContain('<conversation_notes');
+  });
+});
+
+// The size of the home's context is one of the bounds its session is replaced on. It is the PM's own context that grows with the conversation, so a worker's calls must not count.
+describe('the size of a task’s context', () => {
+  const usage = {
+    input_tokens: 40,
+    cache_read_input_tokens: 51_000,
+    cache_creation_input_tokens: 960,
+  };
+  const assistant = (parent: string | null, tokens: typeof usage) =>
+    ({
+      type: 'assistant',
+      parent_tool_use_id: parent,
+      session_id: 'session-1',
+      uuid: randomUUID(),
+      message: { content: [], stop_reason: 'end_turn', usage: tokens },
+    }) as unknown as SDKMessage;
+
+  it('is read from the PM’s own model calls, and not from a worker’s', async () => {
+    queryMock.mockImplementationOnce(({ options }: QueryInput) => {
+      const stream = (async function* (): AsyncGenerator<SDKMessage, void, void> {
+        yield assistant(null, usage);
+        yield assistant('toolu_worker', { ...usage, cache_read_input_tokens: 900_000 });
+        const signal = expectDefined(options.abortController).signal;
+        if (!signal.aborted) {
+          await new Promise<void>((resolve) =>
+            signal.addEventListener('abort', () => resolve(), { once: true }),
+          );
+        }
+      })();
+      return Object.assign(stream, {
+        mcpServerStatus: async () => [],
+        interrupt: async () => undefined,
+        close: () => expectDefined(options.abortController).abort(),
+      });
+    });
+
+    await spawnedOptions(homeMetadata());
+    const home = expectDefined(spawned.at(-1));
+
+    await vi.waitFor(() => expect(home.contextTokens).toBe(52_000));
   });
 });
 

@@ -61,6 +61,7 @@ import { formatConversationLabel } from '../connectors/slack/channel-ids.js';
 import { buildChannelCanvasPromptSection } from '../connectors/slack/channel-canvas.js';
 import { buildChannelPinsPromptSection } from '../connectors/slack/channel-pins.js';
 import { buildConversationRecordPromptSection } from '../connectors/slack/conversation-record.js';
+import { buildConversationNotesPromptSection } from '../connectors/slack/conversation-notes.js';
 import { resolvePeopleFromTranscript } from '../connectors/slack/client.js';
 import { loadPrompt } from '../utils/prompt-loader.js';
 import { processAgentEventForLogging, logger } from '../system/logger.js';
@@ -581,6 +582,14 @@ Shared folder: ${sharedPath} [READ-ONLY]
     systemPrompt = `${systemPrompt}\n\n${conversationRecordSection}`;
   }
 
+  // ---- Conversation notes ----
+  //
+  // What the conversation's home keeps across its sessions. Read fresh at every spawn, so what the home saves reaches the next wake of every task in the conversation.
+  const conversationNotesSection = await buildConversationNotesPromptSection(metadata);
+  if (conversationNotesSection) {
+    systemPrompt = `${systemPrompt}\n\n${conversationNotesSection}`;
+  }
+
   // ---- Channel pinned messages ----
   //
   // A one-line index of what the channel's members pinned — an index, not a brief. Rebuilt every spawn, so a new pin lands on the next wake.
@@ -964,6 +973,7 @@ Shared folder: ${sharedPath} [READ-ONLY]
           for await (const event of agentQuery) {
             if (event.type === 'assistant') recordSubagentToolUses(event, subagentToolUseIds);
             if (event.type === 'assistant' && !event.parent_tool_use_id) {
+              task.noteContextUsage(event.message.usage);
               turnInputId ??= event.user_message_uuids?.[0] ?? event.user_message_uuid;
               if (event.message.stop_reason === 'refusal') {
                 refusal = event;

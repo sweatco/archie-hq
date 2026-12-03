@@ -126,6 +126,10 @@ import { approvedReplyConversation } from './destination.js';
 import { recordWorkRow } from './work-index.js';
 import type { StartWorkResult } from './start-work.js';
 import type { ForwardResult } from './forward-work.js';
+import {
+  saveConversationNotes,
+  type SaveNotesResult,
+} from '../connectors/slack/conversation-notes.js';
 import { APPROVAL_OUTCOMES, PAUSE_OUTCOMES, cleanSummary } from './outcomes.js';
 import { isMemoryReady } from '../memory/paths.js';
 
@@ -234,6 +238,8 @@ export class Task {
    * only — lost on restart, where recovery re-arms the lifecycle instead.
    */
   completionIntent: boolean = false;
+  /** The size of the PM's context at its last model call, in tokens. In memory only: it is read when the task parks, by the instance that ran the turn. */
+  contextTokens = 0;
   taskTimeoutTimer?: ReturnType<typeof setInterval>;
   /**
    * What `Task.get` migrated in memory on this load (runtime stamp, flattened
@@ -926,6 +932,43 @@ export class Task {
     // Lazy import: the relay builds on this module.
     const { queueWorkAsk } = await import('./relay.js');
     return queueWorkAsk(this.metadata, note);
+  }
+
+  /** Replace the notes this home keeps for its conversation. Null for a task that is not a home: only a home writes notes. */
+  async saveNotes(text: string): Promise<SaveNotesResult | null> {
+    const conversation = this.metadata.home ? this.metadata.home_channel : undefined;
+    if (!conversation) return null;
+    return saveConversationNotes(conversation.channel_id, text);
+  }
+
+  /**
+   * Record the size of the PM's context from the usage the SDK reports for one of its model calls: what was sent, whether read from the cache, written to it or neither.
+   */
+  noteContextUsage(
+    usage:
+      | {
+          input_tokens?: number | null;
+          cache_read_input_tokens?: number | null;
+          cache_creation_input_tokens?: number | null;
+        }
+      | null
+      | undefined,
+  ): void {
+    const tokens =
+      (usage?.input_tokens ?? 0) +
+      (usage?.cache_read_input_tokens ?? 0) +
+      (usage?.cache_creation_input_tokens ?? 0);
+    if (tokens > 0) this.contextTokens = tokens;
+  }
+
+  /** Forget the PM's SDK session, so that the next spawn starts a new one. Saved by the caller. */
+  dropSession(): void {
+    if (this.agent) {
+      this.agent.session.session_id = undefined;
+      this.agent.session.refusal_recovery = undefined;
+    }
+    this.metadata.agent_sessions[this.pmDef.id] = { active: false };
+    this.contextTokens = 0;
   }
 
   /**
@@ -2053,6 +2096,8 @@ export class Task {
     this.clearAcks();
     this.closeRequests();
     this.statusController.clear();
+    // A home stopped in the turn that saved its notes still gets its fresh session. One stopped earlier is not woken for the notes from here: the park that follows its next turn asks.
+    if (this.metadata.home) (await import('./rotation.js')).settleHomeSession(this);
 
     this.metadata.status = 'stopped';
     await this.save(true);
@@ -2103,6 +2148,9 @@ export class Task {
     this.clearAcks();
     this.closeRequests();
     this.statusController.clear();
+    // Lazy import: rotation builds on this module.
+    const rotation = this.metadata.home ? await import('./rotation.js') : undefined;
+    const saveNotes = rotation?.settleHomeSession(this) === true;
 
     this.metadata.status = 'completed';
     await this.save(true);
@@ -2110,6 +2158,10 @@ export class Task {
 
     logger.system(`Task ${this.taskId} completed`);
     emitEvent('task:completed', this.taskId);
+    // After the park is on disk: the wake reopens the home through the same path as any other.
+    if (saveNotes && this.metadata.home_channel) {
+      rotation?.requestNotesSave(this.metadata.home_channel);
+    }
   }
 
   /**
@@ -3129,6 +3181,15 @@ export class Task {
     activeTasks.set(this.taskId, this);
     this.startTaskTimeout();
     emitEvent('task:resumed', this.taskId);
+    if (this.metadata.home) {
+      // Lazy import: rotation builds on this module.
+      const { noteHomeActivation } = await import('./rotation.js');
+      const session = this.agent?.session ?? this.metadata.agent_sessions[this.pmDef.id];
+      noteHomeActivation(
+        this,
+        typeof session === 'object' && session.session_id ? session.last_activity : undefined,
+      );
+    }
     // First activation of a task `Task.get` migrated in memory: this is where
     // the upgrade earns its write. Flushed rather than debounced, and ahead of
     // the wake being enqueued, so the runtime stamp and the notice flag that
