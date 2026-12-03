@@ -274,17 +274,25 @@ describe('home MCP server contracts', () => {
     );
   });
 
-  it('orchestration-tools keeps completion, the handoff, usage and the read side of triggers', () => {
+  it('orchestration-tools keeps completion, the two handoffs, usage and the read side of triggers', () => {
     const registered = getRegisteredToolNames(createOrchestrationMcpServer(pmAgent(), makeHome()));
     expect(registered.sort()).toEqual(
-      ['report_completion', 'start_work', 'get_task_usage', 'list_triggers', 'get_trigger'].sort(),
+      [
+        'report_completion',
+        'start_work',
+        'forward_to_work',
+        'get_task_usage',
+        'list_triggers',
+        'get_trigger',
+      ].sort(),
     );
   });
 
-  // The home is the only task that can start another. A work task that could would be a chain nobody asked for.
-  it('start_work is not given to a work task', () => {
+  // The home is the only task that can start another or pass a message to one. A work task that could would be a chain nobody asked for.
+  it('start_work and forward_to_work are not given to a work task', () => {
     const registered = getRegisteredToolNames(createOrchestrationMcpServer(pmAgent(), makeTask()));
     expect(registered).not.toContain('start_work');
+    expect(registered).not.toContain('forward_to_work');
   });
 
   describe('start_work', () => {
@@ -399,6 +407,177 @@ describe('home MCP server contracts', () => {
       expect(result.isError).toBe(true);
       expect(result.text).toContain('slack is down');
       expect(result.text).toContain('Assume nothing is running for this request');
+    });
+  });
+
+  describe('forward_to_work', () => {
+    const FOLLOW_UP = '1764763260.000200';
+    const WORK = '1764763200.000100';
+    const URL = 'https://example.slack.com/archives/D0HOME001/p1764763200000100';
+    const ARGS = { request: `msg:${FOLLOW_UP}`, work: WORK, note: 'He means the phone build.' };
+    const homeThatForwards = (
+      forwardToWork: Task['forwardToWork'],
+      open: string[] = [FOLLOW_UP],
+    ): Task => {
+      const home = makeHome();
+      return {
+        ...home,
+        metadata: { ...home.metadata, home: { seen_ts: open, open_ts: open } },
+        forwardToWork,
+      } as unknown as Task;
+    };
+    const call = async (home: Task, args: unknown = ARGS) => {
+      const tools = registeredMcpTools(createOrchestrationMcpServer(pmAgent(), home));
+      const result = await tools['forward_to_work']?.callback(args);
+      return { text: result?.content[0]?.text ?? '', isError: result?.isError === true };
+    };
+
+    it('takes the request, the work and a note, and passes them to the task', async () => {
+      const forwardToWork = vi.fn<Task['forwardToWork']>().mockResolvedValue({
+        outcome: 'forwarded',
+        taskId: 'task-20261203-1200-work',
+      });
+      const home = homeThatForwards(forwardToWork);
+      const tools = registeredMcpTools(createOrchestrationMcpServer(pmAgent(), home));
+
+      expect(tools['forward_to_work']?.inputKeys).toEqual(['request', 'work', 'note']);
+      await tools['forward_to_work']?.callback(ARGS);
+      expect(forwardToWork).toHaveBeenCalledExactlyOnceWith(ARGS);
+    });
+
+    // The person wrote in the stream and the answer will come in a thread. The result is where the home is told to say which one, and not to answer in the work's place.
+    it.each([
+      ['forwarded', 'It has the message as the person wrote it'],
+      ['already_forwarded', 'nothing was sent again'],
+    ] as const)(
+      'tells the home to say where the message went once it is %s',
+      async (outcome, wording) => {
+        const forwardToWork = vi
+          .fn<Task['forwardToWork']>()
+          .mockResolvedValue({ outcome, taskId: 'task-20261203-1200-work', url: URL });
+
+        const result = await call(homeThatForwards(forwardToWork));
+
+        expect(result.isError).toBe(false);
+        expect(result.text).toContain(wording);
+        expect(result.text).toContain(URL);
+        expect(result.text).toContain(
+          'Tell the person in one line that their message went to that thread',
+        );
+        expect(result.text).toContain('do not answer the message yourself');
+      },
+    );
+
+    it.each([
+      ['unknown_request', 'not a message you were woken with'],
+      ['request_closed', 'reached you in an earlier turn'],
+    ] as const)(
+      'explains a refusal for %s and lists what can be passed on',
+      async (reason, wording) => {
+        const forwardToWork = vi
+          .fn<Task['forwardToWork']>()
+          .mockResolvedValue({ outcome: 'refused', reason });
+
+        const result = await call(homeThatForwards(forwardToWork));
+
+        expect(result.isError).toBe(true);
+        expect(result.text).toContain(wording);
+        expect(result.text).toContain(`Messages you can pass on now: msg:${FOLLOW_UP}.`);
+      },
+    );
+
+    it('says there is nothing to pass on when no request is open', async () => {
+      const forwardToWork = vi
+        .fn<Task['forwardToWork']>()
+        .mockResolvedValue({ outcome: 'refused', reason: 'request_closed' });
+
+      const result = await call(homeThatForwards(forwardToWork, []));
+
+      expect(result.text).toContain('Messages you can pass on now: none.');
+    });
+
+    it.each([
+      ['not_a_person', 'written by a person from this workspace'],
+      ['request_unreadable', 'Slack did not return that message'],
+      ['not_a_home', "Only a conversation's home can pass a message on"],
+      ['unknown_work', 'No work answers to that'],
+      ['not_here', 'not in this conversation'],
+      ['muted', 'asked to step out of its thread'],
+      ['not_ready', 'has not started yet'],
+    ] as const)('explains a refusal for %s', async (reason, wording) => {
+      const forwardToWork = vi
+        .fn<Task['forwardToWork']>()
+        .mockResolvedValue({ outcome: 'refused', reason });
+
+      const result = await call(homeThatForwards(forwardToWork));
+
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain(wording);
+      expect(result.text).toContain('Nothing was passed on');
+      expect(result.text).not.toContain('Messages you can pass on now');
+    });
+
+    // The failure may have come before or after the work task had the message. The person is the one who can make sure: a reply in the thread reaches the task either way.
+    it('reports a failure as a message that did not arrive', async () => {
+      const forwardToWork = vi
+        .fn<Task['forwardToWork']>()
+        .mockRejectedValue(new Error('slack is down'));
+
+      const result = await call(homeThatForwards(forwardToWork));
+
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain('slack is down');
+      expect(result.text).toContain('Assume the work does not have it');
+    });
+  });
+
+  // A work task cannot post in the main conversation or start separate work. The home can, so work that a home started may ask it. No other task has a home to ask.
+  describe('ask_home', () => {
+    const workThatAsks = (askHome: Task['askHome']): Task => {
+      const task = makeTask();
+      return {
+        ...task,
+        metadata: {
+          ...task.metadata,
+          started_by: {
+            home: 'task-20261203-0900-home',
+            request_ts: '1764763200.000100',
+            requester: 'U07IGOR001',
+            brief: 'Find out why CI is red.',
+          },
+        },
+        askHome,
+      } as unknown as Task;
+    };
+    const toolOf = (task: Task) =>
+      registeredMcpTools(createOrchestrationMcpServer(pmAgent(), task))['ask_home'];
+
+    it('is given to work a home started, and to no other task', () => {
+      expect(toolOf(workThatAsks(vi.fn<Task['askHome']>()))?.inputKeys).toEqual(['note']);
+      expect(toolOf(makeTask())).toBeUndefined();
+      expect(toolOf(makeHome())).toBeUndefined();
+    });
+
+    it('passes the note to the task and says the home decides', async () => {
+      const askHome = vi.fn<Task['askHome']>().mockResolvedValue(true);
+
+      const result = await toolOf(workThatAsks(askHome))?.callback({
+        note: 'Ask whether Android needs a task of its own.',
+      });
+
+      expect(askHome).toHaveBeenCalledExactlyOnceWith(
+        'Ask whether Android needs a task of its own.',
+      );
+      expect(result?.content[0]?.text).toContain('The home has been asked');
+      expect(result?.content[0]?.text).toContain('you will not hear back');
+    });
+
+    it('says so when there was no home to ask', async () => {
+      const askHome = vi.fn<Task['askHome']>().mockResolvedValue(false);
+
+      const result = await toolOf(workThatAsks(askHome))?.callback({ note: 'Say hello.' });
+
+      expect(result?.content[0]?.text).toContain('Nothing was sent');
     });
   });
 

@@ -12,6 +12,7 @@ import { activeTasks } from './active-tasks.js';
 import { findTaskByThread, loadMetadata } from './persistence.js';
 import { Task } from './task.js';
 import { cleanTitle } from './title-generator.js';
+import type { HomeState, SlackThread, SlackThreadMessage } from '../types/task.js';
 
 export type StartWorkRefusal =
   /** The caller is not a home. */
@@ -45,6 +46,50 @@ function refused(reason: StartWorkRefusal): StartWorkResult {
   return { outcome: 'refused', reason };
 }
 
+/**
+ * The home's open request that `messageId` names, or why the home may not act on that message.
+ *
+ * A request is open when it is a stream message that woke the home since it last parked. That one check carries three rules for everything a home does on a person's behalf. The message is top-level in the home's own conversation and was addressed to Archie, because only such messages reach a home. A turn that no message caused has no open request, so it can do nothing in a person's name. And what a confused or misled home can do is bounded by the messages people actually sent it.
+ */
+export function openRequest(
+  home: Task,
+  messageId: string,
+):
+  | {
+      state: HomeState;
+      conversation: { channel_id: string; channel_name: string };
+      requestTs: string;
+    }
+  | { refusal: 'not_a_home' | 'unknown_request' | 'request_closed' } {
+  const state = home.metadata.home;
+  const conversation = home.metadata.home_channel;
+  if (!state || !conversation) return { refusal: 'not_a_home' };
+  const requestTs = requestTsOf(messageId);
+  if (!state.open_ts?.includes(requestTs)) {
+    return { refusal: state.seen_ts.includes(requestTs) ? 'request_closed' : 'unknown_request' };
+  }
+  return { state, conversation, requestTs };
+}
+
+/**
+ * Read the request from Slack and check who wrote it. The author is read here and never taken from the caller: a bot can address Archie too, and a home acts only for a person from the workspace.
+ */
+export async function readRequest(
+  channelId: string,
+  requestTs: string,
+): Promise<
+  | { thread: SlackThread; request: SlackThreadMessage }
+  | { refusal: 'request_unreadable' | 'not_a_person' }
+> {
+  const thread = await fetchSlackThread(channelId, requestTs, requestTs);
+  const request = thread.messages.find((message) => message.ts === requestTs);
+  if (!request) return { refusal: 'request_unreadable' };
+  if (request.user.isBot || request.user.isAppUser || isExternalUser(request.user)) {
+    return { refusal: 'not_a_person' };
+  }
+  return { thread, request };
+}
+
 async function reportExisting(
   home: Task,
   taskId: string,
@@ -60,33 +105,23 @@ async function reportExisting(
 /**
  * Start the work task for the stream message `request` on behalf of `home`, or say why not. `request` is the message's id as the PM was shown it.
  *
- * The request must be open on the home: a stream message that woke it since it last parked. That one check carries three of the rules. The message is top-level in the home's own conversation and was addressed to Archie, because only such messages reach a home. A turn that no message caused has no open request, so it can start nothing. And a home can start at most one task per message a person sent it, which bounds what a confused or misled home can do.
- *
- * The author is read from Slack rather than taken from the caller: a bot can address Archie too, and work starts only for a person from the workspace.
+ * The request must be open on the home (`openRequest`) and written by a person from the workspace (`readRequest`). A home can start at most one task per message a person sent it.
  */
 export async function startWork(
   home: Task,
   input: { request: string; brief: string; title?: string },
 ): Promise<StartWorkResult> {
-  const state = home.metadata.home;
-  const conversation = home.metadata.home_channel;
-  if (!state || !conversation) return refused('not_a_home');
-
-  const requestTs = requestTsOf(input.request);
-  if (!state.open_ts?.includes(requestTs)) {
-    return refused(state.seen_ts.includes(requestTs) ? 'request_closed' : 'unknown_request');
-  }
+  const open = openRequest(home, input.request);
+  if ('refusal' in open) return refused(open.refusal);
+  const { state, conversation, requestTs } = open;
 
   return startLock(`${conversation.channel_id}:${requestTs}`, async () => {
     const existing = await findTaskByThread(requestTs);
     if (existing) return reportExisting(home, existing, requestTs);
 
-    const thread = await fetchSlackThread(conversation.channel_id, requestTs, requestTs);
-    const request = thread.messages.find((message) => message.ts === requestTs);
-    if (!request) return refused('request_unreadable');
-    if (request.user.isBot || request.user.isAppUser || isExternalUser(request.user)) {
-      return refused('not_a_person');
-    }
+    const read = await readRequest(conversation.channel_id, requestTs);
+    if ('refusal' in read) return refused(read.refusal);
+    const { thread, request } = read;
 
     const task = await Task.createStartedWork({
       home: home.taskId,
