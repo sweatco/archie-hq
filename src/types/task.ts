@@ -153,6 +153,8 @@ export interface HomeState {
    * Stream messages that woke the home and that it has not parked on since: the requests it may start work for. Marked when the message is delivered, emptied on every park and stop, so a wake that no person's message caused finds it empty. Absent on a home written before work could be started from the stream.
    */
   open_ts?: string[];
+  /** What the home passed on to running work in this turn, as `<message ts>:<task id>`, so one message reaches one task once. Emptied with `open_ts`. */
+  forwarded?: string[];
   /** The stream message currently holding the `:eyes:` acknowledgment. */
   ack_ts?: string;
   /** Snapshot of last observed Slack-Connect / shared-channel state for the conversation. */

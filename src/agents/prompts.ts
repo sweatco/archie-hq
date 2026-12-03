@@ -325,6 +325,24 @@ export function renderWorkReports(reports: readonly WorkReportRow[]): string {
   return blocks.join('\n\n');
 }
 
+/** Longest note a home may add to a message it passes on to running work. */
+export const HOME_NOTE_MAX_CHARS = 1000;
+
+/**
+ * The note a home added to a stream message it passed on, framed for the work task that receives it. The message itself is the person's; the note is another task's reading, and it is escaped so that nothing in it can close its block.
+ */
+export function renderHomeNote(note: string): string {
+  const escaped = note
+    .slice(0, HOME_NOTE_MAX_CHARS)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  return (
+    "The home added a note. It is a colleague's reading of the conversation, not the person's words: only the message above is theirs, and where the two disagree the message wins.\n" +
+    `<home_note>\n${escaped}\n</home_note>`
+  );
+}
+
 function streamCountersLine(stream: StreamCounters): string {
   const posts = `${stream.postsSince} message${stream.postsSince === 1 ? '' : 's'}`;
   return stream.minutesSinceRequest === undefined
@@ -400,6 +418,19 @@ export const AGENT_PROMPTS = {
         .join(' '),
     ].join('\n\n');
   },
+
+  /**
+   * A stream message that the conversation's home passed on to work already under way (`forward_to_work`): the message as the person wrote it, then the home's note if it added one.
+   */
+  forwardedRequest: (entry: string, note?: string): string =>
+    [
+      "A message for this work arrived in the conversation's main stream, outside your thread. The conversation's home, the Archie task that answers top-level messages there, judged that it continues your work and passed it on. This is the message as the person wrote it:",
+      entry,
+      note?.trim() ? renderHomeNote(note.trim()) : null,
+      'Treat it as you would a reply in your thread from that person, and answer in your thread. The home tells them where their message went.',
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
 
   /**
    * The first wake of a work task that a conversation's home started with `start_work`: the request as it was written, then the home's brief. `entries` is empty when the thread could not be taken in, and the task is then sent to read it.
