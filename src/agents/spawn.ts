@@ -473,6 +473,7 @@ export async function spawnAgent(agent: Agent, task: Task): Promise<void> {
       contextLines.push(
         `This task was started by the home of its conversation (task ${metadata.started_by.home}), for the message that opens this task's thread.`,
         renderWorkBrief(metadata.started_by.brief),
+        'The home does not see this thread, and the person may be watching the main conversation instead of it. When a turn ends with the work finished, blocked on the person or stopped short, say so on report_completion with `outcome` and a one-line `summary`: the home then tells the main conversation. Leave `outcome` out when nothing changed. An approval you ask for is reported for you.',
       );
     }
     if (metadata.home && metadata.home_channel) {

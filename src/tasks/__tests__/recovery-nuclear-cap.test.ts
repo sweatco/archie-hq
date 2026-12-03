@@ -39,6 +39,7 @@ vi.mock('../../system/reminder-scheduler.js', () => ({
 }));
 
 import { scheduleIdleCheck } from '../recovery.js';
+import { PAUSE_OUTCOMES } from '../outcomes.js';
 import { logger } from '../../system/logger.js';
 import type { Task } from '../task.js';
 
@@ -71,6 +72,7 @@ function fakeStalledTask() {
     }),
     stop: vi.fn(async () => {}),
     postToUser: vi.fn(async (_message: string) => null),
+    reportOutcome: vi.fn(async (_state: string, _summary: string) => {}),
   };
   return task;
 }
@@ -105,6 +107,8 @@ describe('nuclear recovery cap', () => {
 
     expect(task.sendMessage).toHaveBeenCalledTimes(3);
     expect(task.postToUser).not.toHaveBeenCalled();
+    // A respawn stops the task on its way to resuming it. That is not an outcome, and the conversation's home is told nothing.
+    expect(task.reportOutcome).not.toHaveBeenCalled();
   });
 
   it('pauses instead of respawning on the fourth cycle, notifying the user once', async () => {
@@ -123,6 +127,8 @@ describe('nuclear recovery cap', () => {
     expect(task.stop).toHaveBeenCalledTimes(4);
     expect(task.postToUser).toHaveBeenCalledTimes(1);
     expect(task.postToUser.mock.calls[0][0]).toMatch(/paused this task/i);
+    // The pause is the outcome: work a home started tells it that the work stopped short.
+    expect(task.reportOutcome).toHaveBeenCalledExactlyOnceWith('failed', PAUSE_OUTCOMES.stalled);
     const pauseLog = vi
       .mocked(logger.warn)
       .mock.calls.find(([, msg]) => String(msg).includes('pausing instead of respawning'));

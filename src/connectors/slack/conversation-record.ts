@@ -90,7 +90,7 @@ export function renderConversationRecord(record: ConversationRecord): string {
     // The link is built here and not stored on the row: it depends only on the workspace, and a stored one would be missing from every row written before it was known.
     const url = buildThreadUrl(record.conversation, row.threadTs) ?? undefined;
     return (
-      `<task${attr('thread_ts', row.threadTs)}${attr('state', row.state)}${attr('title', row.title)}` +
+      `<task${attr('thread_ts', row.threadTs)}${attr('state', row.state)}${attr('outcome', row.outcome)}${attr('title', row.title)}` +
       `${attr('requested_by', row.requestedBy)}${attr('updated', minute(Date.parse(row.updatedAt)))}${attr('url', url)}>` +
       `${escapeXml(normalisePinText(row.lastReply ?? ''))}</task>`
     );
@@ -106,6 +106,7 @@ export function renderConversationRecord(record: ConversationRecord): string {
     '`recent_messages` are its latest top-level messages, oldest first, whether or not they addressed you. ' +
     "`other_tasks` are Archie's other tasks here, newest first; each line is the last thing that task told the user, cut short. " +
     '`working` is running now, `waiting` has replied and waits on a person (not necessarily finished), `stopped` was stopped. ' +
+    'Where a task said how its work stands, `outcome` gives it: `done`, `needs_input` (it waits on a person in its thread) or `failed` (it stopped short of a result). ' +
     'To rely on a thread, open it first with `read_thread`, passing channel_id and its ts or thread_ts. `url` opens the thread in Slack.">\n' +
     `${stream}\n${block('other_tasks', tasks)}\n` +
     '</conversation_record>'

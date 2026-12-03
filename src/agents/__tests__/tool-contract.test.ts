@@ -402,6 +402,105 @@ describe('home MCP server contracts', () => {
     });
   });
 
+  // The home does not see a work thread, so the task in it says how its work stands when it parks. Only work a home started has a home to tell: every other task keeps the tool it had.
+  describe('report_completion on work a home started', () => {
+    const KEY = 'slack:D0HOME001:1764763200.000100';
+    const makeWork = (startedByHome: boolean): Task => {
+      const task = makeTask();
+      return {
+        ...task,
+        isActive: true,
+        completionIntent: false,
+        metadata: {
+          ...task.metadata,
+          default_channel: KEY,
+          channels: {
+            [KEY]: {
+              type: 'slack',
+              channel_id: 'D0HOME001',
+              thread_id: '1764763200.000100',
+              channel_name: 'igor',
+            },
+          },
+          ...(startedByHome
+            ? {
+                started_by: {
+                  home: 'task-20261203-0900-home',
+                  request_ts: '1764763200.000100',
+                  requester: 'U07IGOR001',
+                  brief: 'Find out why CI is red.',
+                },
+              }
+            : {}),
+        },
+        resurfacePrCards: vi.fn().mockResolvedValue(undefined),
+        setCompletionIntent: vi.fn(),
+        reportOutcome: vi.fn().mockResolvedValue(undefined),
+      } as unknown as Task;
+    };
+    const toolOf = (task: Task) =>
+      registeredMcpTools(createOrchestrationMcpServer(pmAgent(), task))['report_completion'];
+
+    it('takes an outcome and a one-line summary', () => {
+      const tool = toolOf(makeWork(true));
+
+      expect(tool?.inputKeys).toEqual(['message', 'outcome', 'summary']);
+      expect(tool?.description).toContain('`outcome`');
+    });
+
+    it('is unchanged on a task that no home started', () => {
+      const tool = toolOf(makeWork(false));
+
+      expect(tool?.inputKeys).toEqual(['message']);
+      expect(tool?.description).not.toContain('outcome');
+    });
+
+    it('reports the outcome after the message is in the thread', async () => {
+      const work = makeWork(true);
+      const order: string[] = [];
+      vi.mocked(work.postToUser).mockImplementation(async () => {
+        order.push('posted');
+        return null;
+      });
+      vi.mocked(work.reportOutcome).mockImplementation(async () => {
+        order.push('reported');
+      });
+
+      await toolOf(work)?.callback({
+        message: 'The flaky test is fixed in PR 12.',
+        outcome: 'done',
+        summary: 'Fixed in PR 12.',
+      });
+
+      expect(order).toEqual(['posted', 'reported']);
+      expect(work.reportOutcome).toHaveBeenCalledExactlyOnceWith('done', 'Fixed in PR 12.');
+      expect(work.setCompletionIntent).toHaveBeenCalledOnce();
+    });
+
+    it('falls back to the message when no summary is given', async () => {
+      const work = makeWork(true);
+
+      await toolOf(work)?.callback({
+        message: 'Which branch should it go to?',
+        outcome: 'needs_input',
+      });
+
+      expect(work.reportOutcome).toHaveBeenCalledExactlyOnceWith(
+        'needs_input',
+        'Which branch should it go to?',
+      );
+    });
+
+    it('reports nothing for a park that changed nothing', async () => {
+      const work = makeWork(true);
+
+      await toolOf(work)?.callback({ message: 'Yes, that is the same test.' });
+
+      expect(work.reportOutcome).not.toHaveBeenCalled();
+      expect(work.setCompletionIntent).toHaveBeenCalledOnce();
+    });
+  });
+
   // A work task's post_to_user can name a linked channel. A home has one destination and it is not the caller's to choose.
   it('post_to_user takes the message and nothing else', async () => {
     const home = makeHome();

@@ -41,10 +41,16 @@ it('reports the conversation and the timestamp of the card it posted', async () 
     taskId: 'task-1',
     resolveSlackChannel: () => THREAD,
     prepareMemoryDelivery: vi.fn().mockResolvedValue(undefined),
+    reportOutcome: vi.fn().mockResolvedValue(undefined),
   };
   const landed = vi.fn();
 
   await expect(post(task, landed)).resolves.toBe(true);
+  // A card waits on a person, which the conversation's home is told for work it started.
+  expect(task.reportOutcome).toHaveBeenCalledExactlyOnceWith(
+    'needs_input',
+    'Waiting in its thread for approval of an automation.',
+  );
 
   expect(postInteractiveToThread).toHaveBeenCalledWith(
     'C0NOTES',
