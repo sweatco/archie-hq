@@ -25,7 +25,7 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 import type { Agent } from './agent.js';
 import type { Task } from '../tasks/task.js';
-import type { AgentSessionState } from '../types/task.js';
+import type { AgentSessionState, TaskMetadata } from '../types/task.js';
 import { buildCommitAuthorEnv } from './commit-author.js';
 import { resolveAgentModel, resolveAgentEffort } from './model-label.js';
 import { findRefusalCheckpoint } from './refusal-recovery.js';
@@ -175,8 +175,11 @@ function assertPluginsLoaded(
 
 // ---- Prompt generation ----
 
-async function generatePMPrompt(): Promise<string> {
-  return loadPrompt('pm-agent', {});
+/** The PM prompt, and for a home its own section after it: what a home is and which of the rules above do not apply to it. */
+async function generatePMPrompt(metadata: TaskMetadata): Promise<string> {
+  const pmPrompt = await loadPrompt('pm-agent', {});
+  if (!metadata.home) return pmPrompt;
+  return `${pmPrompt}\n\n${await loadPrompt('home-agent', {})}`;
 }
 
 // ---- Workspace setup ----
@@ -362,7 +365,7 @@ export async function spawnAgent(agent: Agent, task: Task): Promise<void> {
   // directory the sandbox could not reach.
   const repoGrants = buildRepoGrants(taskId, editAllowed);
 
-  let systemPrompt = await generatePMPrompt();
+  let systemPrompt = await generatePMPrompt(metadata);
   // Deliberately NOT listing the plugins repo here, even though it is readable:
   // CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD auto-loads a CLAUDE.md from
   // every entry, and the plugins repo root carries one written for people
@@ -381,6 +384,8 @@ export async function spawnAgent(agent: Agent, task: Task): Promise<void> {
     'CronCreate',
     'CronList',
     'CronDelete',
+    // A home stays free for the next message, so it spawns no workers: work that needs one belongs in a thread.
+    ...(metadata.home ? ['Agent', 'Task'] : []),
     ...(def.disallowedTools || []),
     // Edit mode is a per-task, one-way gate: before approval the write side of
     // repo-tools is absent, exactly as it was for repo agents. The sandbox
@@ -430,9 +435,10 @@ export async function spawnAgent(agent: Agent, task: Task): Promise<void> {
       ...(editAllowed ? TRUSTED_PACKAGE_REGISTRY_DOMAINS : []),
     ],
   };
+  // A home gets no research tools: a research budget ends in an approval card, which needs a thread.
   const mcpServers: Record<string, McpServerConfig> = {
     ...(def.mcpServers || {}),
-    'research-tools': researchServer,
+    ...(metadata.home ? {} : { 'research-tools': researchServer }),
   };
 
   // ---- Current Task Context block ----
@@ -462,7 +468,12 @@ export async function spawnAgent(agent: Agent, task: Task): Promise<void> {
         `<triggered_task_brief>${triggeredBriefCopy(metadata.triggered_start.brief).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</triggered_task_brief>`,
       );
     }
-    if (channelEntries.length === 0 && metadata.home_channel) {
+    if (metadata.home && metadata.home_channel) {
+      contextLines.push(
+        `Conversation: ${formatConversationLabel(metadata.home_channel.channel_name)} (${metadata.home_channel.channel_id}) — this task is its home and has no thread. ` +
+          `post_to_user posts a new top-level message there.`,
+      );
+    } else if (channelEntries.length === 0 && metadata.home_channel) {
       // A trigger-fired task has no thread yet but does have a home channel, so telling it there is nowhere to reply would be exactly backwards: its first user-facing message is what opens the thread this task then lives in.
       contextLines.push(
         `Channel(s): none yet — this task is homed in ${formatConversationLabel(metadata.home_channel.channel_name)} but has no thread of its own. ` +
@@ -500,9 +511,9 @@ export async function spawnAgent(agent: Agent, task: Task): Promise<void> {
           `${pluginsHead.subject ? ` "${pluginsHead.subject}"` : ''})`,
       );
     }
-    const inSharedChannel = Object.values(metadata.channels).some(
-      (ch) => ch.type === 'slack' && ch.isShared === true,
-    );
+    const inSharedChannel =
+      metadata.home?.isShared === true ||
+      Object.values(metadata.channels).some((ch) => ch.type === 'slack' && ch.isShared === true);
     const repoMode = editAllowed ? 'READ-WRITE' : 'READ-ONLY';
     const repoSection =
       repoMounts.length > 0
@@ -536,12 +547,15 @@ Shared folder: ${sharedPath} [READ-ONLY]
 
   mcpServers['comms-tools'] = createCommsMcpServer(agent, task);
   mcpServers['orchestration-tools'] = createOrchestrationMcpServer(agent, task);
-  mcpServers['scheduling-tools'] = createSchedulingMcpServer(agent, task);
-  // repo-tools is always attached: the PM mounts repos on demand with
-  // `mount_repo`, and reading a clone is allowed before edit mode. The write
-  // side stays withheld until approval — see REPO_WRITE_TOOLS in
-  // `disallowedTools` above, and the read-only clone mount in the sandbox.
-  mcpServers['repo-tools'] = createRepoToolsMcpServer(agent, task);
+  if (!metadata.home) {
+    // A home has neither: a reminder announces itself in a thread, and repositories are work.
+    mcpServers['scheduling-tools'] = createSchedulingMcpServer(agent, task);
+    // repo-tools is always attached to a work task: the PM mounts repos on demand with
+    // `mount_repo`, and reading a clone is allowed before edit mode. The write
+    // side stays withheld until approval — see REPO_WRITE_TOOLS in
+    // `disallowedTools` above, and the read-only clone mount in the sandbox.
+    mcpServers['repo-tools'] = createRepoToolsMcpServer(agent, task);
+  }
 
   // Domain/admin MCP servers sometimes need a local file's bytes (e.g.
   // uploading an image). The file bridge forwards file contents into those

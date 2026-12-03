@@ -87,6 +87,8 @@ Private-channel and DM extraction passes empty profile and entity context to the
 
 Rejected summaries produce no task file and no overview row. Tasks with no destination or denied live authorization return before transcript access.
 
+A conversation's [home](slack-integration.md#home) is not extracted. It parks after every reply and never finishes, so each park would summarise the same growing stream again as if it were one completed task. The work tasks of the conversation are extracted as usual. A home still reads memory like any task of its destination.
+
 ## Agent recall
 
 ```text
@@ -125,7 +127,7 @@ All tool responses are XML-escaped, labelled as untrusted evidence, and limited 
 
 The same `ARCHIE_MEMORY_TOOLS` gate attaches `remember_preference` and `remember_fact`. Both require the originating Slack message timestamp; the host resolves its author from task metadata and checks the live audience again when the write runs on the existing memory lifecycle queue. Tool input cannot select another user or destination. `ARCHIE_MEMORY=false` disables writes too.
 
-`remember_preference` saves a descriptive bullet to that author's public workspace profile. In public channels it saves immediately. In DMs and private channels, the host posts the exact proposed bullet and saves only after the author clicks **Save across conversations**. The pending request stays in task metadata until resolved or replaced; approval expires after one hour. Approval checks the persisted request under a task lock, so a cancelled request cannot be approved from a stale task instance. Other viewers cannot approve it. The private extractor still writes only an exact-conversation task summary; it does not publish private facts or surrounding DM context.
+`remember_preference` saves a descriptive bullet to that author's public workspace profile. In public channels it saves immediately. In DMs and private channels, the host posts the exact proposed bullet and saves only after the author clicks **Save across conversations**. The pending request stays in task metadata until resolved or replaced; approval expires after one hour. Approval checks the persisted request under a task lock, so a cancelled request cannot be approved from a stale task instance. Other viewers cannot approve it. The private extractor still writes only an exact-conversation task summary; it does not publish private facts or surrounding DM context. The approval is posted in the task's thread, so a conversation's [home](slack-integration.md#home), which has none, is refused a preference from a DM or private channel; the same request made in a thread works as before.
 
 `remember_fact` adds one observation to an existing public entity or creates an entity when given its type and summary. It accepts only authorized public conversations. The existing entity index is rebuilt after a save. Both tools report a successful save only after their memory writer succeeds, and identical retries return unchanged.
 

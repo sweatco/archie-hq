@@ -400,6 +400,21 @@ export interface PRChecksReport {
 // ---- PM tools ----
 
 function createPostToUserTool(agent: Agent, task: Task) {
+  if (task.metadata.home)
+    return tool(
+      'post_to_user',
+      "Post a new top-level message in this conversation's stream. The destination is fixed by the conversation you are the home of; only supply the message.",
+      { message: z.string().describe('The message to send') },
+      async (args) => {
+        task.touch();
+        try {
+          await task.postToUser(args.message, agent.def.id);
+          return ok('Message posted.');
+        } catch (e) {
+          return ok(formatSlackSendError(e));
+        }
+      },
+    );
   if (task.metadata.approved_start)
     return tool(
       'post_to_user',
@@ -3754,21 +3769,26 @@ function createDeleteTriggerTool(task: Task) {
  * PM tools, split by concern.
  */
 
-/** User-facing communication (Slack messaging, lookups, channel control, reactions). */
+/**
+ * User-facing communication (Slack messaging, lookups, channel control, reactions).
+ *
+ * A home gets the reply, the read side and reactions only. It has no thread, so the tools that upload into one or mute one have nothing to act on, and posting outside its conversation is work for a task with a thread.
+ */
 export function createCommsMcpServer(agent: Agent, task: Task) {
+  const isHome = !!task.metadata.home;
   return createSdkMcpServer({
     name: 'comms-tools',
     version: '1.0.0',
     tools: [
       createPostToUserTool(agent, task),
-      createPostFilesToUserTool(agent, task),
+      ...(isHome ? [] : [createPostFilesToUserTool(agent, task)]),
       createFindSlackUserTool(),
       createFindSlackChannelTool(),
       createListChannelsTool(task),
       createReadChannelHistoryTool(task),
       createReadThreadTool(task),
-      ...(!task.metadata.approved_start ? [createPostToChannelTool(agent, task)] : []),
-      createMuteChannelTool(agent, task),
+      ...(!task.metadata.approved_start && !isHome ? [createPostToChannelTool(agent, task)] : []),
+      ...(isHome ? [] : [createMuteChannelTool(agent, task)]),
       createReactToMessageTool(agent, task),
       createUnreactFromMessageTool(agent, task),
       createGetMessageReactionsTool(task),
@@ -3921,8 +3941,24 @@ function createMountRepoTool(agent: Agent, task: Task) {
   );
 }
 
-/** Task orchestration (completion, edit mode, max mode, usage, repos, triggers). */
+/**
+ * Task orchestration (completion, edit mode, max mode, usage, repos, triggers).
+ *
+ * A home coordinates and does not work: it can finish its turn, see its usage and read which triggers exist. Edit mode, max mode, repositories and every trigger change belong to a work task, which has the thread their approval cards need.
+ */
 export function createOrchestrationMcpServer(agent: Agent, task: Task) {
+  if (task.metadata.home) {
+    return createSdkMcpServer({
+      name: 'orchestration-tools',
+      version: '1.0.0',
+      tools: [
+        createReportCompletionTool(agent, task),
+        createGetTaskUsageTool(task),
+        createListTriggersTool(task),
+        createGetTriggerTool(task),
+      ],
+    });
+  }
   return createSdkMcpServer({
     name: 'orchestration-tools',
     version: '1.0.0',
