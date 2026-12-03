@@ -10,6 +10,7 @@ import type {
   SlackAuthor,
   SlackChannel,
   SlackThread,
+  SlackThreadMessage,
   TaskMetadata,
   BranchState,
   FindingType,
@@ -172,6 +173,9 @@ const INCOMING_EVENT_FILE = 'incoming-event.json';
 const homeThreadLock = createKeyedLock();
 
 const LAST_REPLY_MAX_CHARS = 300;
+
+/** Stream messages a home remembers having taken in. Slack redelivers within minutes, so this only has to outlast a burst. */
+const HOME_SEEN_MAX = 50;
 
 // ---- Task class ----
 
@@ -431,6 +435,21 @@ export class Task {
     });
   }
 
+  /**
+   * Creates the home of a Slack conversation under an id the caller chose. Reach it through `withHome` (`src/tasks/home.ts`), which keeps a conversation to one home; a second home made here directly would split the stream between two tasks.
+   */
+  static async createHome(taskId: string, channel: { id: string; name: string }): Promise<Task> {
+    return this.createInternal({
+      task_id: taskId,
+      status: 'in_progress',
+      channels: {},
+      default_channel: null,
+      home_channel: { channel_id: channel.id, channel_name: channel.name },
+      home: { seen_ts: [] },
+      memory_destination: { channel_id: channel.id },
+    });
+  }
+
   private static async createInternal(
     preparation?: Pick<
       TaskMetadata,
@@ -439,6 +458,7 @@ export class Task {
       | 'channels'
       | 'default_channel'
       | 'home_channel'
+      | 'home'
       | 'memory_destination'
       | 'approved_start'
       | 'triggered_by'
@@ -733,60 +753,11 @@ export class Task {
     const existing = this.metadata.channels[channelId] as SlackChannel | undefined;
     const entries: string[] = [];
     this.setMemoryDestination(thread.channel.id);
-    if (isMemoryReady()) {
-      const memoryScope = scopeForSlackChannel(
-        await classifySlackMemoryScope(thread.channel.id),
-        thread.channel.id,
-      );
-      if (isAuthorizedMemoryScope(this.metadata.memory_destination, memoryScope)) {
-        for (const message of thread.messages) this.recordMemoryAuthor(message.user, message.ts);
-      }
-    }
+    await this.recordMemoryAuthors(thread.channel.id, thread.messages);
     await this.save(true);
 
-    // Redaction policy: when the channel is shared and the message author is
-    // external, drop content and don't download files. Author info is logged.
-    // The predicate lives in the shared render module so this call site cannot
-    // drift from the other paths that ask the same question.
-    const writeMessage = async (msg: (typeof thread.messages)[number]): Promise<void> => {
-      const redacted = shouldRedact(msg, thread);
-      if (redacted) {
-        // Skipping the download is load-bearing, not an optimisation: a redacted
-        // message's files must never reach the task's attachments folder, since
-        // the body that would reference them is a placeholder.
-        //
-        // The redacted line is delivered inline like any other: the placeholder
-        // is what the PM must see, and dropping the entry would hide that
-        // someone external spoke at all.
-        entries.push(
-          await appendSlackMessage(
-            this.taskId,
-            thread.channel,
-            thread.threadId,
-            msg.user,
-            renderMessageBody(msg, { redacted: true }),
-            { redacted: true, ts: msg.ts },
-          ),
-        );
-      } else {
-        const downloadedFiles = msg.files
-          ? await downloadMessageFiles(this.taskId, msg.files)
-          : undefined;
-        // Render AFTER the download, from `downloadedFiles` rather than `msg.files`: only the
-        // downloaded copies carry `localPath`, and the `[Attachments: …]` suffix prints the path
-        // only when it is set — rendering earlier would silently strip every local path an agent
-        // needs to open the file.
-        entries.push(
-          await appendSlackMessage(
-            this.taskId,
-            thread.channel,
-            thread.threadId,
-            msg.user,
-            renderMessageBody({ ...msg, files: downloadedFiles }, { redacted }),
-            { ts: msg.ts },
-          ),
-        );
-      }
+    const writeMessage = async (msg: SlackThreadMessage): Promise<void> => {
+      entries.push(await this.writeThreadMessage(thread, msg));
     };
 
     if (!existing) {
@@ -823,6 +794,78 @@ export class Task {
     existing.last_processed_ts = thread.currentMessageTs;
     this.debouncedSave();
     return { linkedNewThread: false, entries };
+  }
+
+  /**
+   * Take a stream message into a home: `append` for a message that opens no thread of the home's own.
+   *
+   * Returns the line written, for the caller to hand the PM inline, or an empty list when this message was already taken in — which is how a redelivered Slack event is not answered twice. Only the message the event is about is written: a top-level message has no earlier thread to catch up on.
+   */
+  async appendStreamMessage(thread: SlackThread): Promise<string[]> {
+    const home = this.metadata.home;
+    if (!home) throw new Error(`Task ${this.taskId} is not a home`);
+    this.setMemoryDestination(thread.channel.id);
+
+    const message = thread.messages.find((msg) => msg.ts === thread.currentMessageTs);
+    if (!message || home.seen_ts.includes(message.ts)) return [];
+    home.seen_ts = [...home.seen_ts, message.ts].slice(-HOME_SEEN_MAX);
+    await this.recordMemoryAuthors(thread.channel.id, [message]);
+    // Flushed before the write below for the same reason `append` flushes: the record that this message was taken in must not sit in a debounce window while its content is already on its way to the PM.
+    await this.save(true);
+
+    return [await this.writeThreadMessage(thread, message)];
+  }
+
+  /** Record the authors of `messages` as memory authors, when this task's destination may use memory at all. */
+  private async recordMemoryAuthors(
+    channelId: string,
+    messages: readonly SlackThreadMessage[],
+  ): Promise<void> {
+    if (!isMemoryReady()) return;
+    const memoryScope = scopeForSlackChannel(await classifySlackMemoryScope(channelId), channelId);
+    if (!isAuthorizedMemoryScope(this.metadata.memory_destination, memoryScope)) return;
+    for (const message of messages) this.recordMemoryAuthor(message.user, message.ts);
+  }
+
+  /**
+   * Write one Slack message to the knowledge log and return the line written.
+   *
+   * Redaction policy: when the channel is shared and the message author is external, drop content and don't download files. Author info is logged. The predicate lives in the shared render module so this call site cannot drift from the other paths that ask the same question.
+   */
+  private async writeThreadMessage(thread: SlackThread, msg: SlackThreadMessage): Promise<string> {
+    const redacted = shouldRedact(msg, thread);
+    if (redacted) {
+      // Skipping the download is load-bearing, not an optimisation: a redacted
+      // message's files must never reach the task's attachments folder, since
+      // the body that would reference them is a placeholder.
+      //
+      // The redacted line is delivered inline like any other: the placeholder
+      // is what the PM must see, and dropping the entry would hide that
+      // someone external spoke at all.
+      return appendSlackMessage(
+        this.taskId,
+        thread.channel,
+        thread.threadId,
+        msg.user,
+        renderMessageBody(msg, { redacted: true }),
+        { redacted: true, ts: msg.ts },
+      );
+    }
+    const downloadedFiles = msg.files
+      ? await downloadMessageFiles(this.taskId, msg.files)
+      : undefined;
+    // Render AFTER the download, from `downloadedFiles` rather than `msg.files`: only the
+    // downloaded copies carry `localPath`, and the `[Attachments: …]` suffix prints the path
+    // only when it is set — rendering earlier would silently strip every local path an agent
+    // needs to open the file.
+    return appendSlackMessage(
+      this.taskId,
+      thread.channel,
+      thread.threadId,
+      msg.user,
+      renderMessageBody({ ...msg, files: downloadedFiles }, { redacted }),
+      { ts: msg.ts },
+    );
   }
 
   /**
@@ -1002,6 +1045,9 @@ export class Task {
     const defaultCh = this.metadata.default_channel
       ? this.metadata.channels[this.metadata.default_channel]
       : null;
+    if (!defaultCh && this.metadata.home) {
+      return this.postToStream(message, sender, footer, post);
+    }
     if (!defaultCh) {
       // A trigger-fired task starts with no thread: its first user-facing message becomes the root of
       // the thread it will live in. `sender !== 'system'` is load-bearing, not defensive — `sender` is
@@ -1051,6 +1097,37 @@ export class Task {
       return;
     start.owner_reply_delivered = true;
     await persistTaskMetadata(this.taskId, this.metadata);
+  }
+
+  /**
+   * A home's reply: a new top-level message in its conversation, owned by no thread.
+   *
+   * This is the one place a home's reply placement lives. Top-level placement, and the absence of a live status for a home (the Slack status call needs a thread), are provisional: see "Home" in `docs/architecture/slack-integration.md`.
+   *
+   * A system notice is dropped rather than posted. Those are written for a thread ("reply in this thread to pick it back up"), and a home has none: the next stream message wakes it whether or not it was told.
+   */
+  private async postToStream(
+    message: string,
+    sender: string,
+    footer: string,
+    post: typeof postSlackMessage,
+  ): Promise<null> {
+    const conversation = this.metadata.home_channel;
+    if (!conversation) throw new Error(`Home ${this.taskId} has no conversation to post in`);
+    if (sender === 'system') {
+      logger.system(`Home ${this.taskId}: system notice not posted to the stream`);
+      return null;
+    }
+    await this.prepareMemoryDelivery(conversation.channel_id);
+    await post({ channel: conversation.channel_id, text: message, footer });
+    this.logOutgoingMessage(
+      sender,
+      message,
+      formatSlackChannelDisplay(conversation.channel_name),
+      undefined,
+      footer,
+    );
+    return null;
   }
 
   /**
@@ -1313,9 +1390,23 @@ export class Task {
     this.debouncedSave();
   }
 
+  /** `ackMessage` for a home: move the acknowledgment to `messageTs` in its stream, so one indicator is live per conversation. */
+  ackStreamMessage(messageTs: string): void {
+    const home = this.metadata.home;
+    const conversation = this.metadata.home_channel;
+    if (!home || !conversation) return;
+    if (home.ack_ts && home.ack_ts !== messageTs) {
+      removeReaction(conversation.channel_id, home.ack_ts, 'eyes').catch((error: unknown) =>
+        logger.warn('task', 'Could not remove acknowledgement', error),
+      );
+    }
+    home.ack_ts = messageTs;
+    this.debouncedSave();
+  }
+
   /**
    * Clear the ack indicator from whichever message currently holds it on each
-   * Slack channel. Called on task stop/complete to clean up indicators.
+   * Slack channel, and in a home's stream. Called on task stop/complete to clean up indicators.
    */
   private clearAcks(): void {
     for (const ch of Object.values(this.metadata.channels)) {
@@ -1325,6 +1416,14 @@ export class Task {
         );
         ch.ack_ts = undefined;
       }
+    }
+    const home = this.metadata.home;
+    const conversation = this.metadata.home_channel;
+    if (home?.ack_ts && conversation) {
+      removeReaction(conversation.channel_id, home.ack_ts, 'eyes').catch((error: unknown) =>
+        logger.warn('task', 'Could not remove acknowledgement', error),
+      );
+      home.ack_ts = undefined;
     }
   }
 
@@ -1340,6 +1439,16 @@ export class Task {
         ? this.metadata.channels[this.metadata.default_channel]
         : null;
     return ch?.type === 'slack' ? ch : null;
+  }
+
+  /**
+   * The Slack channel id a reaction operation targets: the linked thread's channel, or for a home — which has no linked thread — its own conversation. Null when neither resolves.
+   */
+  private resolveReactionChannelId(channelKey?: string): string | null {
+    const ch = this.resolveSlackChannel(channelKey);
+    if (ch) return ch.channel_id;
+    if (!channelKey && this.metadata.home) return this.metadata.home_channel?.channel_id ?? null;
+    return null;
   }
 
   /**
@@ -1617,16 +1726,16 @@ export class Task {
    * could be resolved.
    */
   async reactToMessage(messageTs: string, emoji: string, channelKey?: string): Promise<boolean> {
-    const ch = this.resolveSlackChannel(channelKey);
-    if (!ch) {
+    const channelId = this.resolveReactionChannelId(channelKey);
+    if (!channelId) {
       logger.warn(
         'task',
         `reactToMessage on task ${this.taskId}: ${channelKey ? `channel ${channelKey} not linked` : 'no default channel'} — reaction dropped`,
       );
       return false;
     }
-    await this.prepareMemoryDelivery(ch.channel_id);
-    await addReaction(ch.channel_id, messageTs, emoji);
+    await this.prepareMemoryDelivery(channelId);
+    await addReaction(channelId, messageTs, emoji);
     return true;
   }
 
@@ -1639,16 +1748,16 @@ export class Task {
     emoji: string,
     channelKey?: string,
   ): Promise<boolean> {
-    const ch = this.resolveSlackChannel(channelKey);
-    if (!ch) {
+    const channelId = this.resolveReactionChannelId(channelKey);
+    if (!channelId) {
       logger.warn(
         'task',
         `unreactFromMessage on task ${this.taskId}: ${channelKey ? `channel ${channelKey} not linked` : 'no default channel'} — reaction removal dropped`,
       );
       return false;
     }
-    await this.prepareMemoryDelivery(ch.channel_id);
-    await removeReaction(ch.channel_id, messageTs, emoji);
+    await this.prepareMemoryDelivery(channelId);
+    await removeReaction(channelId, messageTs, emoji);
     return true;
   }
 
@@ -1662,15 +1771,15 @@ export class Task {
     messageTs: string,
     channelKey?: string,
   ): Promise<SlackReactionsResult | null> {
-    const ch = this.resolveSlackChannel(channelKey);
-    if (!ch) {
+    const channelId = this.resolveReactionChannelId(channelKey);
+    if (!channelId) {
       logger.warn(
         'task',
         `readMessageReactions on task ${this.taskId}: ${channelKey ? `channel ${channelKey} not linked` : 'no default channel'}`,
       );
       return null;
     }
-    return getMessageReactions(ch.channel_id, messageTs);
+    return getMessageReactions(channelId, messageTs);
   }
 
   /**
@@ -2336,11 +2445,14 @@ export class Task {
    * superseding would let an agent swap the call out from under a human who is
    * mid-way through reading it. Instead the slot ages out
    * (PENDING_APPROVAL_TTL_MS), and a failed Slack post clears it.
+   *
+   * A home answers `'unavailable'` and parks nothing: an approval card lives in a thread and is resolved against the task that owns it, and a home has no thread. Gated calls belong to a work task.
    */
   async requestToolApproval(
     agentId: string,
     request: { digest: string; server: string; tool: string; summary: string; heading: string },
-  ): Promise<'posted' | 'already-pending'> {
+  ): Promise<'posted' | 'already-pending' | 'unavailable'> {
+    if (this.metadata.home) return 'unavailable';
     // A pending request goes stale: nobody clicked, and a prompt raised against
     // state that is now hours old should not keep blocking every other call for
     // the rest of the task's life, nor mint a fresh grant if someone finds it

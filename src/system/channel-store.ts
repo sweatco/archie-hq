@@ -83,6 +83,8 @@ export interface ChannelStore {
   work?: ChannelWorkRow[];
   /** Epoch ms of the last rebuild of `work` from task metadata. Absent until the first one. */
   workRebuiltAt?: number;
+  /** Task id of this conversation's home. `src/tasks/home.ts` is its only writer. */
+  homeTaskId?: string;
 }
 
 function emptyStore(): ChannelStore {
