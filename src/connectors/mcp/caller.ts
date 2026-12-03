@@ -12,8 +12,20 @@ export interface Caller {
   dmChannelId: string;
 }
 
+// One MCP ask is several HTTP requests; a member deactivated or made a guest keeps access this long.
+const CALLER_CACHE_TTL_MS = 60_000;
+
+const resolvedCallers = new Map<string, { caller: Caller; expiresAt: number }>();
+
 /** Resolves null when the caller is refused; a DM that cannot be opened is an error. */
 export async function resolveCaller(email: string): Promise<Caller | null> {
+  const cacheKey = email.trim().toLowerCase();
+  const cached = resolvedCallers.get(cacheKey);
+  if (cached) {
+    if (cached.expiresAt > Date.now()) return cached.caller;
+    resolvedCallers.delete(cacheKey);
+  }
+
   let member;
   try {
     member = await lookupUserByEmail(email);
@@ -24,5 +36,7 @@ export async function resolveCaller(email: string): Promise<Caller | null> {
   if (!member || !isInternalMemoryUser(member)) return null;
 
   const dmChannelId = await openDirectMessage(member.id);
-  return { slackUserId: member.id, displayName: member.realName, dmChannelId };
+  const caller = { slackUserId: member.id, displayName: member.realName, dmChannelId };
+  resolvedCallers.set(cacheKey, { caller, expiresAt: Date.now() + CALLER_CACHE_TTL_MS });
+  return caller;
 }

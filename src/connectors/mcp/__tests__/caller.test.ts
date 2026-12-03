@@ -2,7 +2,7 @@
  * resolveCaller runs against the real Slack client module with a faked
  * WebClient, so eligibility goes through the actual isInternalMemoryUser.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const slackApi = {
   auth: { test: vi.fn() },
@@ -113,5 +113,54 @@ describe('resolveCaller', () => {
     slackApi.conversations.open.mockResolvedValue({ ok: true });
 
     await expect(resolveCaller('ada@acme.com')).rejects.toThrow(/DM channel/);
+  });
+});
+
+describe('resolveCaller reuse', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('reuses a resolved caller without asking Slack again', async () => {
+    const first = await resolveCaller('ada@acme.com');
+    const second = await resolveCaller('ada@acme.com');
+
+    expect(second).toEqual(first);
+    expect(slackApi.users.lookupByEmail).toHaveBeenCalledTimes(1);
+    expect(slackApi.conversations.open).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores email case and surrounding spaces', async () => {
+    await resolveCaller('ada@acme.com');
+    await resolveCaller(' Ada@ACME.com ');
+
+    expect(slackApi.users.lookupByEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks Slack again once the window has passed', async () => {
+    vi.useFakeTimers();
+    await resolveCaller('ada@acme.com');
+    vi.advanceTimersByTime(60_000);
+    await resolveCaller('ada@acme.com');
+
+    expect(slackApi.users.lookupByEmail).toHaveBeenCalledTimes(2);
+    expect(slackApi.conversations.open).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not remember a refusal', async () => {
+    slackApi.users.lookupByEmail.mockResolvedValueOnce({
+      ok: true,
+      user: slackUser({ is_restricted: true }),
+    });
+
+    await expect(resolveCaller('ada@acme.com')).resolves.toBeNull();
+    await expect(resolveCaller('ada@acme.com')).resolves.toMatchObject({ slackUserId: 'UADA' });
+  });
+
+  it('does not remember a DM that could not be opened', async () => {
+    slackApi.conversations.open.mockResolvedValueOnce({ ok: true });
+
+    await expect(resolveCaller('ada@acme.com')).rejects.toThrow(/DM channel/);
+    await expect(resolveCaller('ada@acme.com')).resolves.toMatchObject({ dmChannelId: 'DADA' });
   });
 });
