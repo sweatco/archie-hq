@@ -131,7 +131,7 @@ afterEach(async () => {
 });
 
 describe('with the flag off', () => {
-  it.each([undefined, 'off', '', ' OFF '])(
+  it.each([undefined, 'false', '', ' FALSE '])(
     'mounts no route and creates no storage (%j)',
     async (flag) => {
       if (flag !== undefined) vi.stubEnv('ARCHIE_INCOMING_EVENTS', flag);
@@ -151,11 +151,11 @@ describe('with the flag off', () => {
 
 describe('with the flag on', () => {
   beforeEach(() => {
-    vi.stubEnv('ARCHIE_INCOMING_EVENTS', 'on');
+    vi.stubEnv('ARCHIE_INCOMING_EVENTS', 'true');
   });
 
   it('authenticates deliveries and records them as ignored while no consumer exists', async () => {
-    vi.stubEnv('ARCHIE_INCOMING_EVENTS', ' On ');
+    vi.stubEnv('ARCHIE_INCOMING_EVENTS', ' True ');
     const baseUrl = await boot();
     const input = await newInput();
 
@@ -277,7 +277,7 @@ describe('with the flag on', () => {
 it('refuses to boot on a flag value it does not know', () => {
   vi.stubEnv('ARCHIE_INCOMING_EVENTS', 'yes');
 
-  expect(() => mountIncomingEvents(express())).toThrow(/must be "off" or "on"/);
+  expect(() => mountIncomingEvents(express())).toThrow(/must be "true" or "false"/);
 });
 
 describe('the startup configuration check', () => {
@@ -288,10 +288,10 @@ describe('the startup configuration check', () => {
   });
 
   it('names an unknown flag value and a missing vault key', () => {
-    vi.stubEnv('ARCHIE_INCOMING_EVENTS', 'true');
-    expect(() => validateIncomingEventsConfig()).toThrow(/must be "off" or "on"/);
-
     vi.stubEnv('ARCHIE_INCOMING_EVENTS', 'on');
+    expect(() => validateIncomingEventsConfig()).toThrow(/must be "true" or "false"/);
+
+    vi.stubEnv('ARCHIE_INCOMING_EVENTS', 'true');
     vi.stubEnv('ARCHIE_SECRETS_KEY', '');
     expect(() => validateIncomingEventsConfig()).toThrow(/ARCHIE_SECRETS_KEY/);
   });

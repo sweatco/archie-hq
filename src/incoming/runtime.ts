@@ -22,10 +22,10 @@ export interface IncomingEvents {
 }
 
 export function incomingEventsEnabled(): boolean {
-  const mode = (process.env.ARCHIE_INCOMING_EVENTS ?? '').trim().toLowerCase() || 'off';
-  if (mode !== 'off' && mode !== 'on')
-    throw new Error('ARCHIE_INCOMING_EVENTS must be "off" or "on"');
-  return mode === 'on';
+  const value = (process.env.ARCHIE_INCOMING_EVENTS ?? '').trim().toLowerCase() || 'false';
+  if (value !== 'false' && value !== 'true')
+    throw new Error('ARCHIE_INCOMING_EVENTS must be "true" or "false"');
+  return value === 'true';
 }
 
 /** Configuration errors stop the boot; startup runs this before its slow steps. */

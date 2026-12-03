@@ -148,7 +148,7 @@ function stored(over: Partial<Trigger> = {}): Trigger {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.stubEnv('ARCHIE_INCOMING_EVENTS', 'on');
+  vi.stubEnv('ARCHIE_INCOMING_EVENTS', 'true');
   loadTrigger.mockResolvedValue(null);
   saveTrigger.mockResolvedValue(undefined);
   getUserInfo.mockResolvedValue({ name: 'dana', realName: 'Dana', tz: 'UTC' });
