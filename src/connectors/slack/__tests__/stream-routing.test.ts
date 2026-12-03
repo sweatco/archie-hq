@@ -189,8 +189,10 @@ describe('a stream request, with homes enabled', () => {
     expect(home.appendStreamMessage).toHaveBeenCalledWith(thread);
     expect(home.ackStreamMessage).toHaveBeenCalledWith(TS);
     expect(home.sendMessage).toHaveBeenCalledTimes(1);
+    // Naming the message is what lets the home start work for it.
     expect(home.sendMessage).toHaveBeenCalledWith(
       expect.stringContaining('<line for the message>'),
+      TS,
     );
     expect(Task.create).not.toHaveBeenCalled();
     // The 👀 is the same instant acknowledgment every addressed message gets.

@@ -123,6 +123,7 @@ import {
 } from './memory-scope.js';
 import { approvedReplyConversation } from './destination.js';
 import { recordWorkRow } from './work-index.js';
+import type { StartWorkResult } from './start-work.js';
 import { isMemoryHumanUserId, isMemoryReady } from '../memory/paths.js';
 
 // ---- Global state ----
@@ -461,6 +462,49 @@ export class Task {
     });
   }
 
+  /**
+   * Creates the work task a home hands a request to. Reach it through `startWork` (`src/tasks/start-work.ts`), which holds the guards and keeps a request to one task.
+   *
+   * The task is written runnable and complete in one step: status `in_progress`, its thread linked, the request's author and the brief on it. There is no prepared phase, because nothing outside this process would come back to start a task left in one. A start interrupted after this write is picked up by startup recovery like any running task, and its spawn carries the brief.
+   */
+  static async createStartedWork(input: {
+    home: string;
+    conversation: { id: string; name: string };
+    requestTs: string;
+    requester: { id: string; name: string };
+    brief: string;
+    title?: string;
+    shared?: Pick<SlackChannel, 'isShared' | 'warnedUsers' | 'forwardNotifiedUsers'>;
+  }): Promise<Task> {
+    const key = `slack:${input.conversation.id}:${input.requestTs}`;
+    return this.createInternal({
+      task_id: generateTaskId(),
+      status: 'in_progress',
+      default_channel: key,
+      channels: {
+        [key]: {
+          type: 'slack',
+          channel_id: input.conversation.id,
+          thread_id: input.requestTs,
+          channel_name: input.conversation.name,
+          // Nothing of the thread has been read yet. The `append` that follows takes all of it in, and if that never ran, the first reply to arrive does.
+          last_processed_ts: '0',
+          url: buildThreadUrl(input.conversation.id, input.requestTs) ?? undefined,
+          ...input.shared,
+        },
+      },
+      memory_destination: { channel_id: input.conversation.id },
+      requested_by: input.requester,
+      title: input.title,
+      started_by: {
+        home: input.home,
+        request_ts: input.requestTs,
+        requester: input.requester.id,
+        brief: input.brief,
+      },
+    });
+  }
+
   private static async createInternal(
     preparation?: Pick<
       TaskMetadata,
@@ -471,6 +515,9 @@ export class Task {
       | 'home_channel'
       | 'home'
       | 'memory_destination'
+      | 'requested_by'
+      | 'title'
+      | 'started_by'
       | 'approved_start'
       | 'triggered_by'
       | 'triggered_start'
@@ -638,8 +685,10 @@ export class Task {
    * Send a message to the task's agent (the PM).
    * Creates the agent lazily on first message, spawns it if not running.
    * Activates the task on first call (starts timeout, sets status).
+   *
+   * `streamRequestTs` is for a home, when the message is a person's stream message: it names that message, which becomes a request the home may start work for (see `openRequest`).
    */
-  async sendMessage(message: string): Promise<void> {
+  async sendMessage(message: string, streamRequestTs?: string): Promise<void> {
     // Serialize activation per taskId across all Task instances, and resolve to
     // the canonical instance *inside* the lock. If a concurrent trigger already
     // activated (registered itself in activeTasks), this routes the message onto
@@ -648,14 +697,14 @@ export class Task {
     await activationLock(this.taskId, async () => {
       const active = activeTasks.get(this.taskId);
       if (active) {
-        await active.deliver(message);
+        await active.deliver(message, streamRequestTs);
         return;
       }
       const persisted = await loadMetadata(this.taskId);
       if (persisted?.status === 'preparing')
         throw new Error('Task preparation is not ready for activation');
       if (persisted) reconcilePersistedMemoryMetadata(persisted, this.metadata);
-      await this.deliver(message);
+      await this.deliver(message, streamRequestTs);
     });
   }
 
@@ -706,10 +755,11 @@ export class Task {
    * canonical instance. Never call directly — go through `sendMessage`, which
    * holds the lock and picks the canonical instance.
    */
-  private async deliver(message: string): Promise<void> {
+  private async deliver(message: string, streamRequestTs?: string): Promise<void> {
     if (!this.isActive) {
       await this.activate();
     }
+    if (streamRequestTs) await this.openRequest(streamRequestTs);
     const wake = await this.withMigrationNotice(await this.withCapPauseNotice(message));
     const agent = await this.ensurePm();
     agent.queue.addMessage(wake);
@@ -884,6 +934,30 @@ export class Task {
     await this.save(true);
 
     return [await this.writeThreadMessage(thread, message)];
+  }
+
+  /** Hand the stream request `request` to a work task in the thread under it. Only a home can; the rules are in `src/tasks/start-work.ts`. */
+  async startWork(input: {
+    request: string;
+    brief: string;
+    title?: string;
+  }): Promise<StartWorkResult> {
+    // Lazy import: start-work builds on this module.
+    const { startWork } = await import('./start-work.js');
+    return startWork(this, input);
+  }
+
+  /**
+   * Record that the stream message `messageTs` woke this home, which is what lets the home start work for it. A home may start work only for a request in this list, so a turn that no person's message caused, such as a recovery or a nudge, cannot start any.
+   *
+   * Called from `deliver`, under the activation lock and after activation, and emptied where the home parks (`complete`, `stop`). Marking it earlier, when the message is taken in, would let a park that lands between the two wipe the mark of the very message that is about to wake the home. Flushed, so a restart in the middle of the turn leaves the request open for the recovered home.
+   */
+  private async openRequest(messageTs: string): Promise<void> {
+    const home = this.metadata.home;
+    if (!home) return;
+    const others = (home.open_ts ?? []).filter((ts) => ts !== messageTs);
+    home.open_ts = [...others, messageTs].slice(-HOME_SEEN_MAX);
+    await this.save(true);
   }
 
   /** Record the authors of `messages` as memory authors, when this task's destination may use memory at all. */
@@ -1475,6 +1549,16 @@ export class Task {
   }
 
   /**
+   * Give up a home's claim on the acknowledgment of `messageTs` without removing the reaction: the work task started for that message holds it from here, and clears it when it parks. Without this the home's own park would take the 👀 off a request that is still being worked on.
+   */
+  releaseStreamAck(messageTs: string): void {
+    const home = this.metadata.home;
+    if (home?.ack_ts !== messageTs) return;
+    home.ack_ts = undefined;
+    this.debouncedSave();
+  }
+
+  /**
    * Clear the ack indicator from whichever message currently holds it on each
    * Slack channel, and in a home's stream. Called on task stop/complete to clean up indicators.
    */
@@ -1495,6 +1579,11 @@ export class Task {
       );
       home.ack_ts = undefined;
     }
+  }
+
+  /** A home that parks or stops is no longer awake for any request: whatever wakes it next has to be a new message before it may start work. Saved by the caller. */
+  private closeRequests(): void {
+    if (this.metadata.home?.open_ts?.length) this.metadata.home.open_ts = [];
   }
 
   /**
@@ -1969,6 +2058,7 @@ export class Task {
     }
 
     this.clearAcks();
+    this.closeRequests();
     this.statusController.clear();
 
     this.metadata.status = 'stopped';
@@ -2018,6 +2108,7 @@ export class Task {
     }
 
     this.clearAcks();
+    this.closeRequests();
     this.statusController.clear();
 
     this.metadata.status = 'completed';
