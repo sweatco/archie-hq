@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+/**
+ * Work handoff: a conversation's home starts an ordinary task in the thread under the stream message that asked for the work.
+ *
+ * This is the one place where a task starts another, so the limits on that live here. Only a home may do it, only for a person's message that woke it and that it has not parked on since, and once per message. What it creates is an ordinary task: it answers in its thread, asks for its own approvals there, parks and is reopened by replies as any task is. It cannot start work in turn, because it is not a home.
+ */
+import { AGENT_PROMPTS } from '../agents/prompts.js';
+import { addReaction, fetchSlackThread, isExternalUser } from '../connectors/slack/client.js';
+import { createKeyedLock } from '../system/keyed-lock.js';
+import { logger } from '../system/logger.js';
+import { activeTasks } from './active-tasks.js';
+import { findTaskByThread, loadMetadata } from './persistence.js';
+import { Task } from './task.js';
+import { cleanTitle } from './title-generator.js';
+
+export type StartWorkRefusal =
+  /** The caller is not a home. */
+  | 'not_a_home'
+  /** The message is not one the home was ever handed. */
+  | 'unknown_request'
+  /** The message reached the home in an earlier turn; the home has parked since. */
+  | 'request_closed'
+  /** Slack did not return the message. */
+  | 'request_unreadable'
+  /** The message was written by a bot, an app or someone outside the workspace. */
+  | 'not_a_person';
+
+export type StartWorkResult =
+  | { outcome: 'started'; taskId: string }
+  /** This home already started work for this message. Nothing new was created. */
+  | { outcome: 'already_started'; taskId: string }
+  /** Another task owns the thread under the message, usually because someone replied in it first. */
+  | { outcome: 'thread_taken'; taskId: string }
+  | { outcome: 'refused'; reason: StartWorkRefusal };
+
+/** One start at a time per request message, so two calls for the same message cannot each find no task and each create one. */
+const startLock = createKeyedLock();
+
+/** The Slack timestamp in a message id as the PM writes it: `msg:1716998400.123456` or the bare timestamp. */
+function requestTsOf(messageId: string): string {
+  return messageId.trim().replace(/^msg:/, '');
+}
+
+function refused(reason: StartWorkRefusal): StartWorkResult {
+  return { outcome: 'refused', reason };
+}
+
+async function reportExisting(
+  home: Task,
+  taskId: string,
+  requestTs: string,
+): Promise<StartWorkResult> {
+  // A live task's metadata is ahead of its debounced copy on disk.
+  const metadata = activeTasks.get(taskId)?.metadata ?? (await loadMetadata(taskId));
+  const startedHere =
+    metadata?.started_by?.home === home.taskId && metadata.started_by.request_ts === requestTs;
+  return { outcome: startedHere ? 'already_started' : 'thread_taken', taskId };
+}
+
+/**
+ * Start the work task for the stream message `request` on behalf of `home`, or say why not. `request` is the message's id as the PM was shown it.
+ *
+ * The request must be open on the home: a stream message that woke it since it last parked. That one check carries three of the rules. The message is top-level in the home's own conversation and was addressed to Archie, because only such messages reach a home. A turn that no message caused has no open request, so it can start nothing. And a home can start at most one task per message a person sent it, which bounds what a confused or misled home can do.
+ *
+ * The author is read from Slack rather than taken from the caller: a bot can address Archie too, and work starts only for a person from the workspace.
+ */
+export async function startWork(
+  home: Task,
+  input: { request: string; brief: string; title?: string },
+): Promise<StartWorkResult> {
+  const state = home.metadata.home;
+  const conversation = home.metadata.home_channel;
+  if (!state || !conversation) return refused('not_a_home');
+
+  const requestTs = requestTsOf(input.request);
+  if (!state.open_ts?.includes(requestTs)) {
+    return refused(state.seen_ts.includes(requestTs) ? 'request_closed' : 'unknown_request');
+  }
+
+  return startLock(`${conversation.channel_id}:${requestTs}`, async () => {
+    const existing = await findTaskByThread(requestTs);
+    if (existing) return reportExisting(home, existing, requestTs);
+
+    const thread = await fetchSlackThread(conversation.channel_id, requestTs, requestTs);
+    const request = thread.messages.find((message) => message.ts === requestTs);
+    if (!request) return refused('request_unreadable');
+    if (request.user.isBot || request.user.isAppUser || isExternalUser(request.user)) {
+      return refused('not_a_person');
+    }
+
+    const task = await Task.createStartedWork({
+      home: home.taskId,
+      conversation: thread.channel,
+      requestTs,
+      requester: { id: request.user.id, name: request.user.realName },
+      brief: input.brief,
+      title: (input.title && cleanTitle(input.title)) || undefined,
+      // Whoever the home already warned in this conversation is not warned again in the thread.
+      shared: {
+        isShared: thread.shared,
+        warnedUsers: state.warnedUsers,
+        forwardNotifiedUsers: state.forwardNotifiedUsers,
+      },
+    });
+    logger.system(`Home ${home.taskId} started ${task.taskId} for stream message ${requestTs}`);
+
+    // The acknowledgment passes to the work task, which clears it when it parks. It is added again because the home's 👀 may have moved on to a later stream message.
+    home.releaseStreamAck(requestTs);
+    addReaction(conversation.channel_id, requestTs, 'eyes').catch((error: unknown) =>
+      logger.warn('Slack', 'Could not acknowledge message', error),
+    );
+    const channelKey = `slack:${conversation.channel_id}:${requestTs}`;
+    task.ackMessage(channelKey, requestTs);
+
+    // Taking the thread in must not be what stops the work from starting: the task is on disk and runnable, and its prompt tells it to read the thread when no message came with the wake.
+    const latestTs = thread.messages[thread.messages.length - 1]?.ts ?? requestTs;
+    const entries = await task
+      .append({ ...thread, currentMessageTs: latestTs })
+      .then((appended) => appended.entries)
+      .catch((error: unknown) => {
+        logger.warn('start-work', `Could not take in the request for ${task.taskId}`, error);
+        return [];
+      });
+    if (task.metadata.title && conversation.channel_id.startsWith('D')) {
+      await task.sendSlackTitle(conversation.channel_id, requestTs);
+    }
+    await task.sendMessage(AGENT_PROMPTS.startedWork(input.brief, entries));
+    return { outcome: 'started', taskId: task.taskId };
+  });
+}
