@@ -1,0 +1,260 @@
+/**
+ * `/mcp` over a real Express app and a real MCP client: who gets through, what the two tools
+ * answer, and that a refusal starts no task.
+ */
+
+import { createRequire } from 'module';
+import type { Server } from 'http';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+
+const require = createRequire(import.meta.url);
+
+vi.mock('../../../system/logger.js', () => ({
+  logger: { system: vi.fn(), error: vi.fn(), warn: vi.fn(), plain: vi.fn() },
+}));
+vi.mock('../access-assertion.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../access-assertion.js')>()),
+  verifyAccessAssertion: vi.fn(),
+}));
+vi.mock('../caller.js', () => ({ resolveCaller: vi.fn() }));
+vi.mock('../ask.js', () => ({ startAsk: vi.fn() }));
+vi.mock('../result.js', () => ({
+  ASK_WAIT_MS: 45_000,
+  callerOwnsTask: vi.fn(),
+  readResult: vi.fn(),
+  waitForResult: vi.fn(),
+}));
+
+import { mountMcpRoutes } from '../routes.js';
+import { verifyAccessAssertion } from '../access-assertion.js';
+import { resolveCaller, type Caller } from '../caller.js';
+import { startAsk } from '../ask.js';
+import { callerOwnsTask, readResult, waitForResult, type AskResult } from '../result.js';
+
+const express = require('express') as typeof import('express');
+
+const ASSERTION = 'signed.access.assertion';
+const CALLER: Caller = {
+  slackUserId: 'U07ALICE01',
+  displayName: 'Alice',
+  dmChannelId: 'D07ALICE01',
+};
+const RESULT: AskResult = {
+  task_id: 'task-20261203-1200-abc123',
+  state: 'idle',
+  replies: ['Billing moved to the new provider on Monday.'],
+  thread_url: 'https://example.slack.com/archives/D07ALICE01/p1764763200000100',
+};
+const INITIALIZE = {
+  jsonrpc: '2.0',
+  id: 1,
+  method: 'initialize',
+  params: {
+    protocolVersion: '2025-06-18',
+    capabilities: {},
+    clientInfo: { name: 'test', version: '1.0.0' },
+  },
+};
+
+let server: Server | undefined;
+let baseUrl: string;
+
+async function startServer(): Promise<void> {
+  const app = express();
+  mountMcpRoutes(app);
+  const listening = await new Promise<Server>((resolve) => {
+    const started = app.listen(0, () => resolve(started));
+  });
+  server = listening;
+  const address = listening.address();
+  baseUrl = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+}
+
+function postInitialize(headers: Record<string, string> = {}): Promise<globalThis.Response> {
+  return fetch(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      ...headers,
+    },
+    body: JSON.stringify(INITIALIZE),
+  });
+}
+
+async function connectClient(): Promise<Client> {
+  const client = new Client({ name: 'test', version: '1.0.0' });
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: { headers: { 'Cf-Access-Jwt-Assertion': ASSERTION } },
+    }),
+  );
+  return client;
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.stubEnv('ARCHIE_MCP_ACCESS_ISSUER', 'https://archie.cloudflareaccess.com');
+  vi.stubEnv('ARCHIE_MCP_ACCESS_AUDIENCE', 'archie-mcp-aud');
+  vi.mocked(verifyAccessAssertion).mockResolvedValue({ email: 'alice@example.com' });
+  vi.mocked(resolveCaller).mockResolvedValue(CALLER);
+  vi.mocked(startAsk).mockResolvedValue({ taskId: RESULT.task_id });
+  vi.mocked(waitForResult).mockResolvedValue(RESULT);
+  vi.mocked(readResult).mockResolvedValue(RESULT);
+});
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  const running = server;
+  server = undefined;
+  if (!running) return;
+  running.closeAllConnections();
+  await new Promise<void>((resolve) => running.close(() => resolve()));
+});
+
+function expectNothingStarted(): void {
+  expect(startAsk).not.toHaveBeenCalled();
+  expect(waitForResult).not.toHaveBeenCalled();
+  expect(readResult).not.toHaveBeenCalled();
+}
+
+describe('mounting', () => {
+  it('does not mount /mcp without both Access settings', async () => {
+    vi.stubEnv('ARCHIE_MCP_ACCESS_AUDIENCE', '');
+    await startServer();
+
+    const res = await postInitialize({ 'Cf-Access-Jwt-Assertion': ASSERTION });
+
+    expect(res.status).toBe(404);
+    expect(verifyAccessAssertion).not.toHaveBeenCalled();
+  });
+
+  it('answers 405 to other methods', async () => {
+    await startServer();
+
+    const res = await fetch(`${baseUrl}/mcp`, {
+      headers: { 'Cf-Access-Jwt-Assertion': ASSERTION },
+    });
+
+    expect(res.status).toBe(405);
+    expect(verifyAccessAssertion).not.toHaveBeenCalled();
+  });
+});
+
+describe('authentication', () => {
+  beforeEach(startServer);
+
+  it('refuses a request without an assertion with 401', async () => {
+    const res = await postInitialize();
+
+    expect(res.status).toBe(401);
+    expect(verifyAccessAssertion).not.toHaveBeenCalled();
+    expect(resolveCaller).not.toHaveBeenCalled();
+    expectNothingStarted();
+  });
+
+  it('refuses an assertion that does not verify with 401', async () => {
+    vi.mocked(verifyAccessAssertion).mockRejectedValue(new Error('signature verification failed'));
+
+    const res = await postInitialize({ 'Cf-Access-Jwt-Assertion': ASSERTION });
+
+    expect(res.status).toBe(401);
+    expect(verifyAccessAssertion).toHaveBeenCalledWith(ASSERTION, {
+      issuer: 'https://archie.cloudflareaccess.com',
+      audience: 'archie-mcp-aud',
+    });
+    expect(resolveCaller).not.toHaveBeenCalled();
+    expectNothingStarted();
+  });
+
+  it('refuses a caller who is not a full member with 403', async () => {
+    vi.mocked(resolveCaller).mockResolvedValue(null);
+
+    const res = await postInitialize({ 'Cf-Access-Jwt-Assertion': ASSERTION });
+
+    expect(res.status).toBe(403);
+    expect(resolveCaller).toHaveBeenCalledWith('alice@example.com');
+    expectNothingStarted();
+  });
+
+  it('answers 500 when the caller cannot be resolved', async () => {
+    vi.mocked(resolveCaller).mockRejectedValue(new Error('cannot_dm_bot'));
+
+    const res = await postInitialize({ 'Cf-Access-Jwt-Assertion': ASSERTION });
+
+    expect(res.status).toBe(500);
+    expectNothingStarted();
+  });
+});
+
+describe('tools', () => {
+  let client: Client;
+
+  beforeEach(async () => {
+    await startServer();
+    client = await connectClient();
+  });
+
+  afterEach(async () => {
+    await client.close();
+  });
+
+  it('offers exactly ask and status', async () => {
+    const { tools } = await client.listTools();
+
+    expect(tools.map((tool) => tool.name).sort()).toEqual(['ask', 'status']);
+  });
+
+  it('ask reports a request it could not start as a tool error', async () => {
+    vi.mocked(startAsk).mockRejectedValue(new Error('channel_not_found'));
+
+    const result = await client.callTool({ name: 'ask', arguments: { message: 'Hello' } });
+
+    expect(result.isError).toBe(true);
+    expect(waitForResult).not.toHaveBeenCalled();
+  });
+
+  it('ask starts a task as the verified caller and returns its result', async () => {
+    const result = await client.callTool({
+      name: 'ask',
+      arguments: { message: 'What changed in billing?' },
+    });
+
+    expect(startAsk).toHaveBeenCalledExactlyOnceWith(CALLER, 'What changed in billing?');
+    expect(waitForResult).toHaveBeenCalledWith(RESULT.task_id);
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toEqual(RESULT);
+  });
+
+  it('status returns the result of a task in the caller DM', async () => {
+    vi.mocked(callerOwnsTask).mockResolvedValue(true);
+
+    const result = await client.callTool({
+      name: 'status',
+      arguments: { task_id: RESULT.task_id },
+    });
+
+    expect(callerOwnsTask).toHaveBeenCalledWith(CALLER, RESULT.task_id);
+    expect(result.structuredContent).toEqual(RESULT);
+  });
+
+  it('status gives the same refusal for an unknown task and another member task', async () => {
+    vi.mocked(callerOwnsTask).mockResolvedValue(false);
+
+    const unknown = await client.callTool({
+      name: 'status',
+      arguments: { task_id: 'task-20261203-1200-zzz999' },
+    });
+    const someoneElses = await client.callTool({
+      name: 'status',
+      arguments: { task_id: 'task-20261203-1100-bob001' },
+    });
+
+    expect(unknown.isError).toBe(true);
+    expect(someoneElses).toEqual(unknown);
+    expect(readResult).not.toHaveBeenCalled();
+    expect(startAsk).not.toHaveBeenCalled();
+  });
+});

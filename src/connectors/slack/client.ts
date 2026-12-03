@@ -1818,10 +1818,7 @@ export async function fetchExploreThread(
   return { channel: channelInfo, messages: await resolveAuthorsAndMap(raw) };
 }
 
-/**
- * Get user info
- */
-export async function getUserInfo(userId: string): Promise<{
+interface SlackUserDetails {
   name: string;
   realName: string;
   email?: string;
@@ -1831,29 +1828,66 @@ export async function getUserInfo(userId: string): Promise<{
   isUltraRestricted?: boolean;
   isBot?: boolean;
   isAppUser?: boolean;
-}> {
+}
+
+interface RawSlackUser {
+  id?: string;
+  name?: string;
+  real_name?: string;
+  profile?: {
+    real_name?: string;
+    display_name?: string;
+    real_name_normalized?: string;
+    email?: string;
+  };
+  tz?: string;
+  team_id?: string;
+  is_restricted?: boolean;
+  is_ultra_restricted?: boolean;
+  is_bot?: boolean;
+  is_app_user?: boolean;
+}
+
+/**
+ * Get user info
+ */
+export async function getUserInfo(userId: string): Promise<SlackUserDetails> {
   const client = getSlackClient();
 
   const result = await client.users.info({ user: userId });
-  const user = result.user as
-    | {
-        name?: string;
-        real_name?: string;
-        profile?: {
-          real_name?: string;
-          display_name?: string;
-          real_name_normalized?: string;
-          email?: string;
-        };
-        tz?: string;
-        team_id?: string;
-        is_restricted?: boolean;
-        is_ultra_restricted?: boolean;
-        is_bot?: boolean;
-        is_app_user?: boolean;
-      }
-    | undefined;
+  return toSlackUserDetails(result.user as RawSlackUser | undefined, userId);
+}
 
+/**
+ * Find a workspace member by email (requires `users:read.email`). Resolves null
+ * when Slack knows no user with that address; other API failures propagate.
+ */
+export async function lookupUserByEmail(
+  email: string,
+): Promise<(SlackUserDetails & { id: string }) | null> {
+  const client = getSlackClient();
+  let result;
+  try {
+    result = await client.users.lookupByEmail({ email });
+  } catch (error) {
+    if (slackErrorCode(error) === 'users_not_found') return null;
+    throw error;
+  }
+  const user = result.user as RawSlackUser | undefined;
+  if (!user?.id) return null;
+  return { id: user.id, ...toSlackUserDetails(user, user.id) };
+}
+
+/** Open (or reuse) the bot's 1:1 DM with a user and return its channel ID. */
+export async function openDirectMessage(userId: string): Promise<string> {
+  const client = getSlackClient();
+  const result = await client.conversations.open({ users: userId });
+  const channelId = result.channel?.id;
+  if (!channelId) throw new Error(`Slack returned no DM channel for ${userId}`);
+  return channelId;
+}
+
+function toSlackUserDetails(user: RawSlackUser | undefined, userId: string): SlackUserDetails {
   // External users (Slack Connect) often only populate the name under profile.*
   // — fall through several fields before giving up to the user ID.
   const realName =
