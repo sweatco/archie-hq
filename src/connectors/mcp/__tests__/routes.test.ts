@@ -27,7 +27,7 @@ vi.mock('../result.js', () => ({
   waitForResult: vi.fn(),
 }));
 
-import { mountMcpRoutes } from '../routes.js';
+import { MCP_REQUESTS_PER_MINUTE, mountMcpRoutes } from '../routes.js';
 import { verifyAccessAssertion } from '../access-assertion.js';
 import { resolveCaller, type Caller } from '../caller.js';
 import { startAsk } from '../ask.js';
@@ -185,6 +185,27 @@ describe('authentication', () => {
     const res = await postInitialize({ 'Cf-Access-Jwt-Assertion': ASSERTION });
 
     expect(res.status).toBe(500);
+    expectNothingStarted();
+  });
+
+  it('answers 429 once the per-minute limit is used, before checking the assertion', async () => {
+    const BATCH = 50;
+    for (let sent = 0; sent < MCP_REQUESTS_PER_MINUTE; sent += BATCH) {
+      const batch = Array.from({ length: Math.min(BATCH, MCP_REQUESTS_PER_MINUTE - sent) }, () =>
+        postInitialize(),
+      );
+      await Promise.all(batch);
+    }
+
+    const res = await postInitialize({ 'Cf-Access-Jwt-Assertion': ASSERTION });
+
+    expect(res.status).toBe(429);
+    expect(await res.json()).toEqual({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: 'Too many requests' },
+      id: null,
+    });
+    expect(verifyAccessAssertion).not.toHaveBeenCalled();
     expectNothingStarted();
   });
 });

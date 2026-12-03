@@ -11,6 +11,7 @@ const express = require('express') as typeof import('express');
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { logger } from '../../system/logger.js';
 import { readAccessConfig, verifyAccessAssertion, type AccessConfig } from './access-assertion.js';
@@ -25,6 +26,9 @@ import {
 } from './result.js';
 
 const ACCESS_ASSERTION_HEADER = 'Cf-Access-Jwt-Assertion';
+
+// Counted per connecting address: behind a proxy that is every caller, so sized for the workspace.
+export const MCP_REQUESTS_PER_MINUTE = 300;
 
 const REPLY_STATES = `The result has \`state\`:
 - \`idle\`: Archie's turn has ended; \`replies\` holds what Archie said.
@@ -147,7 +151,15 @@ export function mountMcpRoutes(app: Application): void {
   const config = readAccessConfig();
   if (!config) return;
 
-  app.post('/mcp', express.json({ limit: '1mb' }), async (req: Request, res: Response) => {
+  const limiter = rateLimit({
+    windowMs: 60_000,
+    limit: MCP_REQUESTS_PER_MINUTE,
+    handler: (_req, res) => sendRpcError(res, 429, 'Too many requests'),
+    // `trust proxy` is off, so the library would log an error on the first proxied request.
+    validate: { xForwardedForHeader: false },
+  });
+
+  app.post('/mcp', limiter, express.json({ limit: '1mb' }), async (req: Request, res: Response) => {
     try {
       await handleMcpRequest(req, res, config);
     } catch (error) {
