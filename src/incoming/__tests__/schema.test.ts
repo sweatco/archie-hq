@@ -148,6 +148,19 @@ it('opens a version 1 inbox as the current version with its rows intact', () => 
   db.close();
 });
 
+it('keeps the type of a version 1 input and lets it take the key in its URL from then on', () => {
+  prepare(VERSION_1);
+  const store = new IncomingStore(path);
+
+  expect(store.input('inp-1')?.auth).toBe('bearer');
+  expect(store.setInputAuth('inp-1', 'url')).toMatchObject({ auth: 'url', revision: 2 });
+  store.close();
+
+  const reopened = new IncomingStore(path);
+  expect(reopened.input('inp-1')?.auth).toBe('url');
+  reopened.close();
+});
+
 it('refuses a database written by a newer binary and leaves it untouched', () => {
   prepare(`PRAGMA user_version=${SCHEMA_VERSION + 1}`);
 

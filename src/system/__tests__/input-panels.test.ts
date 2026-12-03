@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from 'vitest';
+import { senderKey } from '../../incoming/authenticate.js';
 import type { ConnectionStatus } from '../../incoming/inputs.js';
-import type { Input } from '../../incoming/types.js';
+import type { Input, InputAuth } from '../../incoming/types.js';
 import { expectDefined } from '../../test-support/assertions.js';
 import type { Trigger } from '../../types/trigger.js';
 import type { InputListing } from '../input-inventory.js';
@@ -49,13 +50,65 @@ describe('the button under an approved routine', () => {
 });
 
 describe('the Settings window', () => {
-  it('shows the callback URL and the kind of key, and keeps the key masked', () => {
+  const token = senderKey('url', KEY);
+
+  it('shows a signed input its callback URL and a masked signing secret', () => {
     const shown = text(settingsView({ input: INPUT, callback: CALLBACK, status: QUIET }));
 
-    expect(shown).toContain(CALLBACK.url);
-    expect(shown).toContain('*Key* · Standard Webhooks');
+    expect(shown).toContain(`\`${CALLBACK.url}\``);
+    expect(shown).toMatch(/\*Signing secret\*\\n`•+`/);
     expect(shown).toContain('input_show_key');
     expect(shown).not.toContain(KEY);
+  });
+
+  it('masks the key inside the URL of a URL-only input until the owner asks', () => {
+    const shown = text(
+      settingsView({ input: { ...INPUT, auth: 'url' }, callback: CALLBACK, status: QUIET }),
+    );
+
+    expect(shown).toMatch(new RegExp(`\`${CALLBACK.url}/•+\``));
+    expect(shown).toContain('Show URL');
+    expect(shown).toContain('Anyone who has this URL can send events.');
+    expect(shown).not.toContain(token);
+  });
+
+  it.each<[InputAuth, string, string]>([
+    ['standard_webhooks', 'Signed Webhook', `*Signing secret*\\n\`${KEY}\``],
+    ['bearer', 'URL & Header', `*Header*\\n\`Authorization: Bearer ${token}\``],
+    ['url', 'URL', `\`${CALLBACK.url}/${token}\``],
+  ])('shows a %s input its key the way its sender presents it', (auth, label, value) => {
+    const view = settingsView({
+      input: { ...INPUT, auth },
+      callback: CALLBACK,
+      status: QUIET,
+      key: KEY,
+    });
+
+    expect(text(view)).toContain(value);
+    expect(view.blocks[1]).toMatchObject({
+      block_id: INPUT.id,
+      elements: [
+        {
+          action_id: 'input_choose_connection',
+          initial_option: { text: { text: label }, value: auth },
+        },
+      ],
+    });
+  });
+
+  it('offers the three ways to connect and asks before changing', () => {
+    const [, menu] = settingsView({ input: INPUT, callback: CALLBACK, status: QUIET }).blocks;
+
+    expect(menu).toMatchObject({
+      type: 'actions',
+      elements: [
+        {
+          type: 'static_select',
+          options: [{ value: 'standard_webhooks' }, { value: 'bearer' }, { value: 'url' }],
+          confirm: { title: { text: 'Change how the sender connects?' } },
+        },
+      ],
+    });
   });
 
   it('shows the key once the owner asked for it, and offers no second reveal', () => {
@@ -72,14 +125,6 @@ describe('the Settings window', () => {
     expect(text(view.blocks.filter((block) => block.type === 'actions'))).not.toContain(KEY);
   });
 
-  it('names a bearer key as a token', () => {
-    const shown = text(
-      settingsView({ input: { ...INPUT, auth: 'bearer' }, callback: CALLBACK, status: QUIET }),
-    );
-
-    expect(shown).toContain('*Key* · Bearer token');
-  });
-
   it('gives the path when the deployment has no public URL configured', () => {
     const shown = text(
       settingsView({
@@ -93,7 +138,7 @@ describe('the Settings window', () => {
   });
 
   it.each<[string, ConnectionStatus, RegExp]>([
-    ['nothing yet', QUIET, /\*Deliveries\*\\nNone received yet"/],
+    ['nothing yet', QUIET, /"No deliveries yet"/],
     [
       'an accepted delivery',
       {
@@ -143,11 +188,12 @@ describe('the Settings window', () => {
     expect(text(settingsView({ input: INPUT, callback: CALLBACK, status }))).toMatch(expected);
   });
 
-  it('holds the name, the callback URL, the key, the deliveries and Delete, and nothing else', () => {
+  it('holds the name, the menu, what the sender needs, the deliveries and Delete, and nothing else', () => {
     const view = settingsView({ input: INPUT, callback: CALLBACK, status: QUIET });
 
     expect(view.blocks.map((block) => block.type)).toEqual([
       'section',
+      'actions',
       'section',
       'section',
       'section',

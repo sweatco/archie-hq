@@ -2,6 +2,7 @@
 import { statSync } from 'node:fs';
 import { reservedTaskId, startedUnrecorded } from '../system/routine-handoff.js';
 import type { Trigger } from '../types/trigger.js';
+import { senderKey } from './authenticate.js';
 import {
   createInput,
   deleteInput,
@@ -10,8 +11,10 @@ import {
   rotateKey,
   type InputServices,
 } from './inputs.js';
-import { inputCallback } from './receiver.js';
+import { inputCallback, keyedCallback } from './receiver.js';
 import {
+  INPUT_AUTH_WORD,
+  inputAuthSchema,
   inputFilterSchema,
   type Input,
   type InputActor,
@@ -32,7 +35,7 @@ const OPERATOR: InputActor = { kind: 'operator' };
 export const USAGE = `archie incoming — manage inputs that receive webhooks
 
 Usage:
-  npm run incoming -- create [--auth signed|bearer] [--filter '<json>']
+  npm run incoming -- create [--auth signed|bearer|url] [--filter '<json>']
   npm run incoming -- list
   npm run incoming -- pause <input-id>
   npm run incoming -- resume <input-id>
@@ -43,6 +46,7 @@ Usage:
   npm run incoming -- history [<input-id>]
 
   --auth    signed (default): Standard Webhooks signature. bearer: Authorization header.
+            url: the key in the callback URL, for a sender that takes only a URL.
   --filter  JSON list of conditions an event must meet, for example
             '[{"pointer":"/type","op":"equals","value":"meeting.ended"}]'
   link      Lets a trigger with a condition for the input receive its events. An input takes one.
@@ -57,10 +61,9 @@ Environment:
   ARCHIE_INCOMING_EVENTS   on, or the daemon does not mount the route
 `;
 
-const AUTH_BY_FLAG = new Map<string, InputAuth>([
-  ['signed', 'standard_webhooks'],
-  ['bearer', 'bearer'],
-]);
+const AUTH_BY_FLAG = new Map<string, InputAuth>(
+  inputAuthSchema.options.map((auth) => [INPUT_AUTH_WORD[auth], auth]),
+);
 const COMMANDS: readonly string[] = [
   'create',
   'list',
@@ -132,25 +135,40 @@ async function create(
 ): Promise<void> {
   const flags = parseFlags(args, ['--auth', '--filter']);
   const auth = AUTH_BY_FLAG.get(flags['--auth'] ?? 'signed');
-  if (!auth) throw new Error('--auth must be signed or bearer');
+  if (!auth) throw new Error('--auth must be signed, bearer or url');
   const { input, secret } = await createInput(services, {
     auth,
     filter: parseFilter(flags['--filter']),
   });
 
-  const callback = inputCallback(input.id);
   print(`Created input ${input.id}`);
-  print(
-    'url' in callback
-      ? `Callback URL:  ${callback.url}`
-      : `Callback path: ${callback.path}  (set ARCHIE_PUBLIC_URL to print the full URL)`,
-  );
-  print(
-    auth === 'bearer'
-      ? 'Send:          Authorization: Bearer <secret>, and Idempotency-Key to make retries safe'
-      : 'Send:          Standard Webhooks headers webhook-id, webhook-timestamp, webhook-signature',
-  );
-  print(`Secret:        ${secret}`);
+  if (auth !== 'url') {
+    print(callbackLine(input.id));
+    print(
+      auth === 'bearer'
+        ? 'Send:          Authorization: Bearer <secret>, and Idempotency-Key to make retries safe'
+        : 'Send:          Standard Webhooks headers webhook-id, webhook-timestamp, webhook-signature',
+    );
+  }
+  printKey(input, secret, print);
+}
+
+function callbackLine(inputId: string, token?: string): string {
+  const callback = inputCallback(inputId);
+  const keyed = (address: string) => (token ? keyedCallback(address, token) : address);
+  return 'url' in callback
+    ? `Callback URL:  ${keyed(callback.url)}`
+    : `Callback path: ${keyed(callback.path)}  (set ARCHIE_PUBLIC_URL to print the full URL)`;
+}
+
+function printKey(input: Input, secret: string, print: (line: string) => void): void {
+  const key = senderKey(input.auth, secret);
+  if (input.auth === 'url') {
+    print(callbackLine(input.id, key));
+    print('The URL holds the key and is shown this once. Store it with the sender now.');
+    return;
+  }
+  print(`Secret:        ${key}`);
   print('The secret is shown this once. Store it with the sender now.');
 }
 
@@ -164,8 +182,7 @@ async function rotate(
   const rotation = await rotateKey(services, OPERATOR, liveInput(services, id).id);
   if (!rotation) throw new Error(`Input ${id} was deleted`);
   print(`Rotated the key of input ${id}. The old key no longer works.`);
-  print(`Secret:        ${rotation.secret}`);
-  print('The secret is shown this once. Store it with the sender now.');
+  printKey(rotation.input, rotation.secret, print);
   if (rotation.leftBehind.length > 0)
     print(
       `An old secret file could not be removed and is unused: ${rotation.leftBehind.join(', ')}`,
@@ -198,7 +215,7 @@ async function list(services: OperatorServices, print: (line: string) => void): 
       formatRow([
         input.id,
         input.state,
-        input.auth === 'bearer' ? 'bearer' : 'signed',
+        INPUT_AUTH_WORD[input.auth],
         new Date(createdAt).toISOString().slice(0, 10),
         String(receipts),
         String(ignored),

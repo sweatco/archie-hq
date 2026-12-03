@@ -11,7 +11,7 @@
  * trigger-store.ts) and indexed in-memory by the trigger scheduler.
  */
 
-import type { InputAuth, PointerCheck } from '../incoming/types.js';
+import type { PointerCheck } from '../incoming/types.js';
 
 export type TriggerStatus = 'pending' | 'enabled' | 'paused';
 
@@ -54,7 +54,6 @@ export type TriggerCondition =
   | {
       type: 'new_input_event';
       purpose: string;
-      auth: InputAuth;
       filter?: PointerCheck[];
     };
 

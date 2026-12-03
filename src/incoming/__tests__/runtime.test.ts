@@ -256,12 +256,14 @@ describe('with the flag on', () => {
     const baseUrl = await boot();
 
     expect(events).toBeNull();
-    const response = await fetch(`${baseUrl}/webhooks/incoming/inp-any`, {
-      method: 'POST',
-      headers: { connection: 'close' },
-    });
-    expect(response.status).toBe(503);
-    expect(await response.json()).toEqual({ error: 'unavailable' });
+    for (const callback of ['inp-any', 'inp-any/its-key']) {
+      const response = await fetch(`${baseUrl}/webhooks/incoming/${callback}`, {
+        method: 'POST',
+        headers: { connection: 'close' },
+      });
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ error: 'unavailable' });
+    }
     expect(logger.error).toHaveBeenCalledTimes(1);
   });
 

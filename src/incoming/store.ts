@@ -6,6 +6,7 @@ import { logger } from '../system/logger.js';
 import { initializeSchema } from './schema.js';
 import { inTransaction } from './sqlite.js';
 import {
+  inputAuthSchema,
   inputFilterSchema,
   type ConsumerMatch,
   type Handoff,
@@ -13,6 +14,7 @@ import {
   type IgnoredReason,
   type InboxEndReason,
   type Input,
+  type InputAuth,
   type InputState,
   type Receipt,
 } from './types.js';
@@ -92,7 +94,7 @@ export interface ClaimedHandoff {
 const inputRowSchema = z.object({
   id: z.string(),
   state: z.enum(['enabled', 'paused', 'deleted']),
-  auth: z.enum(['standard_webhooks', 'bearer']),
+  auth: inputAuthSchema,
   secret_refs: z.string(),
   filter: z.string(),
   routines: z.string(),
@@ -260,6 +262,16 @@ export class IncomingStore {
         id,
       ) > 0
     );
+  }
+
+  setInputAuth(id: string, auth: InputAuth): Input | null {
+    return inTransaction(this.db, () => {
+      const input = this.input(id);
+      if (!input || input.auth === auth || input.state === 'deleted') return input;
+      const revision = input.revision + 1;
+      this.run('UPDATE inputs SET auth=?,revision=? WHERE id=?', auth, revision, id);
+      return { ...input, auth, revision };
+    });
   }
 
   /** Points the input at one new key and returns the references it held. A deleted input keeps its keys. */

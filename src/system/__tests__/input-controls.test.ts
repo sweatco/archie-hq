@@ -36,6 +36,7 @@ vi.mock('../../connectors/slack/client.js', async (importOriginal) => {
 });
 
 import { setInputServices } from '../../incoming/access.js';
+import { senderKey } from '../../incoming/authenticate.js';
 import { createInput, deleteInput } from '../../incoming/inputs.js';
 import { noteRefusedDelivery } from '../../incoming/refusals.js';
 import { vaultInputSecrets, type InputSecrets } from '../../incoming/secrets.js';
@@ -79,18 +80,16 @@ function clickCard(
 
 const panel = () => inputsPanelBlocks([{ input, routines: [], latest: null }]);
 
-/** A click on a button inside the Settings window. */
-function clickWindow(
-  actionId: string,
-  value: string,
+function actInWindow(
+  action: { action_id: string; [field: string]: unknown },
   userId: string,
   metadata: object = { from: PANEL },
 ): Promise<void> {
-  const handler = actions.get(actionId);
-  if (!handler) throw new Error(`${actionId} was never registered`);
+  const handler = actions.get(action.action_id);
+  if (!handler) throw new Error(`${action.action_id} was never registered`);
   return handler({
     ack: vi.fn().mockResolvedValue(undefined),
-    action: { action_id: actionId, value },
+    action,
     body: {
       user: { id: userId },
       trigger_id: 'trigger-2',
@@ -98,6 +97,20 @@ function clickWindow(
     },
   });
 }
+
+/** A click on a button inside the Settings window. */
+const clickWindow = (actionId: string, value: string, userId: string, metadata?: object) =>
+  actInWindow({ action_id: actionId, value }, userId, metadata);
+
+const chooseConnection = (option: string, userId: string) =>
+  actInWindow(
+    {
+      action_id: 'input_choose_connection',
+      block_id: input.id,
+      selected_option: { value: option },
+    },
+    userId,
+  );
 
 const shown = (call: unknown) => JSON.stringify(call);
 
@@ -247,6 +260,49 @@ describe('Show key', () => {
 
     expect(shown(vi.mocked(logger.system).mock.calls)).not.toContain(secret);
     expect(shown(vi.mocked(logger.system).mock.calls)).toContain('showed its key to its owner');
+  });
+});
+
+describe('the connect menu', () => {
+  it('changes how the sender connects and shows what the new way needs, masked', async () => {
+    await chooseConnection('url', 'U0DANA');
+
+    expect(store.input(input.id)).toMatchObject({ auth: 'url', revision: input.revision + 1 });
+    const [updated] = slack.update.mock.calls[0] as [{ view: { private_metadata: string } }];
+    expect(shown(updated.view)).toContain('Show URL');
+    expect(shown(updated.view)).not.toContain(senderKey('url', secret));
+    expect(JSON.parse(updated.view.private_metadata)).toEqual({ from: PANEL });
+    expect(shown(vi.mocked(logger.system).mock.calls)).toContain('was set to url by its owner');
+  });
+
+  it('shows the key the new way once the owner asks', async () => {
+    await chooseConnection('url', 'U0DANA');
+
+    await clickWindow('input_show_key', input.id, 'U0DANA');
+
+    expect(shown(slack.update.mock.calls[1])).toContain(
+      `https://archie.example.test/webhooks/incoming/${input.id}/${senderKey('url', secret)}`,
+    );
+  });
+
+  it('suggests a rotation after leaving a URL that held the key', async () => {
+    await chooseConnection('url', 'U0DANA');
+
+    await chooseConnection('bearer', 'U0DANA');
+
+    expect(store.input(input.id)?.auth).toBe('bearer');
+    expect(shown(slack.update.mock.calls[0])).not.toContain('Rotate the key if');
+    expect(shown(slack.update.mock.calls[1])).toContain('Rotate the key if that URL may be');
+  });
+
+  it('changes nothing for anyone else, for an owner who left, or for a way it never offered', async () => {
+    await chooseConnection('url', 'U0EVE');
+    await chooseConnection('basic', 'U0DANA');
+    slack.members.delete('U0DANA');
+    await chooseConnection('url', 'U0DANA');
+
+    expect(store.input(input.id)).toMatchObject({ auth: 'standard_webhooks' });
+    expect(shown(slack.update.mock.calls[0])).toContain('Only <@U0DANA>, who owns this input');
   });
 });
 

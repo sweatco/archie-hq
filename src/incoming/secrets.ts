@@ -9,11 +9,10 @@ import {
   readJson,
   writeJsonAtomic,
 } from '../system/secrets-vault.js';
-import type { InputAuth } from './types.js';
 
 /** Stores callback secrets; the inbox database refers to them by reference. */
 export interface InputSecrets {
-  create(auth: InputAuth): Promise<{ ref: string; secret: string }>;
+  create(): Promise<{ ref: string; secret: string }>;
   read(ref: string): Promise<string | null>;
   remove(ref: string): Promise<void>;
 }
@@ -35,13 +34,9 @@ export function vaultInputSecrets(dir: string): InputSecrets {
   };
 
   return {
-    async create(auth) {
+    async create() {
       const ref = `sec-${randomBytes(16).toString('hex')}`;
-      const key = randomBytes(SECRET_BYTES);
-      const secret =
-        auth === 'standard_webhooks'
-          ? `whsec_${key.toString('base64')}`
-          : key.toString('base64url');
+      const secret = `whsec_${randomBytes(SECRET_BYTES).toString('base64')}`;
       const record = {
         ref,
         created_at: new Date().toISOString(),

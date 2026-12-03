@@ -18,7 +18,7 @@ export interface InputServices {
 }
 
 export interface NewInput {
-  auth: InputAuth;
+  auth?: InputAuth;
   filter?: PointerCheck[];
   owner?: string | null;
   purpose?: string;
@@ -36,11 +36,11 @@ export async function createInput(
   spec: NewInput,
 ): Promise<{ input: Input; secret: string }> {
   const filter = inputFilterSchema.parse(spec.filter ?? []);
-  const { ref, secret } = await services.secrets.create(spec.auth);
+  const { ref, secret } = await services.secrets.create();
   const input: Input = {
     id: newInputId(),
     state: 'enabled',
-    auth: spec.auth,
+    auth: spec.auth ?? 'standard_webhooks',
     secretRefs: [ref],
     filter,
     routines: spec.routine ? [spec.routine] : [],
@@ -103,6 +103,18 @@ export function setInputPaused(
 ): Input | null {
   if (!managedInput(store, actor, inputId)) return null;
   const changed = paused ? store.pauseInput(inputId) : store.resumeInput(inputId);
+  return changed && changed.state !== 'deleted' ? changed : null;
+}
+
+/** Changes how the sender shows the key. The way it used until now is refused from the next delivery. */
+export function setInputAuth(
+  store: IncomingStore,
+  actor: InputActor,
+  inputId: string,
+  auth: InputAuth,
+): Input | null {
+  if (!managedInput(store, actor, inputId)) return null;
+  const changed = store.setInputAuth(inputId, auth);
   return changed && changed.state !== 'deleted' ? changed : null;
 }
 
@@ -180,7 +192,7 @@ export async function rotateKey(
   const input = managedInput(services.store, actor, inputId);
   if (!input) return null;
 
-  const { ref, secret } = await services.secrets.create(input.auth);
+  const { ref, secret } = await services.secrets.create();
   const change = services.store.replaceSecret(inputId, ref);
   if (!change || change.input.state === 'deleted') {
     await services.secrets.remove(ref);

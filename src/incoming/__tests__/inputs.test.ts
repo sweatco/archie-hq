@@ -13,6 +13,7 @@ import {
   mayManageInput,
   revealKey,
   rotateKey,
+  setInputAuth,
 } from '../inputs.js';
 import { noteRefusedDelivery } from '../refusals.js';
 import { vaultInputSecrets, type InputSecrets } from '../secrets.js';
@@ -233,6 +234,32 @@ it('tells a delivery that started its routine from one that was skipped', async 
 
   expect(await delivered('msg_1', 'accepted')).toMatchObject({ outcome: 'closed', started: true });
   expect(await delivered('msg_2', 'skipped')).toMatchObject({ outcome: 'closed', started: false });
+});
+
+it('makes a signed input unless told otherwise', async () => {
+  const { input, secret } = await createInput({ store, secrets }, {});
+
+  expect(input.auth).toBe('standard_webhooks');
+  expect(secret).toMatch(/^whsec_/);
+});
+
+it('changes how the sender connects for those who manage the input, and nobody else', async () => {
+  const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
+
+  expect(setInputAuth(store, EVE, input.id, 'url')).toBeNull();
+  expect(store.input(input.id)?.auth).toBe('bearer');
+
+  expect(setInputAuth(store, DANA, input.id, 'url')).toMatchObject({
+    auth: 'url',
+    revision: input.revision + 1,
+  });
+  expect(setInputAuth(store, OPERATOR, input.id, 'url')).toMatchObject({
+    revision: input.revision + 1,
+  });
+  expect(store.input(input.id)?.auth).toBe('url');
+
+  await deleteInput({ store, secrets }, input.id);
+  expect(setInputAuth(store, DANA, input.id, 'bearer')).toBeNull();
 });
 
 it('replaces the key for the owner and for the operator, and removes the old one', async () => {

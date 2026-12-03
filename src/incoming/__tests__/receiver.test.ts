@@ -19,6 +19,7 @@ vi.mock('../../system/shutdown.js', () => ({ getIsShuttingDown: vi.fn() }));
 
 import { logger } from '../../system/logger.js';
 import { getIsShuttingDown } from '../../system/shutdown.js';
+import { senderKey } from '../authenticate.js';
 import { createInput, deleteInput, rotateKey } from '../inputs.js';
 import { lastRefusedDelivery } from '../refusals.js';
 import { mountIncomingReceiver } from '../receiver.js';
@@ -66,9 +67,13 @@ function signedSender(filter?: PointerCheck[]): Promise<Sender> {
   return createInput({ store, secrets }, { auth: 'standard_webhooks', filter });
 }
 
-function bearerSender(): Promise<Sender> {
-  return createInput({ store, secrets }, { auth: 'bearer' });
+/** A sender that presents the key as a token, which is what its `secret` holds. */
+async function tokenSender(auth: 'bearer' | 'url'): Promise<Sender> {
+  const { input, secret } = await createInput({ store, secrets }, { auth });
+  return { input, secret: senderKey(auth, secret) };
 }
+const bearerSender = () => tokenSender('bearer');
+const urlSender = () => tokenSender('url');
 
 function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);
@@ -81,11 +86,11 @@ function sign(secret: string, id: string, timestamp: number, body: string | Buff
 }
 
 function post(
-  inputId: string,
+  callback: string,
   body: string | Buffer | undefined,
   headers: Record<string, string>,
 ): Promise<Response> {
-  return fetch(`${baseUrl}/webhooks/incoming/${inputId}`, {
+  return fetch(`${baseUrl}/webhooks/incoming/${callback}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
     body: typeof body === 'string' ? body : body && new Uint8Array(body),
@@ -113,6 +118,14 @@ function deliverBearer(
   headers: Record<string, string> = {},
 ): Promise<Response> {
   return post(sender.input.id, body, { authorization: `Bearer ${sender.secret}`, ...headers });
+}
+
+function deliverByUrl(
+  sender: Sender,
+  body: string | undefined,
+  headers: Record<string, string> = {},
+): Promise<Response> {
+  return post(`${sender.input.id}/${sender.secret}`, body, headers);
 }
 
 /** Sends a hand-written HTTP request, for cases beyond what `fetch` produces. */
@@ -243,6 +256,15 @@ describe('an authenticated delivery', () => {
     const sender = await bearerSender();
 
     const response = await deliverBearer(sender, EVENT);
+
+    expect(response.status).toBe(202);
+    expect(inbox().payloads).toHaveLength(1);
+  });
+
+  it('is accepted with the key as the last segment of the callback URL', async () => {
+    const sender = await urlSender();
+
+    const response = await deliverByUrl(sender, EVENT);
 
     expect(response.status).toBe(202);
     expect(inbox().payloads).toHaveLength(1);
@@ -455,6 +477,43 @@ describe('a rejected delivery starts no work', () => {
     expect(inbox()).toEqual(before);
   });
 
+  it.each<[string, (url: Sender, other: Sender) => Promise<Response>]>([
+    ['without its key', (url) => post(url.input.id, EVENT, {})],
+    ['with a wrong key', (url) => deliverByUrl({ ...url, secret: 'not-the-key' }, EVENT)],
+    [
+      'with the key of another input',
+      (url, other) => deliverByUrl({ ...url, secret: other.secret }, EVENT),
+    ],
+    ['with its key in a header instead', (url) => deliverBearer(url, EVENT)],
+  ])('refuses a delivery to a URL-only input %s', async (_name, send) => {
+    const url = await urlSender();
+    const other = await urlSender();
+
+    const response = await send(url, other);
+
+    expect(response.status).toBe(401);
+    expect(inbox().receipts).toEqual([]);
+    expect(lastRefusedDelivery(url.input.id)).not.toBeNull();
+  });
+
+  it('refuses a key in the URL of an input that takes a signature or a header', async () => {
+    const signed = await signedSender();
+    const bearer = await bearerSender();
+    const timestamp = nowSeconds();
+
+    const toSigned = await post(`${signed.input.id}/${senderKey('url', signed.secret)}`, EVENT, {
+      'webhook-id': 'msg_1',
+      'webhook-timestamp': String(timestamp),
+      'webhook-signature': sign(signed.secret, 'msg_1', timestamp, EVENT),
+    });
+    const toBearer = await deliverByUrl(bearer, EVENT, {
+      authorization: `Bearer ${bearer.secret}`,
+    });
+
+    expect([toSigned.status, toBearer.status]).toEqual([401, 401]);
+    expect(inbox().receipts).toEqual([]);
+  });
+
   it('answers 410 for a deleted input and removes its secret', async () => {
     const sender = await signedSender();
     await deleteInput({ store, secrets }, sender.input.id);
@@ -640,6 +699,22 @@ describe('a retry with the same event key', () => {
     expect(payloads).toHaveLength(2);
   });
 
+  it('treats deliveries by URL alone as separate events, unless they carry an Idempotency-Key', async () => {
+    const sender = await urlSender();
+
+    const first = await deliverByUrl(sender, EVENT);
+    const second = await deliverByUrl(sender, EVENT);
+    const keyed = await deliverByUrl(sender, EVENT, { 'idempotency-key': 'k-1' });
+    const retry = await deliverByUrl(sender, EVENT, { 'idempotency-key': 'k-1' });
+
+    expect([first.status, second.status, keyed.status, retry.status]).toEqual([202, 202, 202, 200]);
+    expect(inbox().receipts).toMatchObject([
+      { event_key: null },
+      { event_key: null },
+      { event_key: 'k-1' },
+    ]);
+  });
+
   it('never matches a sender-supplied key against an unkeyed receipt', async () => {
     const sender = await bearerSender();
     const unkeyed = await replyOf(await deliverBearer(sender, EVENT));
@@ -787,6 +862,7 @@ describe('a retry of an ignored event', () => {
 it('keeps secrets and bodies out of the log on accepted, rejected and conflicting deliveries', async () => {
   const signed = await signedSender();
   const bearer = await bearerSender();
+  const url = await urlSender();
 
   await deliverSigned(signed, EVENT, 'msg_a');
   await deliverSigned(signed, JSON.stringify({ type: 'other', note: MARKER }), 'msg_a');
@@ -794,6 +870,8 @@ it('keeps secrets and bodies out of the log on accepted, rejected and conflictin
   await deliverSigned(signed, EVENT, 'msg_c', { 'webhook-signature': 'v1,AAAA' });
   await deliverBearer(bearer, EVENT);
   await deliverBearer({ ...bearer, secret: `${bearer.secret}x` }, EVENT);
+  await deliverByUrl(url, EVENT);
+  await deliverByUrl({ ...url, secret: `${url.secret}x` }, EVENT);
 
   const logged = loggedText();
   expect(logged).toContain(signed.input.id);
@@ -801,6 +879,7 @@ it('keeps secrets and bodies out of the log on accepted, rejected and conflictin
   expect(logged).not.toContain(signed.secret);
   expect(logged).not.toContain(signed.secret.replace(/^whsec_/, ''));
   expect(logged).not.toContain(bearer.secret);
+  expect(logged).not.toContain(url.secret);
 });
 
 it('notes when it refused a delivery, for the connection check', async () => {

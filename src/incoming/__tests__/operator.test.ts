@@ -4,6 +4,8 @@ import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { expectDefined } from '../../test-support/assertions.js';
+import { senderKey } from '../authenticate.js';
 import { assertNotRootBesideDaemon, runIncomingCommand } from '../operator.js';
 import { vaultInputSecrets, type InputSecrets } from '../secrets.js';
 import { IncomingStore } from '../store.js';
@@ -104,6 +106,27 @@ it('creates a bearer input with a filter', async () => {
   expect(store.input(id)).toMatchObject({ auth: 'bearer', filter });
 });
 
+it('creates and rotates a URL-only input, printing the URL that holds its key', async () => {
+  const storedKey = async (id: string) =>
+    senderKey('url', expectDefined(await secrets.read(store.input(id)?.secretRefs[0] ?? '')));
+
+  await run('create', '--auth', 'url');
+
+  const id = expectDefined(/Created input (\S+)/.exec(printed.join('\n'))?.[1]);
+  expect(store.input(id)).toMatchObject({ auth: 'url' });
+  expect(printed.slice(1)).toEqual([
+    `Callback URL:  https://archie.example.test/webhooks/incoming/${id}/${await storedKey(id)}`,
+    'The URL holds the key and is shown this once. Store it with the sender now.',
+  ]);
+
+  printed = [];
+  await run('rotate', id);
+
+  expect(printed[1]).toBe(
+    `Callback URL:  https://archie.example.test/webhooks/incoming/${id}/${await storedKey(id)}`,
+  );
+});
+
 it('prints the path alone when the public URL is not configured', async () => {
   vi.stubEnv('ARCHIE_PUBLIC_URL', '');
 
@@ -114,8 +137,8 @@ it('prints the path alone when the public URL is not configured', async () => {
 });
 
 it.each([
-  [['create', '--auth', 'basic'], /signed or bearer/],
-  [['create', '--auth', 'constructor'], /signed or bearer/],
+  [['create', '--auth', 'basic'], /signed, bearer or url/],
+  [['create', '--auth', 'constructor'], /signed, bearer or url/],
   [['create', '--filter', '{'], /not valid JSON/],
   [['create', '--filter', '[{"pointer":"type","op":"present"}]'], /not a valid filter/],
   [['create', '--label', 'x'], /Unknown option/],

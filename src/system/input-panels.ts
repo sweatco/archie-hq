@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /** What Slack shows of inputs: the panel that lists them, the Settings button, and the window it opens for an owner. */
-import type { ModalView } from '@slack/web-api';
+import type { ActionsBlock, KnownBlock, ModalView, SectionBlock } from '@slack/web-api';
 import { z } from 'zod';
+import { senderKey } from '../incoming/authenticate.js';
 import type { ConnectionStatus } from '../incoming/inputs.js';
-import type { Input } from '../incoming/types.js';
+import { keyedCallback } from '../incoming/receiver.js';
+import { inputAuthSchema, type Input, type InputAuth } from '../incoming/types.js';
 import { routineDestination, type InputListing } from './input-inventory.js';
 import { plain } from './routine-review.js';
 import { triggerWhat } from './trigger-scheduler.js';
 
 export const INPUT_ACTIONS = {
   settings: 'input_settings',
+  chooseConnection: 'input_choose_connection',
   showKey: 'input_show_key',
   checkConnection: 'input_check_connection',
   pause: 'input_pause',
@@ -119,16 +122,11 @@ function describeReceipt(receipt: NonNullable<ConnectionStatus['lastReceipt']>):
 function describeDeliveries(status: ConnectionStatus): string {
   const lines: string[] = [];
   if (!status.keyReadable) lines.push('⚠️ Key unreadable on the server');
-  lines.push(status.lastReceipt ? describeReceipt(status.lastReceipt) : 'None received yet');
+  lines.push(status.lastReceipt ? describeReceipt(status.lastReceipt) : 'No deliveries yet');
   if (status.lastRefusedAt !== null)
     lines.push(`Last refused ${slackTime(status.lastRefusedAt)} · bad signature or key`);
   return lines.join('\n');
 }
-
-const KEY_LABEL: Record<Input['auth'], string> = {
-  standard_webhooks: '*Key* · Standard Webhooks',
-  bearer: '*Key* · Bearer token',
-};
 
 /** The message a Settings window was opened from, so a deletion can change that message. */
 const settingsOriginSchema = z.object({
@@ -148,6 +146,11 @@ export function settingsOrigin(privateMetadata: string): SettingsOrigin | undefi
   }
 }
 
+/** Undefined for anything but one of the menu's own options. */
+export function chosenAuth(optionValue: string): InputAuth | undefined {
+  return inputAuthSchema.safeParse(optionValue).data;
+}
+
 export interface SettingsPanel {
   input: Input;
   from?: SettingsOrigin;
@@ -157,9 +160,97 @@ export interface SettingsPanel {
   key?: string;
   /** Shown in place of the key when it could not be shown. */
   keyNotice?: string;
+  /** Shown under what the sender needs, after a change the owner should act on. */
+  note?: string;
 }
 
 const WINDOW_TITLE = plainText('Input settings');
+
+const CONNECTION_LABEL: Record<InputAuth, string> = {
+  standard_webhooks: 'Signed Webhook',
+  bearer: 'URL & Header',
+  url: 'URL',
+};
+const URL_WARNING = 'Anyone who has this URL can send events.';
+const MASKED = '••••••••••••••••';
+
+/** Choosing an option changes what the input accepts, so the menu asks first. */
+function connectionMenu(input: Input): ActionsBlock {
+  const option = (auth: InputAuth) => ({ text: plainText(CONNECTION_LABEL[auth]), value: auth });
+  return {
+    type: 'actions',
+    // A menu has no value of its own, so its block names the input.
+    block_id: input.id,
+    elements: [
+      {
+        type: 'static_select',
+        action_id: INPUT_ACTIONS.chooseConnection,
+        options: inputAuthSchema.options.map(option),
+        initial_option: option(input.auth),
+        confirm: {
+          title: plainText('Change how the sender connects?'),
+          text: plainText(
+            'Deliveries sent the current way are refused at once. The sender needs the new values before its next delivery.',
+          ),
+          confirm: plainText('Change'),
+          deny: plainText('Cancel'),
+        },
+      },
+    ],
+  };
+}
+
+function senderValues(
+  auth: InputAuth,
+  address: string,
+  key: string,
+): { address?: string; label?: string; holdsKey: string; reveal: string; warning?: string } {
+  switch (auth) {
+    case 'url':
+      return { holdsKey: keyedCallback(address, key), reveal: 'Show URL', warning: URL_WARNING };
+    case 'bearer':
+      return {
+        address,
+        label: '*Header*',
+        holdsKey: `Authorization: Bearer ${key}`,
+        reveal: 'Show key',
+      };
+    case 'standard_webhooks':
+      return { address, label: '*Signing secret*', holdsKey: key, reveal: 'Show key' };
+  }
+}
+
+/** What the sender needs, with the key masked until the owner asks for it. */
+function connectionBlocks(panel: SettingsPanel): KnownBlock[] {
+  const { input, callback } = panel;
+  const sender = senderValues(
+    input.auth,
+    'url' in callback ? callback.url : callback.path,
+    panel.key ? senderKey(input.auth, panel.key) : MASKED,
+  );
+  // Slack shows the backticks themselves when text follows the closing one, so a mask sits inside its code span.
+  const code = (value: string) => `\`${value}\``;
+  const shown = !panel.key && panel.keyNotice ? panel.keyNotice : code(sender.holdsKey);
+  const keySection: SectionBlock = {
+    type: 'section',
+    text: markdown(sender.label ? `${sender.label}\n${shown}` : shown),
+  };
+  if (!panel.key)
+    keySection.accessory = {
+      type: 'button',
+      text: plainText(sender.reveal),
+      action_id: INPUT_ACTIONS.showKey,
+      value: input.id,
+    };
+  const notes = [sender.warning, panel.note].filter((note) => note !== undefined);
+
+  const blocks: KnownBlock[] = [];
+  if (sender.address) blocks.push({ type: 'section', text: markdown(code(sender.address)) });
+  blocks.push(keySection);
+  if (notes.length > 0)
+    blocks.push({ type: 'context', elements: notes.map((note) => markdown(note)) });
+  return blocks;
+}
 
 const routinesLeft = (count: number) => (count > 0 ? ' Its routine receives nothing more.' : '');
 
@@ -168,8 +259,7 @@ const routinesLeft = (count: number) => (count > 0 ? ' Its routine receives noth
  * which is what makes it the one place a key may appear.
  */
 export function settingsView(panel: SettingsPanel): ModalView {
-  const { input, callback, status } = panel;
-  const address = 'url' in callback ? callback.url : callback.path;
+  const { input, status } = panel;
   const title = `*${inputTitle(input)}*${input.state === 'enabled' ? '' : ` · ${STATE_WORD[input.state]}`}`;
   return {
     type: 'modal',
@@ -178,22 +268,11 @@ export function settingsView(panel: SettingsPanel): ModalView {
     private_metadata: JSON.stringify({ from: panel.from }),
     blocks: [
       { type: 'section', text: markdown(title) },
-      { type: 'section', text: markdown(`*Callback URL*\n\`${address}\``) },
-      panel.key
-        ? { type: 'section', text: markdown(`${KEY_LABEL[input.auth]}\n\`${panel.key}\``) }
-        : {
-            type: 'section',
-            text: markdown(`${KEY_LABEL[input.auth]}\n${panel.keyNotice ?? '••••••••••••••••'}`),
-            accessory: {
-              type: 'button',
-              text: plainText('Show key'),
-              action_id: INPUT_ACTIONS.showKey,
-              value: input.id,
-            },
-          },
+      connectionMenu(input),
+      ...connectionBlocks(panel),
       {
         type: 'section',
-        text: markdown(`*Deliveries*\n${describeDeliveries(status)}`),
+        text: markdown(describeDeliveries(status)),
         accessory: {
           type: 'button',
           text: plainText('Check again'),

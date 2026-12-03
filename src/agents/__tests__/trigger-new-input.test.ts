@@ -173,7 +173,6 @@ describe('propose_trigger with a new input', () => {
         {
           type: 'new_input_event',
           purpose: 'Meeting recordings',
-          auth: 'standard_webhooks',
           filter: [ENDED],
         },
       ],
@@ -190,21 +189,9 @@ describe('propose_trigger with a new input', () => {
     );
     expect(reference).toBe(`${saved().id}|${routineDigest(saved())}`);
     const shown = JSON.stringify(blocks);
-    expect(shown).toContain('New input “Meeting recordings”, a signed webhook');
+    expect(shown).toContain('*Source*\\nNew input “Meeting recordings”"');
     expect(shown).toContain('#notes, a private channel');
     expect(shown).toContain('Summarize the meeting.');
-  });
-
-  it('takes a bearer token when the sender cannot sign', async () => {
-    await call(
-      'propose_trigger',
-      makeTask(),
-      proposal([{ type: 'incoming_event', new_input: { purpose: 'Deploys', auth: 'bearer' } }]),
-    );
-
-    expect(saved().conditions).toEqual([
-      { type: 'new_input_event', purpose: 'Deploys', auth: 'bearer' },
-    ]);
   });
 
   it.each([
@@ -310,7 +297,7 @@ describe('update_trigger', () => {
 
     expect(out).toMatch(/updated and re-posted for approval/);
     expect(pending.conditions).toEqual([
-      { type: 'new_input_event', purpose: 'Meeting recordings', auth: 'standard_webhooks' },
+      { type: 'new_input_event', purpose: 'Meeting recordings' },
     ]);
     const [, , , , , reference] = expectDefined(
       vi.mocked(task.postInteractiveToUser).mock.calls[0],
@@ -337,14 +324,14 @@ describe('get_trigger', () => {
     loadTrigger.mockResolvedValue(
       stored({
         status: 'pending',
-        conditions: [{ type: 'new_input_event', purpose: 'Meeting recordings', auth: 'bearer' }],
+        conditions: [{ type: 'new_input_event', purpose: 'Meeting recordings' }],
       }),
     );
 
     const out = await call('get_trigger', makeTask(), { id: TRIGGER_ID });
 
     expect(out).toContain(
-      'a new input “Meeting recordings” (bearer), created when the proposal is approved',
+      'a new input “Meeting recordings”, created when the proposal is approved',
     );
   });
 });

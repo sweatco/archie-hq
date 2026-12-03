@@ -119,7 +119,6 @@ export async function prepareRoutineInputs(
   for (const condition of pending.conditions) {
     if (condition.type !== 'new_input_event') continue;
     const { input } = await createInput(services, {
-      auth: condition.auth,
       purpose: condition.purpose,
       owner: approver.kind === 'slack_user' ? approver.userId : null,
       routine: pending.id,
@@ -159,7 +158,6 @@ function reviewSource(
   if (condition.type === 'new_input_event')
     return {
       label: `New input “${condition.purpose}”`,
-      scheme: condition.auth,
       owner: { kind: 'approver' },
       inputFilter: [],
       routineFilter,
@@ -169,14 +167,12 @@ function reviewSource(
   if (!input || input.state === 'deleted')
     return {
       label: `Input \`${condition.input_id}\`, which could not be found`,
-      scheme: null,
       owner: { kind: 'unknown' },
       inputFilter: [],
       routineFilter,
     };
   return {
     label: input.purpose ? `Input “${input.purpose}” (\`${input.id}\`)` : `Input \`${input.id}\``,
-    scheme: input.auth,
     owner: input.owner ? { kind: 'user', userId: input.owner } : { kind: 'operator' },
     inputFilter: input.filter,
     routineFilter,

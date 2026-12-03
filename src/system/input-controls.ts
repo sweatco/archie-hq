@@ -3,7 +3,13 @@
  * The Slack controls of an input: the Settings window and what its owner does in it.
  * Every click is checked against the input as it is now. A button is drawn for everyone in the conversation, so being able to click one grants nothing.
  */
-import type { App, BlockAction, ButtonAction, SlackActionMiddlewareArgs } from '@slack/bolt';
+import type {
+  App,
+  BlockAction,
+  ButtonAction,
+  SlackActionMiddlewareArgs,
+  StaticSelectAction,
+} from '@slack/bolt';
 import {
   fetchMessage,
   getSlackClient,
@@ -18,12 +24,14 @@ import {
   deleteInputAs,
   revealKey,
   rotateKey,
+  setInputAuth,
   setInputPaused,
   type InputServices,
 } from '../incoming/inputs.js';
 import { inputCallback } from '../incoming/receiver.js';
-import type { Input } from '../incoming/types.js';
+import { INPUT_AUTH_WORD, type Input } from '../incoming/types.js';
 import {
+  chosenAuth,
   deletedNotice,
   INPUT_ACTIONS,
   settingsNoticeView,
@@ -36,6 +44,7 @@ import {
 import { logger } from './logger.js';
 
 type ButtonClick = SlackActionMiddlewareArgs<BlockAction<ButtonAction>>;
+type MenuChoice = SlackActionMiddlewareArgs<BlockAction<StaticSelectAction>>;
 
 /** The input, when this person owns it; otherwise what to tell them. */
 function ownedInput(
@@ -61,7 +70,7 @@ async function isMember(userId: string): Promise<boolean> {
 }
 
 /** Tells the person who clicked, and nobody else, in the thread the card is in. */
-async function tell(body: ButtonClick['body'], text: string): Promise<void> {
+async function tell(body: BlockAction, text: string): Promise<void> {
   const thread: unknown = body.message?.thread_ts;
   if (body.channel?.id)
     await postEphemeral(
@@ -106,11 +115,12 @@ async function showNotice(view: ViewClick, notice: string): Promise<void> {
 
 /** Null once the window has said why not. */
 async function inputToChange(
-  { body, action }: ButtonClick,
+  userId: string,
+  inputId: string,
   view: ViewClick,
 ): Promise<{ services: InputServices; input: Input } | null> {
-  const owned = ownedInput(body.user.id, action.value ?? '');
-  if (!('refusal' in owned) && (await isMember(body.user.id))) return owned;
+  const owned = ownedInput(userId, inputId);
+  if (!('refusal' in owned) && (await isMember(userId))) return owned;
   await showNotice(
     view,
     'refusal' in owned ? owned.refusal : 'Only the owner of this input can do that.',
@@ -183,10 +193,43 @@ async function redrawSettings(
   });
 }
 
+async function changeConnection({ body, action }: MenuChoice): Promise<void> {
+  const view = body.view;
+  const auth = chosenAuth(action.selected_option.value);
+  if (!view || !auth) return;
+  const owned = await inputToChange(body.user.id, action.block_id, view);
+  if (!owned) return;
+  const { services } = owned;
+  const input = setInputAuth(
+    services.store,
+    { kind: 'slack_user', userId: body.user.id },
+    owned.input.id,
+    auth,
+  );
+  if (!input) return;
+  if (input.auth !== owned.input.auth)
+    logger.system(
+      `Incoming events: input ${input.id} was set to ${INPUT_AUTH_WORD[input.auth]} by its owner`,
+    );
+  await getSlackClient().views.update({
+    view_id: view.id,
+    view: settingsView({
+      input,
+      callback: inputCallback(input.id),
+      status: await connectionStatus(services, input),
+      from: settingsOrigin(view.private_metadata),
+      note:
+        owned.input.auth === 'url' && input.auth !== 'url'
+          ? 'The URL used until now held the key. Rotate the key if that URL may be stored or logged anywhere.'
+          : undefined,
+    }),
+  });
+}
+
 async function pauseFromSettings(args: ButtonClick, paused: boolean): Promise<void> {
   const view = args.body.view;
   if (!view) return;
-  const owned = await inputToChange(args, view);
+  const owned = await inputToChange(args.body.user.id, args.action.value ?? '', view);
   if (!owned) return;
   const { services } = owned;
   const input = setInputPaused(
@@ -215,7 +258,7 @@ async function pauseFromSettings(args: ButtonClick, paused: boolean): Promise<vo
 async function rotateFromSettings(args: ButtonClick): Promise<void> {
   const view = args.body.view;
   if (!view) return;
-  const owned = await inputToChange(args, view);
+  const owned = await inputToChange(args.body.user.id, args.action.value ?? '', view);
   if (!owned) return;
   const { services } = owned;
   const rotation = await rotateKey(
@@ -247,7 +290,7 @@ async function rotateFromSettings(args: ButtonClick): Promise<void> {
 async function deleteFromSettings(args: ButtonClick): Promise<void> {
   const view = args.body.view;
   if (!view) return;
-  const owned = await inputToChange(args, view);
+  const owned = await inputToChange(args.body.user.id, args.action.value ?? '', view);
   if (!owned) return;
   const { services, input } = owned;
 
@@ -274,7 +317,10 @@ async function deleteFromSettings(args: ButtonClick): Promise<void> {
 }
 
 /** Logs a failed control and says so to the person who clicked: in the window it was clicked in, or under its card. */
-function reportFailure({ action, body }: ButtonClick): (error: unknown) => Promise<void> {
+function reportFailure({
+  action,
+  body,
+}: ButtonClick | MenuChoice): (error: unknown) => Promise<void> {
   return async (error) => {
     logger.error('incoming', `Input control ${action.action_id} failed`, error);
     const said = 'That could not be done. Please try again.';
@@ -299,4 +345,8 @@ export function registerInputControlHandlers(boltApp: Pick<App, 'action'>): void
   onClick(INPUT_ACTIONS.resume, (args) => pauseFromSettings(args, false));
   onClick(INPUT_ACTIONS.rotateKey, rotateFromSettings);
   onClick(INPUT_ACTIONS.delete, deleteFromSettings);
+  boltApp.action<BlockAction<StaticSelectAction>>(INPUT_ACTIONS.chooseConnection, async (args) => {
+    await args.ack();
+    await changeConnection(args).catch(reportFailure(args));
+  });
 }
