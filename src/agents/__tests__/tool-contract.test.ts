@@ -274,11 +274,132 @@ describe('home MCP server contracts', () => {
     );
   });
 
-  it('orchestration-tools keeps completion, usage and the read side of triggers', () => {
+  it('orchestration-tools keeps completion, the handoff, usage and the read side of triggers', () => {
     const registered = getRegisteredToolNames(createOrchestrationMcpServer(pmAgent(), makeHome()));
     expect(registered.sort()).toEqual(
-      ['report_completion', 'get_task_usage', 'list_triggers', 'get_trigger'].sort(),
+      ['report_completion', 'start_work', 'get_task_usage', 'list_triggers', 'get_trigger'].sort(),
     );
+  });
+
+  // The home is the only task that can start another. A work task that could would be a chain nobody asked for.
+  it('start_work is not given to a work task', () => {
+    const registered = getRegisteredToolNames(createOrchestrationMcpServer(pmAgent(), makeTask()));
+    expect(registered).not.toContain('start_work');
+  });
+
+  describe('start_work', () => {
+    const REQUEST = '1764763200.000100';
+    const ARGS = { request: `msg:${REQUEST}`, title: 'Compare vendors', brief: 'Compare them.' };
+    const homeThatAnswers = (startWork: Task['startWork'], open: string[] = [REQUEST]): Task => {
+      const home = makeHome();
+      return {
+        ...home,
+        metadata: { ...home.metadata, home: { seen_ts: open, open_ts: open } },
+        startWork,
+      } as unknown as Task;
+    };
+    const call = async (home: Task, args: unknown = ARGS) => {
+      const tools = registeredMcpTools(createOrchestrationMcpServer(pmAgent(), home));
+      const result = await tools['start_work']?.callback(args);
+      return { text: result?.content[0]?.text ?? '', isError: result?.isError === true };
+    };
+
+    it('takes the request, a title and a brief, and passes them to the task', async () => {
+      const startWork = vi.fn<Task['startWork']>().mockResolvedValue({
+        outcome: 'started',
+        taskId: 'task-20261203-1200-work',
+      });
+      const home = homeThatAnswers(startWork);
+      const tools = registeredMcpTools(createOrchestrationMcpServer(pmAgent(), home));
+
+      expect(tools['start_work']?.inputKeys).toEqual(['request', 'title', 'brief']);
+      await tools['start_work']?.callback(ARGS);
+      expect(startWork).toHaveBeenCalledExactlyOnceWith(ARGS);
+    });
+
+    // Placement: a request is answered in the stream or handed over, never both. The result is where the home is told so at the moment it matters.
+    it.each(['started', 'already_started'] as const)(
+      'tells the home not to answer in the stream once work is %s',
+      async (outcome) => {
+        const startWork = vi
+          .fn<Task['startWork']>()
+          .mockResolvedValue({ outcome, taskId: 'task-20261203-1200-work' });
+
+        const result = await call(homeThatAnswers(startWork));
+
+        expect(result.isError).toBe(false);
+        expect(result.text).toContain('task-20261203-1200-work');
+        expect(result.text).toContain('do not answer this request in the stream');
+        expect(result.text).toContain('report_completion()');
+      },
+    );
+
+    it('says so when another task already owns the thread', async () => {
+      const startWork = vi
+        .fn<Task['startWork']>()
+        .mockResolvedValue({ outcome: 'thread_taken', taskId: 'task-20261203-1100-other' });
+
+      const result = await call(homeThatAnswers(startWork));
+
+      expect(result.isError).toBe(false);
+      expect(result.text).toContain('task-20261203-1100-other');
+      expect(result.text).toContain('nothing new was started');
+    });
+
+    it.each([
+      ['unknown_request', 'not a message you were woken with'],
+      ['request_closed', 'reached you in an earlier turn'],
+    ] as const)(
+      'explains a refusal for %s and lists what can be started',
+      async (reason, wording) => {
+        const startWork = vi
+          .fn<Task['startWork']>()
+          .mockResolvedValue({ outcome: 'refused', reason });
+
+        const result = await call(homeThatAnswers(startWork));
+
+        expect(result.isError).toBe(true);
+        expect(result.text).toContain(wording);
+        expect(result.text).toContain(`Messages you can start work for now: msg:${REQUEST}.`);
+      },
+    );
+
+    it('says there is nothing to start work for when no request is open', async () => {
+      const startWork = vi
+        .fn<Task['startWork']>()
+        .mockResolvedValue({ outcome: 'refused', reason: 'request_closed' });
+
+      const result = await call(homeThatAnswers(startWork, []));
+
+      expect(result.text).toContain('Messages you can start work for now: none.');
+    });
+
+    it.each([
+      ['not_a_person', 'written by a person from this workspace'],
+      ['request_unreadable', 'Slack did not return that message'],
+      ['not_a_home', "Only a conversation's home can start work"],
+    ] as const)('explains a refusal for %s', async (reason, wording) => {
+      const startWork = vi
+        .fn<Task['startWork']>()
+        .mockResolvedValue({ outcome: 'refused', reason });
+
+      const result = await call(homeThatAnswers(startWork));
+
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain(wording);
+      expect(result.text).not.toContain('Messages you can start work for now');
+    });
+
+    // The failure may have come after the task was written, so the home is not told to try again: a second call would find that task and report work as started while nothing runs.
+    it('reports a failure as work that did not start', async () => {
+      const startWork = vi.fn<Task['startWork']>().mockRejectedValue(new Error('slack is down'));
+
+      const result = await call(homeThatAnswers(startWork));
+
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain('slack is down');
+      expect(result.text).toContain('Assume nothing is running for this request');
+    });
   });
 
   // A work task's post_to_user can name a linked channel. A home has one destination and it is not the caller's to choose.

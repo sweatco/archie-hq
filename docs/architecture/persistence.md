@@ -78,9 +78,10 @@ interface TaskMetadata {
   channels: Record<string, Channel>;   // active delivery targets, keyed by channel id
   default_channel: string | null;      // originating channel (null for CLI-originated tasks)
   home_channel?: { channel_id, channel_name };  // trigger-fired tasks: where to open the thread; a home: its conversation
-  home?: { seen_ts, ack_ts?, isShared?, warnedUsers?, forwardNotifiedUsers? };  // present on a conversation's home, and only there
-  title?: string;                      // Haiku-authored one-liner; absent on pre-feature tasks
+  home?: { seen_ts, open_ts?, ack_ts?, isShared?, warnedUsers?, forwardNotifiedUsers? };  // present on a conversation's home, and only there
+  title?: string;                      // Haiku-authored one-liner, or the name a home gave the work it started; absent on pre-feature tasks
   requested_by?: { id, name };         // author of the Slack message that created the task
+  started_by?: { home, request_ts, requester, brief };  // on a work task a home started with start_work
   last_reply?: string;                 // excerpt (300 chars) of the last message an agent posted to the user
   agent_sessions: Record<string, AgentSessionState | string>;  // one entry: 'pm-agent'
   repositories: AttachedRepo[];        // flat — one entry per mounted repo
@@ -107,7 +108,9 @@ interface TaskMetadata {
 
 `src/types/task.ts` is the source of truth; a couple of minor fields are omitted above. Nothing validates or filters metadata on the way to disk — `save()` stringifies the whole object and `loadMetadata` is a bare `JSON.parse` — so an older build never drops a field a newer one wrote.
 
-`home` marks the task as a conversation's [home](slack-integration.md#home) and holds what a thread's `channels` entry holds for an ordinary task, since a home has no thread: `seen_ts`, the last 50 stream messages it took in (what keeps a redelivered event from being answered twice), `ack_ts`, the stream message carrying the 👀, and the shared-channel warning lists. A home has empty `channels` and a null `default_channel`; `home_channel` and `memory_destination` both name its conversation.
+`home` marks the task as a conversation's [home](slack-integration.md#home) and holds what a thread's `channels` entry holds for an ordinary task, since a home has no thread: `seen_ts`, the last 50 stream messages it took in (what keeps a redelivered event from being answered twice), `ack_ts`, the stream message carrying the 👀, and the shared-channel warning lists. `open_ts` lists the stream messages that woke the home since it last parked, which are the requests it may [start work](slack-integration.md#starting-work) for; it is written when a wake is delivered and emptied on every park and stop. A home has empty `channels` and a null `default_channel`; `home_channel` and `memory_destination` both name its conversation.
+
+`started_by` is on a work task that a home started: the home's task id, the stream message that asked for the work (the root of the task's thread), that message's author, and the home's brief. The spawn reads the brief from here on every start of the task's session.
 
 `runtime_version` stamps which engine generation last wrote the file: `2` is the flat single-PM runtime, and an absent stamp means the folder was written by the multi-agent engine that preceded it. `stampRuntimeVersion()` (`src/tasks/task.ts`) adds the stamp the first time a legacy task is **activated** under 0.2.0, sets `migration_notice_pending` alongside it, and that activation persists both in the same write as the `repositories` migration — completed and stopped tasks included, since a resumed one needs the notice just as much. A read-only `Task.get()` (webhook resolution, comment dedup) runs the same in-memory migration but never persists it, so such a task's on-disk shape is untouched until it is actually activated. `Task.create()` writes `runtime_version` directly and never sets the flag, so a task created by this build is never mistaken for a legacy one.
 

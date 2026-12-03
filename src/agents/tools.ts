@@ -15,7 +15,9 @@ import { tool, createSdkMcpServer } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import type { AttachedRepo, SlackThreadMessage } from '../types/task.js';
 import type { Task } from '../tasks/task.js';
+import type { StartWorkRefusal, StartWorkResult } from '../tasks/start-work.js';
 import type { Agent } from './agent.js';
+import { WORK_BRIEF_MAX_CHARS } from './prompts.js';
 import { isAutoMergeRepo } from './registry.js';
 import {
   getGitHubClient,
@@ -952,6 +954,86 @@ function createReportCompletionTool(agent: Agent, task: Task) {
         args.message
           ? 'Message posted. Nothing left to do — end your turn.'
           : 'Completion recorded. Nothing left to do — end your turn.',
+      );
+    },
+  );
+}
+
+/** What the home is told for each way `start_work` declines. Each says what to do next, because the home has to tell the person something. */
+const START_WORK_REFUSALS: Record<StartWorkRefusal, string> = {
+  not_a_home: "Only a conversation's home can start work.",
+  unknown_request:
+    'That is not a message you were woken with. Pass the `msg:<ts>` id of the message that asked for the work, exactly as it appeared on the message when it reached you.',
+  request_closed:
+    'That message reached you in an earlier turn, and work can be started only for a message that woke you in this one. If the person is asking for that work now, start it for the message in which they ask.',
+  request_unreadable:
+    'Slack did not return that message; it may have been deleted. Nothing was started.',
+  not_a_person:
+    'Work can be started only for a message written by a person from this workspace, and that one was written by a bot, an app or someone external. Nothing was started.',
+};
+
+function createStartWorkTool(agent: Agent, task: Task) {
+  return tool(
+    'start_work',
+    'Hand a request to a work task. Starts an ordinary Archie task in the thread under the stream message that asked for the work: that task does the work, answers in the thread and asks for any approval there. ' +
+      'Use it when a request needs more than a brief answer from you. `request` is the `msg:<ts>` id of the message that asked for the work, a message that woke you in this turn. ' +
+      'One task per message: a second call for the same message starts nothing new. Once work is started for a request, do not also answer that request in the stream.',
+    {
+      request: z
+        .string()
+        .describe(
+          'The `msg:<ts>` id of the stream message that asked for the work, as shown on the message when it reached you (e.g. "1716998400.123456")',
+        ),
+      title: z
+        .string()
+        .max(120)
+        .describe(
+          "A short name for the work, at most 60 characters, in the conversation's language. It is how the conversation's record lists this work.",
+        ),
+      brief: z
+        .string()
+        .min(1)
+        .max(WORK_BRIEF_MAX_CHARS)
+        .describe(
+          'What the person wants, written for a colleague who has not seen this conversation: the goal, what was said earlier that matters, what is already known or decided, and what a good result looks like. The work task sees the request message and this brief, not your conversation.',
+        ),
+    },
+    async (args) => {
+      let result: StartWorkResult;
+      try {
+        result = await task.startWork(args);
+      } catch (error) {
+        logger.error('start-work', `start_work failed for ${task.taskId}`, error);
+        return {
+          ...err(
+            `The work could not be started: ${error instanceof Error ? error.message : String(error)}. ` +
+              'Assume nothing is running for this request. Tell the person it did not start and ask them to put the request in a thread.',
+          ),
+          isError: true,
+        };
+      }
+      if (result.outcome === 'refused') {
+        const open = task.metadata.home?.open_ts ?? [];
+        const hint =
+          result.reason === 'unknown_request' || result.reason === 'request_closed'
+            ? ` Messages you can start work for now: ${open.length > 0 ? open.map((ts) => `msg:${ts}`).join(', ') : 'none'}.`
+            : '';
+        return { ...err(START_WORK_REFUSALS[result.reason] + hint), isError: true };
+      }
+      if (result.outcome === 'thread_taken') {
+        return ok(
+          `A task (${result.taskId}) already works in the thread under that message, so nothing new was started. It has the request. Do not answer the request in the stream.`,
+        );
+      }
+      if (result.outcome === 'started') {
+        logger.agentAction(agent.def.id, 'Started work', `${result.taskId} for ${args.request}`);
+      }
+      task.touch();
+      return ok(
+        (result.outcome === 'started'
+          ? `Work started (task ${result.taskId}) in the thread under that message. `
+          : `Work for that message was already started (task ${result.taskId}); nothing new was started. `) +
+          'It answers there, so do not answer this request in the stream. Finish with report_completion() and no message, unless another message still needs a reply from you.',
       );
     },
   );
@@ -3944,7 +4026,7 @@ function createMountRepoTool(agent: Agent, task: Task) {
 /**
  * Task orchestration (completion, edit mode, max mode, usage, repos, triggers).
  *
- * A home coordinates and does not work: it can finish its turn, see its usage and read which triggers exist. Edit mode, max mode, repositories and every trigger change belong to a work task, which has the thread their approval cards need.
+ * A home coordinates and does not work: it can finish its turn, hand a request to a work task (`start_work`, which only a home is given), see its usage and read which triggers exist. Edit mode, max mode, repositories and every trigger change belong to a work task, which has the thread their approval cards need.
  */
 export function createOrchestrationMcpServer(agent: Agent, task: Task) {
   if (task.metadata.home) {
@@ -3953,6 +4035,7 @@ export function createOrchestrationMcpServer(agent: Agent, task: Task) {
       version: '1.0.0',
       tools: [
         createReportCompletionTool(agent, task),
+        createStartWorkTool(agent, task),
         createGetTaskUsageTool(task),
         createListTriggersTool(task),
         createGetTriggerTool(task),
