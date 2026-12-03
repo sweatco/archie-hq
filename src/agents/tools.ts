@@ -13,9 +13,10 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { tool, createSdkMcpServer } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import type { AttachedRepo, SlackThreadMessage } from '../types/task.js';
+import type { AttachedRepo, SlackThreadMessage, WorkOutcome } from '../types/task.js';
 import type { Task } from '../tasks/task.js';
 import type { StartWorkRefusal, StartWorkResult } from '../tasks/start-work.js';
+import { WORK_SUMMARY_MAX_CHARS } from '../tasks/outcomes.js';
 import type { Agent } from './agent.js';
 import { WORK_BRIEF_MAX_CHARS } from './prompts.js';
 import { isAutoMergeRepo } from './registry.js';
@@ -871,14 +872,38 @@ function createRequestMaxModeTool(agent: Agent, task: Task) {
   );
 }
 
+/** The part of `report_completion` that only work started by a home has: how the work stands, for the home to say in the stream. */
+const OUTCOME_PARAMS = {
+  outcome: z
+    .enum(['done', 'needs_input', 'failed'])
+    .optional()
+    .describe(
+      'How the work stands for the person who asked, when this turn changed it. `done`: finished, the result is in the thread. `needs_input`: you cannot go on until the person answers something only they can. `failed`: you stopped short of a result and cannot get further alone. ' +
+        'Leave it out when nothing changed: you answered a follow-up, or you wait on something other than the person.',
+    ),
+  summary: z
+    .string()
+    .max(WORK_SUMMARY_MAX_CHARS)
+    .optional()
+    .describe(
+      'With `outcome`: one line for the home to pass on. For `done`, the result and the link that matters (a pull request, a document). For `needs_input`, what you need from the person. For `failed`, what stopped the work.',
+    ),
+};
+
 function createReportCompletionTool(agent: Agent, task: Task) {
+  // Only work that a home started has a home to tell. Every other task keeps the tool it had.
+  const reports = !!task.metadata.started_by;
   return tool(
     'report_completion',
-    'Finish your turn when waiting only on the user (not on any agent). If a message is provided, it is posted first. Omit it to finish silently.',
+    'Finish your turn when waiting only on the user (not on any agent). If a message is provided, it is posted first. Omit it to finish silently.' +
+      (reports
+        ? " This task was started by its conversation's home, which does not see this thread: when the work is finished, blocked on the person or stopped short, say so with `outcome` and a one-line `summary`, and the home tells the main conversation."
+        : ''),
     {
       message: z.string().optional().describe('Optional message to post to Slack before finishing'),
+      ...(reports ? OUTCOME_PARAMS : {}),
     },
-    async (args) => {
+    async (args: { message?: string; outcome?: WorkOutcome; summary?: string }) => {
       const agentName = agent.def.id;
       // Idempotency: task already parked/stopped — nothing to do.
       if (!task.isActive) {
@@ -944,6 +969,10 @@ function createReportCompletionTool(agent: Agent, task: Task) {
       // no synchronous peer-gate races the Stop-hook boundary. The agent must end
       // its turn now: that's what lets the system reach quiescence and park.
       task.setCompletionIntent();
+      // Reported once the thread has the message, so the stream never hears of a result the thread lacks.
+      if (reports && args.outcome) {
+        await task.reportOutcome(args.outcome, args.summary?.trim() || args.message || '');
+      }
       if (args.message && mutedDefault) {
         return ok(
           `${formatMutedTargetRefusal(mutedDefault.channel_name)}\n\n` +
