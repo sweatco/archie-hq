@@ -28,6 +28,8 @@ const STATE_BY_STATUS: Record<TaskStatus, ChannelWorkRow['state']> = {
 export function workRowFromMetadata(
   metadata: TaskMetadata,
 ): { conversation: string; row: ChannelWorkRow } | null {
+  // A home is the conversation, not a piece of work in it.
+  if (metadata.home) return null;
   const channels = metadata.channels ?? {};
   const destination =
     metadata.memory_destination ??

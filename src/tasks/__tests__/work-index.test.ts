@@ -140,6 +140,16 @@ describe('workRowFromMetadata', () => {
     expect(workRowFromMetadata(homed)).toBeNull();
     expect(workRowFromMetadata(elsewhere)).toBeNull();
   });
+
+  // A home can be handed a thread link by a future change and must still not list itself: the index is the conversation's work, and a home is the conversation.
+  it('gives no row to a home, even one with a thread in its conversation', () => {
+    const home = metadata('task-home', 'C1', '100.1', {
+      home_channel: { channel_id: 'C1', channel_name: 'c1' },
+      home: { seen_ts: [] },
+    });
+
+    expect(workRowFromMetadata(home)).toBeNull();
+  });
 });
 
 describe('recordWorkRow', () => {

@@ -369,6 +369,36 @@ describe('handleTaskCompleted() — end-to-end integration', () => {
     expect(existsSync(activityPath)).toBe(false);
   });
 
+  // A home parks after every reply and never finishes. Extracting on each park would summarise the same growing stream over and over as if it were one finished task.
+  it('extracts nothing for a home, and leaves nothing pending', async () => {
+    await writeFile(
+      join(sessionsDir, TASK_ID, 'shared', 'metadata.json'),
+      JSON.stringify(
+        {
+          ...METADATA,
+          channels: {},
+          default_channel: null,
+          home_channel: { channel_id: 'C1', channel_name: 'general' },
+          home: { seen_ts: ['1700000000.123456'] },
+        },
+        null,
+        2,
+      ),
+      'utf-8',
+    );
+
+    handleTaskCompleted(TASK_ID);
+    // Queued behind the extraction pass, so it resolves once the pass has run.
+    await enqueueMemoryWrite(() => Promise.resolve());
+
+    expect(classifySlackMemoryScope).not.toHaveBeenCalled();
+    expect(lifecycleState.transcriptReads).toBe(0);
+    expect(runExtraction).not.toHaveBeenCalled();
+    expect(await readPending()).toEqual([]);
+    expect(existsSync(join(publicTasksDir, `${TASK_ID}.md`))).toBe(false);
+    expect(existsSync(activityPath)).toBe(false);
+  });
+
   it('does not classify, read, or extract while memory is unavailable', async () => {
     lifecycleState.ready = false;
 

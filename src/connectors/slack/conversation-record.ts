@@ -109,11 +109,15 @@ export function renderConversationRecord(record: ConversationRecord): string {
   );
 }
 
-/** The record block for the system prompt, or '' when the flag is off or the task has no Slack destination. Never throws: it runs inside every spawn. */
+/**
+ * The record block for the system prompt, or '' when the task has no Slack destination or the flag is off. Never throws: it runs inside every spawn.
+ *
+ * A home gets the record whatever the flag says. The record is what a home remembers its conversation by: its SDK session can be lost, and nothing it must know may live only there.
+ */
 export async function buildConversationRecordPromptSection(
   metadata: TaskMetadata,
 ): Promise<string> {
-  if (!isConversationRecordEnabled()) return '';
+  if (!isConversationRecordEnabled() && !metadata.home) return '';
   try {
     const record = await buildConversationRecord(metadata);
     return record ? renderConversationRecord(record) : '';
