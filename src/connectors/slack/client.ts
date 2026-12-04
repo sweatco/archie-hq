@@ -270,7 +270,11 @@ export async function postSlackMessage(
 }
 
 /**
- * Upload one or more files via `files.uploadV2`.
+ * Upload files via `files.uploadV2`, one call per file, so each file is its own message.
+ *
+ * Slack can accept a call that completes several files and never share them: the
+ * share is lost when a file finishes processing while `files.completeUploadExternal`
+ * is still running, and that call takes longer with every file it completes.
  *
  * No accompanying text — uploadV2 does not support the `markdown` block type
  * we use elsewhere, so callers post narrative text via `postSlackMessage`
@@ -295,11 +299,13 @@ export async function postSlackFiles(args: {
   }
   const client = getSlackClient();
   try {
-    await client.files.uploadV2({
-      channel_id: channel,
-      ...(threadTs ? { thread_ts: threadTs } : {}),
-      file_uploads: files.map((f) => ({ file: f.path, filename: f.filename })),
-    });
+    for (const file of files) {
+      await client.files.uploadV2({
+        channel_id: channel,
+        ...(threadTs ? { thread_ts: threadTs } : {}),
+        file_uploads: [{ file: file.path, filename: file.filename }],
+      });
+    }
   } catch (uploadErr) {
     const errAny = uploadErr as { code?: string; data?: unknown; message?: string };
     logger.warn(

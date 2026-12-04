@@ -210,6 +210,8 @@ There is no `post_to_slack` MCP tool and no event-bus subscription that ferries 
 
 `@<U…:Real Name>` mention syntax used in agent prompts is converted back to Slack's `<@U…>` form by `restoreMentions` inside `postSlackMessage` so notifications fire correctly.
 
+`postSlackFiles` uploads each file in its own `files.uploadV2` call, so each file arrives as its own message. Slack can accept a call that completes several files and never share them: the share is lost when a file finishes processing while `files.completeUploadExternal` is still running, and that call takes longer with every file it completes.
+
 ## Message Footer
 
 Every user-facing message carries a small grey footer: `task-<id> · <model>` — the model the task's one agent is running on (e.g. `task-20260626-2130-a3f9k2 · Opus 5.5`). It is built once per send by `Task.buildUserFooter()`, which prefers the **concrete model the SDK resolved the alias to** — recorded at session `init` via `Task.recordResolvedModel()`, so `opus` shows as its real version and a max-mode swap (which starts a fresh session) follows it to `Fable 5.2`. It falls back to the configured alias (`resolveAgentModel`, shared with `spawn.ts`) before the first `init`, so the footer is right even before the process spawns. Labels are then derived by `modelDisplayLabel` in `src/agents/model-label.ts`, which **parses** any model id generically — drops the `claude-`/`anthropic/` prefix, capitalises the family, dots up to two numeric version segments, drops the date, and renders the `[1m]` 1M-context marker as `(1M)` — so a brand-new model version renders correctly with no code change (there is no per-version lookup table). Delivered to both surfaces:

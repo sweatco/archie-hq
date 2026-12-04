@@ -23,6 +23,7 @@ const slackApi = {
   pins: { list: vi.fn() },
   reactions: { get: vi.fn(), add: vi.fn() },
   chat: { update: vi.fn() },
+  files: { uploadV2: vi.fn() },
 };
 
 // WebClient is used with `new`, so the mock implementation must be a regular
@@ -135,6 +136,55 @@ describe('addReaction', () => {
 
     await expect(client.addReaction('C1', '1.0', 'thumbsup')).resolves.toBeUndefined();
     expect(slackApi.reactions.add).not.toHaveBeenCalled();
+  });
+});
+
+describe('postSlackFiles', () => {
+  const upload = {
+    channel: 'D1',
+    threadTs: '1.0',
+    files: [
+      { path: '/tmp/a.md', filename: 'a.md' },
+      { path: '/tmp/b.md', filename: 'b.md' },
+    ],
+  };
+
+  it('uploads each file in its own call, in order', async () => {
+    slackApi.files.uploadV2.mockResolvedValue({ ok: true });
+
+    await expect(client.postSlackFiles(upload)).resolves.toBeUndefined();
+
+    expect(slackApi.files.uploadV2.mock.calls).toEqual([
+      [
+        {
+          channel_id: 'D1',
+          thread_ts: '1.0',
+          file_uploads: [{ file: '/tmp/a.md', filename: 'a.md' }],
+        },
+      ],
+      [
+        {
+          channel_id: 'D1',
+          thread_ts: '1.0',
+          file_uploads: [{ file: '/tmp/b.md', filename: 'b.md' }],
+        },
+      ],
+    ]);
+  });
+
+  it('stops at the first failed upload and propagates it', async () => {
+    const failure = new Error('connection reset');
+    slackApi.files.uploadV2.mockRejectedValue(failure);
+
+    await expect(client.postSlackFiles(upload)).rejects.toBe(failure);
+    expect(slackApi.files.uploadV2).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves dry-run suppression', async () => {
+    client.setSlackDryRun(true);
+
+    await expect(client.postSlackFiles(upload)).resolves.toBeUndefined();
+    expect(slackApi.files.uploadV2).not.toHaveBeenCalled();
   });
 });
 
