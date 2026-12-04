@@ -284,7 +284,8 @@ export interface ToolApprovalPort {
    * Post the Slack approval and park the task. Returns `'posted'`, or
    * `'already-pending'` when a different request is outstanding (one at a
    * time — a queue of pending approvals is something a human learns to clear
-   * rather than read).
+   * rather than read), or `'unavailable'` when this task has nowhere to put an
+   * approval card (a home, which has no thread): nothing was posted or parked.
    */
   requestApproval(request: {
     digest: string;
@@ -292,7 +293,7 @@ export interface ToolApprovalPort {
     tool: string;
     summary: string;
     heading: string;
-  }): Promise<'posted' | 'already-pending'>;
+  }): Promise<'posted' | 'already-pending' | 'unavailable'>;
 }
 
 /**
@@ -382,6 +383,13 @@ async function decideCall(
     return deny(
       `Another tool call is already waiting for approval on this task. One request is resolved at a ` +
         `time — wait for the outstanding one to be approved or denied.`,
+    );
+  }
+
+  if (outcome === 'unavailable') {
+    return deny(
+      `\`${call.tool}\` needs human approval, and an approval can only be requested from a work thread, not from here. ` +
+        `Nothing ran and nothing was posted. Tell the person this request needs a thread of its own.`,
     );
   }
 

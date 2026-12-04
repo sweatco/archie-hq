@@ -65,6 +65,25 @@ describe('buildSessionResetNotice', () => {
     expect(notice).toContain('continue the work from what the log shows');
   });
 
+  // A home has neither a thread nor a reason to re-read anything first: its conversation is rebuilt into the prompt of the very session this notice lands in.
+  it('points a home at the conversation record, not at a thread or the log', () => {
+    const notice = buildSessionResetNotice(
+      metadata({
+        home: { seen_ts: [] },
+        home_channel: { channel_id: 'D0HOME001', channel_name: 'igor' },
+      }),
+    );
+
+    expect(notice).toContain('no memory');
+    expect(notice).toContain('<conversation_record>');
+    expect(notice).toContain('read_channel_history (channel D0HOME001)');
+    expect(notice).not.toContain('read_thread');
+    expect(notice).not.toContain('knowledge.log');
+    // Nothing a home cannot have: it mounts no repositories and holds no approvals.
+    expect(notice).not.toContain('Repositories attached');
+    expect(notice.split('\n').length).toBeLessThan(20);
+  });
+
   it('falls back to a linked Slack thread when the originating channel is not one', () => {
     const notice = buildSessionResetNotice(slackTask({ default_channel: 'cli:local' }));
 

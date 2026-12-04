@@ -78,6 +78,8 @@ Slack webhook (POST /webhooks/slack)
         - fetchSlackThread() — full thread history; redaction applied at render time
         - findTaskByThread(threadId):
             existing task -> Task.get() + append() + sendMessage(AGENT_PROMPTS.inboundActivity(entries))
+            no task, ARCHIE_HOME on, and a top-level (app_mention OR DM) message
+              -> withHome() + appendStreamMessage() + sendMessage(AGENT_PROMPTS.streamRequest(entries))
             no task, and (app_mention OR DM OR rootAuthorWasBot), and the thread
               carries >=1 visible message
               -> Task.create() + append() + sendMessage(AGENT_PROMPTS.inboundNewTask(entries))
@@ -86,17 +88,19 @@ Slack webhook (POST /webhooks/slack)
         - fire-and-forget title generation (Haiku) on first message
 ```
 
+With `ARCHIE_HOME=true`, a top-level message addressed to Archie goes to the conversation's [home](slack-integration.md#home), a long-lived task that answers in the stream, instead of starting a task of its own. A home is an ordinary `Task` with `metadata.home` set: it runs the same PM session, parks through `complete()` after every reply and is reopened by the next stream message, so its lifecycle below is the usual one repeated. It is found through the channel store and never through `findTaskByThread`.
+
 Thread replies without an @mention are handled via the `message` listener and follow the same pipeline. In channels, messages containing the bot mention are skipped by the `message` handler (`app_mention` handles them); in DMs the `message` handler processes them too, because `app_mention` does not fire for DMs.
 
 ### Wakes carry their content
 
-`task.append()` returns the lines it just wrote to `knowledge.log`, and the caller hands **those same strings** to the PM inline through a builder in `src/agents/prompts.ts` (`inboundNewTask`, `inboundActivity`, `githubActivity`, `systemNotice`, `triggered`, `reminder`, `recovery`, `reinforcePM`). The PM is never told to go and read a file. One renderer produces both copies, so the author line, the `msg:<ts>` id, the `[Attachments: …]` suffix and the redaction placeholder are identical in the log and in the PM's stream.
+`task.append()` returns the lines it just wrote to `knowledge.log`, and the caller hands **those same strings** to the PM inline through a builder in `src/agents/prompts.ts` (`inboundNewTask`, `inboundActivity`, `streamRequest`, `githubActivity`, `systemNotice`, `triggered`, `reminder`, `recovery`, `reinforcePM`). The PM is never told to go and read a file. One renderer produces both copies, so the author line, the `msg:<ts>` id, the `[Attachments: …]` suffix and the redaction placeholder are identical in the log and in the PM's stream.
 
 ### The one-time migration notice
 
 Every wake is enqueued in one place — `Task.deliver()`, the body `sendMessage()` runs under the activation lock — so Slack messages, API follow-ups, GitHub events, triggers, reminders, approval notices (`notifyPm`) and the startup recovery prompt all pass through it. When the task carries `migration_notice_pending` (a folder written by the pre-flattening engine, flagged on load — see [persistence.md](persistence.md#metadata-schema)), `deliver()` prefixes that wake with `buildMigrationNotice()` from `src/agents/prompts.ts`, clears the flag and flushes metadata synchronously, so the notice lands exactly once even if the process dies before the PM answers. It states that the PM is now the only agent on the task, names the removed inter-agent tools, points delegation at the `Agent` tool, lists the repos mounted into the task with their clone paths, branches and edit-mode state, and tells the PM to continue from the conversation rather than re-asking the user.
 
-A sibling notice covers the other way a PM loses its history: when resuming the SDK session fails, the session-recovery block in `src/agents/spawn.ts` clears the session id and retries fresh, and `recoverable.reset()` prefixes the replayed wake with `buildSessionResetNotice()` — the same repos and approvals blocks, plus where the lost conversation is still readable back (`read_thread` on the task's own thread, or `shared/knowledge.log` for a CLI or API task) — so the fresh session rebuilds context in the same turn it acts on, whether the resume failed mid-task or at startup recovery. Nuclear recovery is not this case: it resumes the persisted session rather than clearing it.
+A sibling notice covers the other way a PM loses its history: when resuming the SDK session fails, the session-recovery block in `src/agents/spawn.ts` clears the session id and retries fresh, and `recoverable.reset()` prefixes the replayed wake with `buildSessionResetNotice()` — the same repos and approvals blocks, plus where the lost conversation is still readable back (`read_thread` on the task's own thread, or `shared/knowledge.log` for a CLI or API task; a home is pointed at the conversation record already in its prompt) — so the fresh session rebuilds context in the same turn it acts on, whether the resume failed mid-task or at startup recovery. Nuclear recovery is not this case: it resumes the persisted session rather than clearing it.
 
 ### GitHub Events
 
@@ -276,6 +280,7 @@ Both `stop()` and `complete()`:
 5. Remove the task's clones when `edit_allowed !== true`
 6. Clear the `:eyes:` acks and the Slack status indicator
 7. Flush metadata with the new status
+8. Update the task's row in the conversation's [work index](persistence.md#work-index)
 
 ### Deferred teardown
 
@@ -283,7 +288,7 @@ Both `stop()` and `complete()`:
 
 ### Wall-clock timeout
 
-A 60-second interval checks elapsed time against `budgets.taskTimeoutMs` (60 minutes by default; override with `ARCHIE_TASK_TIMEOUT_MS`, which ignores anything that is not a positive integer so the backstop cannot be switched off by a typo). On expiry it posts one generic pause message, calls `complete()`, and then aborts the agent's process, because `complete()` alone leaves an idle PM's background workers running. It also sets `cap_pause_notice_pending`, so the wake that reopens the task is prefixed with `AGENT_PROMPTS.capPauseNotice`: the time limit stopped the work, not a person.
+A 60-second interval checks elapsed time against `budgets.taskTimeoutMs` (60 minutes by default; override with `ARCHIE_TASK_TIMEOUT_MS`, which ignores anything that is not a positive integer so the backstop cannot be switched off by a typo). On expiry it posts one generic pause message (not for a [home](slack-integration.md#home), whose stream is no place for a notice about the machinery), calls `complete()`, and then aborts the agent's process, because `complete()` alone leaves an idle PM's background workers running. It also sets `cap_pause_notice_pending`, so the wake that reopens the task is prefixed with `AGENT_PROMPTS.capPauseNotice`: the time limit stopped the work, not a person.
 
 ---
 

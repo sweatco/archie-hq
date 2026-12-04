@@ -70,6 +70,21 @@ export function isAckableEvent(eventType: string, channelId: string): boolean {
   return eventType === 'app_mention' || channelId.startsWith('D');
 }
 
+/**
+ * Whether an inbound event is a stream request: a top-level message addressed to Archie. With homes enabled, the conversation's home answers it in the stream instead of a new task answering it in a thread.
+ *
+ * Addressed is what `isAckableEvent` already means — any message of a 1:1 DM, and an @mention anywhere else. Top-level excludes a reply inside a thread: that goes to the work task that owns the thread, or starts one, exactly as it does without a home.
+ */
+export function isStreamRequest(event: {
+  type: string;
+  channel: string;
+  ts: string;
+  thread_ts?: string;
+}): boolean {
+  const isThreadReply = !!event.thread_ts && event.thread_ts !== event.ts;
+  return !isThreadReply && isAckableEvent(event.type, event.channel);
+}
+
 /** The parts of an inbound `message` event the routing predicates below read. `type` is checked one level up, in `shouldForwardMessageEvent`, so the two question-specific predicates don't require it. */
 interface MessageEventShape {
   subtype?: string;

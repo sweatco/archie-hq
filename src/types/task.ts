@@ -131,6 +131,22 @@ export interface SlackChannel extends ChannelBase {
   forwardNotifiedUsers?: string[];
 }
 
+/**
+ * What a home keeps about its stream — the counterpart of what a thread task keeps on its `SlackChannel`, for a task that has no thread of its own.
+ */
+export interface HomeState {
+  /** Stream messages already taken in, oldest first and bounded, so a redelivered Slack event is not answered twice. A list and not a watermark: two events can be handled out of order, and a watermark would drop the earlier one. */
+  seen_ts: string[];
+  /** The stream message currently holding the `:eyes:` acknowledgment. */
+  ack_ts?: string;
+  /** Snapshot of last observed Slack-Connect / shared-channel state for the conversation. */
+  isShared?: boolean;
+  /** User IDs already shown the shared-channel ephemeral warning in this conversation's stream. */
+  warnedUsers?: string[];
+  /** User IDs already shown the forward-from-external ephemeral notice in this conversation's stream. */
+  forwardNotifiedUsers?: string[];
+}
+
 /** GitHub channel — a PR conversation */
 export interface GitHubChannel extends ChannelBase {
   type: 'github';
@@ -281,11 +297,15 @@ export interface TaskMetadata {
   channels: Record<string, Channel>; // Active message delivery targets, keyed by channel ID
   default_channel: string | null; // Channel ID of the originating channel (null for CLI-originated tasks)
   /**
-   * The Slack channel a trigger-fired task is homed in. Written only by `fireTrigger`, from the binding on an approved trigger — never from a model input.
+   * The Slack channel a task without a thread is homed in. Written by `fireTrigger`, from the binding on an approved trigger, and by `Task.createHome`, from the conversation the home is for — never from a model input.
    *
-   * It answers two questions for a task that has no thread yet: where the task opens its own thread (its first user-facing agent message becomes that thread's root), and whose standing context applies before that thread exists.
+   * For a trigger-fired task it answers two questions while no thread exists yet: where the task opens its own thread (its first user-facing agent message becomes that thread's root), and whose standing context applies before then. A home never opens a thread, so for it this is simply the conversation it lives in.
    */
   home_channel?: { channel_id: string; channel_name: string };
+  /**
+   * Present on a home, and only there. A home is the one long-lived task of the Slack conversation in `home_channel`: it has no thread of its own, is found through the channel store, takes the top-level messages addressed to Archie there and replies in the stream. See `src/tasks/home.ts`.
+   */
+  home?: HomeState;
   /** Immutable Slack destination. Live memory authorization is never persisted. */
   memory_destination?: TaskMemoryDestination;
   memory_authors?: Record<string, string>;
@@ -298,6 +318,10 @@ export interface TaskMetadata {
     content: string;
     requested_at: string;
   };
+  /** Author of the Slack message that created the task. */
+  requested_by?: { id: string; name: string };
+  /** Excerpt of the last message an agent posted to the user. */
+  last_reply?: string;
   title?: string; // AI-generated one-line summary; absent on pre-feature tasks
   slack_title_pending?: string; // channel key of the DM thread whose session has not taken `title` yet
   slack_threads?: SlackThreadRef[]; // Legacy — only present on old tasks loaded from disk, removed after migration

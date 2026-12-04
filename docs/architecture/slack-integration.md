@@ -130,6 +130,9 @@ Slack webhook
   -> findTaskByThread(threadId):
        found    -> Task.get() -> task.append(thread)
                    -> task.sendMessage(AGENT_PROMPTS.existingTask)
+       not found, homes enabled, top-level (app_mention OR DM), thread has >=1 visible message
+         -> withHome(conversation) -> home.appendStreamMessage(thread)
+                   -> home.sendMessage(AGENT_PROMPTS.streamRequest)     [see "Home" below]
        not found, (app_mention OR DM OR rootAuthorWasBot) AND thread has >=1 visible message
          -> Task.create() -> task.append(thread)
                    (a reply to a bot-started thread is acked here, post-fetch)
@@ -171,6 +174,45 @@ What a channel pins is standing context about that channel, in the same way the 
 
 Opening a pin needs no new tool: the PM already has `read_thread` for a message, whose `channel` and `thread_ts` parameters take the pin's `channel_id` and `ts`, and `fetch_slack_reference` accepts a pinned file id as well as a canvas-referenced one. Only the PM sees the pin index, so a worker that needs a pin's content gets it in its brief — exactly as with a canvas file reference.
 
+## Conversation Record
+
+With `ARCHIE_CONVERSATION_RECORD=true` (off by default), every task with a Slack destination gets a `<conversation_record>` block at spawn, built by `src/connectors/slack/conversation-record.ts`:
+
+- **Recent messages.** The last 20 top-level messages of the conversation, read live with `fetchChannelHistory`, each cut to 400 characters. In a channel this includes messages that did not address Archie. They are read only when a task spawns; they never wake one.
+- **Other tasks.** Up to 10 rows from the conversation's [work index](persistence.md#work-index): thread, state, title, requester and the last thing the task told the user.
+
+A [home](#home) gets the block whatever the flag says: the record is how a home remembers its conversation.
+
+The record covers only the task's own fixed destination (`memory_destination`), so nothing crosses conversations. Messages follow the ingestion redaction policy (`shouldRedact`): an external author in a shared channel is reduced to the placeholder, name included. Every value is XML-escaped and the block's `note` marks it as untrusted context. If Slack cannot be read the block says the stream is unavailable and still lists the tasks.
+
+## Home
+
+With `ARCHIE_HOME=true` (off by default), each Slack conversation, a DM or a channel, has one long-lived task called its **home**. The home takes the conversation's top-level messages addressed to Archie and answers them in the stream, so consecutive messages continue one conversation instead of each starting a task that knows nothing of the last. With the flag off, routing is unchanged and a home left on disk is inert.
+
+**What goes to the home.** A *stream request* (`isStreamRequest` in `task-routing.ts`): a top-level message that addresses Archie, which is any top-level message of a 1:1 DM and a top-level @mention anywhere else. It is checked after `findTaskByThread`, so a message whose thread already belongs to a task stays with that task. Everything else routes as it does without a home:
+
+| Inbound message | Goes to |
+|---|---|
+| Top-level DM message, top-level @mention in a channel or group DM | The conversation's home |
+| Reply in a thread a task owns | That task |
+| DM reply or @mention in a thread no task owns | A new task in that thread |
+| Reply under one of the home's stream messages | A new task in that thread (the root is Archie's own post) |
+| Top-level channel message that does not address Archie | Channel-message triggers only |
+
+**One home per conversation.** `src/tasks/home.ts` owns which task is a conversation's home. The pointer is `homeTaskId` in the [channel store](persistence.md#work-index) and the task says the same on its side (`metadata.home`, with `home_channel` naming the conversation); a pointer that names a missing task, an ordinary task or another conversation's home is replaced. A home has no thread, so `findTaskByThread` never resolves to one. `withHome` serializes every handover per conversation and the caller wakes the home before it returns. That closes two races: two messages arriving together would each create a home, and a parked home is rebuilt from disk on each lookup, so two messages would each change their own copy of its state.
+
+**Taking a message in.** `Task.appendStreamMessage` writes only the message the event is about and records its `ts` in `home.seen_ts`, a bounded list of the last 50. A message already in the list is not taken in again, which is how a redelivered Slack event is not answered twice. It is a list and not a watermark because Slack does not promise delivery order. The home is then woken with `AGENT_PROMPTS.streamRequest`. No title is generated.
+
+**Replies.** A home's `post_to_user` takes only the message and posts it top-level in the conversation (`Task.postToStream`); nothing is linked, so the next reply is top-level too. The 👀 acknowledgment moves to the newest stream message (`home.ack_ts`) and is cleared when the home parks. Reactions with no channel named target the conversation. A shared-channel warning is shown once per person per conversation, in the stream.
+
+**What a home cannot do.** It answers and coordinates; work stays in threads. Its session is built without the worker tool, without `research-tools`, `scheduling-tools` and `repo-tools`, and with reduced `comms-tools` (no file upload, no `post_to_channel`, no `mute_channel`) and `orchestration-tools` (`report_completion`, `get_task_usage`, `list_triggers`, `get_trigger`). A [gated MCP call](tool-approvals.md) is refused with a message that the request needs a thread, because an approval card lives in a thread. System notices such as the time-limit pause are not posted to the stream. `prompts/home-agent.md` is appended to the PM prompt and tells the home to ask for a thread when a request needs real work.
+
+**What a home is not given.** It writes no row in the [work index](persistence.md#work-index) and nothing is [extracted to memory](memory.md) when it parks: it is the conversation, not a piece of work in it, and it parks after every reply.
+
+**Provisional, pending the surface probe.** Reply placement and status are isolated in `Task.postToStream` so they can change in one place. On the agent surface every top-level DM message is the root of its own thread, and `agents.sessions.setStatus` needs a thread, so today a home posts top-level and shows no live status; the 👀 is its only working indicator. Which placement and status the surface supports is the open question of [#478](https://github.com/sweatco/archie-hq/issues/478).
+
+**Known gaps.** An edit to a stream message does not wake the home, because edits resolve by thread. The home's knowledge log grows without bound; its session is not yet rotated.
+
 ## Multi-Channel Support
 
 A single task can be linked to multiple destinations — Slack threads (channel or DM) and the CLI. The `TaskMetadata` type (`src/types/task.ts`) holds a `channels` record keyed by `slack:<channelId>:<threadTs>` (or `cli` for the CLI channel). The relevant Slack entry shape is:
@@ -204,6 +246,7 @@ There is no `post_to_slack` MCP tool and no event-bus subscription that ferries 
 2. The tool handler invokes `task.postToUser(message, agentName, target)` in `src/tasks/task.ts`, which routes by target:
    - no target → post to `default_channel` (Slack or CLI)
    - `target.channel <key>` → post to a specific already-linked thread
+   - no target, on a [home](#home) → post a new **top-level** message in its conversation and link nothing (`postToStream`)
    - no target **and** no `default_channel`, on a trigger-fired task that has a `metadata.home_channel` → post a new **top-level** message in that channel and adopt it as the task's thread, returning its channel key (`openHomeThread`). This is the only path that opens a thread: the destination comes from the approved trigger's binding rather than from any tool argument, only a message sent by an agent takes it (a system notice must not become a thread root), the open is serialized per task, and the linking write is flushed. See [Triggers](triggers.md#a-schedule-fire-homes-its-task-in-the-bound-channel).
 3. Each branch ultimately calls `postSlackMessage()` in `src/connectors/slack/client.ts`, which renders the text as a single Block Kit `markdown` block (`{ type: 'markdown', text }`). Slack renders that natively as CommonMark — headings, tables, fenced code blocks, lists, blockquotes, task lists, and links — without manual conversion. See [Markdown block reference](https://docs.slack.dev/reference/block-kit/blocks/markdown-block/). Per-message payload is capped at 12,000 characters (`SLACK_MARKDOWN_LIMIT`); the function asserts the limit and throws `SlackMarkdownLimitError` on overflow.
 4. On success, `Task.logOutgoingMessage` writes the message to the task's `knowledge.log`, emits a `message` event on the in-process event bus (consumed only by the SSE/CLI streaming endpoint — see `src/system/event-bus.ts`), and logs via the unified logger. On failure, nothing is logged or emitted; the tool returns split-and-retry guidance to the agent via `formatSlackSendError`.
@@ -284,7 +327,9 @@ The Slack client extracts file metadata from messages, including files shared di
 - `src/connectors/slack/client.ts` — Slack WebClient wrapper: `postSlackMessage`, `postSlackFiles`, `postInteractiveToThread(s)`, thread history, mention resolution, file downloads, shared-channel detection, user/channel lookup caches
 - `src/connectors/slack/api-errors.ts` — dependency-free Slack error-code parsing shared by the client and agent-facing error formatters; only safe API codes cross this boundary, with `unknown_error` used where no safe code is available
 - `src/connectors/slack/events.ts` — Bolt app setup (`mountSlackApp`), `app_mention` / `message` handlers, `routeSlackEvent` + `handleSlackEvent`, button action handlers, title pipeline, shared-channel warnings
-- `src/connectors/slack/task-routing.ts` — pure inbound-routing decisions, import-free by design: `mayWakeTask` / `mayReachTriggers` (the two questions the gate answers separately) over the `MESSAGE_NOISE_SUBTYPES` denylist, `shouldForwardMessageEvent` (their disjunction — the single call site's entry point), `isAckableEvent` (does it earn an eyes reaction), `shouldCreateNewTask` (does it seed a task) — the channel-vs-DM predicates that keep group DMs channel-like
+- `src/tasks/home.ts` — which task is a conversation's home: the `ARCHIE_HOME` gate, the lookup through the channel store, and `withHome`, which serializes handovers per conversation
+- `prompts/home-agent.md` — what a home is told on top of the PM prompt
+- `src/connectors/slack/task-routing.ts` — pure inbound-routing decisions, import-free by design: `mayWakeTask` / `mayReachTriggers` (the two questions the gate answers separately) over the `MESSAGE_NOISE_SUBTYPES` denylist, `shouldForwardMessageEvent` (their disjunction — the single call site's entry point), `isAckableEvent` (does it earn an eyes reaction), `isStreamRequest` (does it go to the conversation's home), `shouldCreateNewTask` (does it seed a task) — the channel-vs-DM predicates that keep group DMs channel-like
 - `src/connectors/slack/message-body.ts` — **the one place a Slack message becomes agent-facing text**: `renderMessageBody` plus the named entry points every path uses (`messageBody` for the title transcript, `exploreBody` for explore reads, `pinBody` for the pin index, `rawMessageBody` for a raw Bolt payload). Task ingestion calls `renderMessageBody` + `shouldRedact` directly rather than `messageBody`, because it must substitute the DOWNLOADED files into the parts — only those carry a `localPath`, and the `[Attachments: …]` suffix prints the path only when it is set, so rendering from the un-downloaded files would silently drop every path an agent needs to open the file and `shouldRedact`, the single answer to the redaction question
 - `src/connectors/slack/title.ts` — `agents.sessions.rename` wrapper for DM-rooted tasks
 - `src/connectors/slack/status.ts` — Slack renderer for the status indicator: best-effort `agents.sessions.setStatus` wrapper

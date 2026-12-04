@@ -153,7 +153,7 @@ export function buildMigrationNotice(metadata: MigrationNoticeInput): string {
 /**
  * The metadata a session-reset notice reads. Narrowed for the same reason as {@link MigrationNoticeInput} — the notice is a pure function of task state, buildable in a test from a handful of fields.
  *
- * `channels` and `default_channel` are here because the notice has to say WHERE the conversation it lost is readable back, and that differs by surface: a Slack-linked task has the whole exchange in its thread, a CLI or API task only in `knowledge.log`.
+ * `channels` and `default_channel` are here because the notice has to say WHERE the conversation it lost is readable back, and that differs by surface: a Slack-linked task has the whole exchange in its thread, a CLI or API task only in `knowledge.log`. `home` and `home_channel` are here for the third surface: a home's conversation is its stream, which the record in its prompt already carries.
  */
 export type SessionResetNoticeInput = Pick<
   TaskMetadata,
@@ -164,6 +164,8 @@ export type SessionResetNoticeInput = Pick<
   | 'pending_trigger_id'
   | 'channels'
   | 'default_channel'
+  | 'home'
+  | 'home_channel'
 >;
 
 /** The Slack thread this task speaks in — its originating channel when that is a Slack one, else any Slack channel it is linked to. `undefined` for a CLI or API task. */
@@ -184,6 +186,17 @@ function slackThreadOf(metadata: SessionResetNoticeInput): SlackChannel | undefi
  * Not to be confused with nuclear recovery, which RESUMES the persisted session (see `src/tasks/recovery.ts`) and therefore keeps its history.
  */
 export function buildSessionResetNotice(metadata: SessionResetNoticeInput): string {
+  if (metadata.home && metadata.home_channel) {
+    // A home loses nothing it needs: its conversation is rebuilt into the prompt on every spawn. So this says where to look, not that anything has to be re-read first.
+    return [
+      'SESSION RESET — the previous session could not be resumed. This is a FRESH session: it has no memory of earlier turns.',
+      '',
+      `You are still the home of this conversation. The \`<conversation_record>\` in your prompt holds its recent messages, your own earlier replies among them, and its work threads. Read further back with read_channel_history (channel ${metadata.home_channel.channel_id}) only if the message below needs it.`,
+      '',
+      'Answer the message below from that, rather than asking the person to repeat what the record shows.',
+    ].join('\n');
+  }
+
   const thread = slackThreadOf(metadata);
   const lines: string[] = [
     'SESSION RESET — the previous session could not be resumed. This is a FRESH session: it has no memory of anything said in this task so far.',
@@ -265,6 +278,12 @@ export const AGENT_PROMPTS = {
     entries.length === 0
       ? EXISTING_TASK
       : `New activity in a thread you are in — not necessarily a request for you:\n\n${block(entries)}\n\nDecide whether it is yours to answer before you decide what to say.`,
+
+  /**
+   * A top-level message addressed to Archie, handed to the conversation's home. It is addressed, so `inboundActivity`'s "is this for me" gate does not apply — but a home is woken by every such message, a thanks included, so silence stays an option.
+   */
+  streamRequest: (entries: readonly string[]): string =>
+    `New message for you in this conversation's stream:\n\n${block(entries)}\n\nAnswer it in the stream, or finish silently if it needs no reply.`,
 
   recovery:
     "Task was interrupted. Review the conversation for current state and continue where you left off. Messages that arrived while the process was down or dying may not be in your transcript — read `shared/knowledge.log` under this task's folder (a plain-text record of every message in and out) or the Slack thread, and answer anything there you have not already answered before concluding.",

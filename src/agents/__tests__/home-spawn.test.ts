@@ -1,0 +1,254 @@
+/**
+ * What a home is spawned with, read off the options the real spawn path hands the SDK.
+ *
+ * A home answers and coordinates and does no work. That is a prompt rule and a tool-set rule, and only the second one holds when the first is ignored, so these cases pin the servers and tools a home's session is built with, next to an ordinary task spawned the same way.
+ */
+import assert from 'node:assert/strict';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import type {
+  McpServerStatus,
+  Options,
+  SDKMessage,
+  SDKUserMessage,
+} from '@anthropic-ai/claude-agent-sdk';
+import type { AgentDef } from '../../types/agent.js';
+import type { TaskMetadata } from '../../types/task.js';
+
+type TestQuery = AsyncGenerator<SDKMessage, void, void> & {
+  mcpServerStatus: () => Promise<McpServerStatus[]>;
+  interrupt: () => Promise<undefined>;
+  close: () => void;
+};
+type QueryInput = { options: Options; prompt: AsyncGenerator<SDKUserMessage, void, void> };
+
+const { queryMock, root, fetchChannelHistory } = await vi.hoisted(async () => {
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const root = mkdtempSync(join(tmpdir(), 'archie-home-spawn-'));
+  process.env.ARCHIE_WORKDIR = root;
+  return {
+    queryMock: vi.fn<(input: QueryInput) => TestQuery>(),
+    root,
+    fetchChannelHistory:
+      vi.fn<typeof import('../../connectors/slack/client.js').fetchChannelHistory>(),
+  };
+});
+
+vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@anthropic-ai/claude-agent-sdk')>()),
+  query: queryMock,
+}));
+vi.mock('../../system/logger.js', () => ({
+  logger: {
+    agent: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    system: vi.fn(),
+    debug: vi.fn(),
+    agentToSlack: vi.fn(),
+  },
+  processAgentEventForLogging: vi.fn(),
+}));
+vi.mock('../../connectors/slack/client.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../connectors/slack/client.js')>()),
+  resolvePeopleFromTranscript: vi.fn().mockResolvedValue([]),
+  postSlackMessage: vi.fn().mockResolvedValue('1750000000.000100'),
+  fetchChannelHistory,
+  isChannelShared: vi.fn().mockResolvedValue(false),
+}));
+vi.mock('../../tasks/persistence.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../tasks/persistence.js')>()),
+  appendUsageRecord: vi.fn().mockResolvedValue(undefined),
+  appendMessageToUser: vi.fn().mockResolvedValue(undefined),
+}));
+vi.mock('../../connectors/slack/status.js', () => ({
+  setSlackThreadStatus: vi.fn().mockResolvedValue(undefined),
+}));
+
+import { Task, activeTasks, RUNTIME_VERSION } from '../../tasks/task.js';
+import { getSharedPath } from '../../tasks/persistence.js';
+import { expectDefined } from '../../test-support/assertions.js';
+
+const TaskCtor = Task as unknown as new (id: string, metadata: TaskMetadata, def: AgentDef) => Task;
+const PM = {
+  id: 'pm-agent',
+  key: 'pm',
+  role: 'PM',
+  expertise: '',
+  visibility: 'global',
+  isPm: true,
+  pluginName: 'core',
+  model: 'opus',
+} as AgentDef;
+
+const CONVERSATION = { channel_id: 'D0HOME001', channel_name: 'DM with Igor' };
+
+let spawned: Task[] = [];
+
+/** Build a task over `over`, wake it once, and return the options its session was started with. */
+async function spawnedOptions(over: Partial<TaskMetadata>): Promise<Options> {
+  const id = `task-20261203-0000-${randomUUID().slice(0, 6)}`;
+  await mkdir(getSharedPath(id), { recursive: true });
+  await writeFile(`${getSharedPath(id)}/knowledge.log`, '');
+  const task = new TaskCtor(
+    id,
+    {
+      task_id: id,
+      status: 'in_progress',
+      channels: {},
+      default_channel: null,
+      agent_sessions: {},
+      repositories: [],
+      runtime_version: RUNTIME_VERSION,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      ...over,
+    },
+    PM,
+  );
+  spawned.push(task);
+  const calls = queryMock.mock.calls.length;
+  await task.sendMessage('A message.');
+  await vi.waitFor(() => expect(queryMock.mock.calls.length).toBe(calls + 1));
+  return expectDefined(queryMock.mock.calls[calls])[0].options;
+}
+
+function homeMetadata(): Partial<TaskMetadata> {
+  return {
+    home_channel: CONVERSATION,
+    home: { seen_ts: [] },
+    memory_destination: { channel_id: CONVERSATION.channel_id },
+  };
+}
+
+function threadMetadata(): Partial<TaskMetadata> {
+  const key = `slack:${CONVERSATION.channel_id}:1.0`;
+  return {
+    channels: {
+      [key]: {
+        type: 'slack',
+        channel_id: CONVERSATION.channel_id,
+        thread_id: '1.0',
+        channel_name: CONVERSATION.channel_name,
+        last_processed_ts: '1.0',
+      },
+    },
+    default_channel: key,
+    memory_destination: { channel_id: CONVERSATION.channel_id },
+  };
+}
+
+function prompt(options: Options): string {
+  assert(typeof options.systemPrompt === 'string', 'Expected a plain system prompt');
+  return options.systemPrompt;
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  spawned = [];
+  delete process.env.ARCHIE_CONVERSATION_RECORD;
+  fetchChannelHistory.mockResolvedValue({
+    channel: { id: CONVERSATION.channel_id, name: CONVERSATION.channel_name },
+    messages: [],
+  });
+  // A session that starts and then waits to be stopped: these cases read the options, not a turn.
+  queryMock.mockImplementation(({ options }: QueryInput) => {
+    const stream = (async function* (): AsyncGenerator<SDKMessage, void, void> {
+      yield {
+        type: 'system',
+        subtype: 'init',
+        session_id: 'session-1',
+        model: 'claude-opus-5-5',
+        plugins: options.plugins?.map((plugin) => ({ name: 'core', path: plugin.path })),
+        mcp_servers: [],
+      } as unknown as SDKMessage;
+      const signal = expectDefined(options.abortController).signal;
+      if (!signal.aborted) {
+        await new Promise<void>((resolve) =>
+          signal.addEventListener('abort', () => resolve(), { once: true }),
+        );
+      }
+    })();
+    return Object.assign(stream, {
+      mcpServerStatus: async () => [],
+      interrupt: async () => undefined,
+      close: () => expectDefined(options.abortController).abort(),
+    });
+  });
+});
+
+afterEach(async () => {
+  for (const task of spawned) {
+    await task.stop();
+    await task.agent?.handle?.running;
+    await task.save(true);
+    activeTasks.delete(task.taskId);
+  }
+});
+
+afterAll(async () => {
+  await rm(root, { recursive: true, force: true });
+});
+
+describe('a home’s session', () => {
+  it('is told it is the conversation’s home, after the rules that section replaces', async () => {
+    const system = prompt(await spawnedOptions(homeMetadata()));
+
+    const section = system.indexOf("## You are this conversation's home");
+    expect(section).toBeGreaterThan(0);
+    // The section says "wherever the two disagree, this section wins", which only reads right after the PM rules it overrides and before the task context.
+    expect(section).toBeLessThan(system.indexOf('Current Task Context:'));
+    expect(system).toContain(
+      `Conversation: ${CONVERSATION.channel_name} (${CONVERSATION.channel_id}) — this task is its home and has no thread.`,
+    );
+    // The wording for a trigger-fired task, which shares `home_channel`, would tell a home its first message opens a thread.
+    expect(system).not.toContain('Channel(s): none yet');
+  });
+
+  it('carries the conversation record with the deployment flag off', async () => {
+    const system = prompt(await spawnedOptions(homeMetadata()));
+
+    expect(system).toContain(`<conversation_record channel_id="${CONVERSATION.channel_id}"`);
+  });
+
+  it('has no server for research, scheduling or repositories', async () => {
+    const servers = Object.keys((await spawnedOptions(homeMetadata())).mcpServers ?? {});
+
+    expect(servers).toEqual(expect.arrayContaining(['comms-tools', 'orchestration-tools']));
+    expect(servers).not.toContain('research-tools');
+    expect(servers).not.toContain('scheduling-tools');
+    expect(servers).not.toContain('repo-tools');
+  });
+
+  // The SDK's worker tool goes by both names across versions. A home that spawned a worker would be busy when the next message arrives, which is the thing a home exists to avoid.
+  it('cannot spawn workers', async () => {
+    const disallowed = (await spawnedOptions(homeMetadata())).disallowedTools ?? [];
+
+    expect(disallowed).toEqual(expect.arrayContaining(['Agent', 'Task']));
+  });
+});
+
+describe('an ordinary task, spawned the same way', () => {
+  it('is not told it is a home, and keeps its servers and its workers', async () => {
+    const options = await spawnedOptions(threadMetadata());
+    const system = prompt(options);
+    const servers = Object.keys(options.mcpServers ?? {});
+
+    expect(system).not.toContain("You are this conversation's home");
+    expect(system).not.toContain('<conversation_record');
+    expect(servers).toEqual(
+      expect.arrayContaining([
+        'comms-tools',
+        'orchestration-tools',
+        'research-tools',
+        'scheduling-tools',
+        'repo-tools',
+      ]),
+    );
+    expect(options.disallowedTools ?? []).not.toContain('Agent');
+    expect(options.disallowedTools ?? []).not.toContain('Task');
+  });
+});
