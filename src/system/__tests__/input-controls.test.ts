@@ -17,6 +17,7 @@ vi.mock('../logger.js', () => ({
 const slack = vi.hoisted(() => ({
   open: vi.fn(),
   update: vi.fn(),
+  failFast: vi.fn(),
   postEphemeral: vi.fn(),
   fetchMessage: vi.fn(),
   updateMessage: vi.fn(),
@@ -26,7 +27,11 @@ vi.mock('../../connectors/slack/client.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../connectors/slack/client.js')>();
   return {
     ...actual,
-    getSlackClient: () => ({ views: { open: slack.open, update: slack.update } }),
+    getSlackClient: () => ({ views: { update: slack.update } }),
+    createFailFastSlackClient: (timeoutMs: number) => {
+      slack.failFast(timeoutMs);
+      return { views: { open: slack.open } };
+    },
     getUserInfo: vi.fn((userId: string) => Promise.resolve({ id: userId })),
     isInternalMemoryUser: vi.fn((user: { id: string }) => slack.members.has(user.id)),
     postEphemeral: slack.postEphemeral,
@@ -149,6 +154,7 @@ describe('Settings', () => {
   it('opens the window for the owner, with the callback URL and without the key', async () => {
     await clickCard('input_settings', input.id, 'U0DANA');
 
+    expect(slack.failFast).toHaveBeenCalledExactlyOnceWith(3000);
     expect(slack.open).toHaveBeenCalledOnce();
     const [opened] = slack.open.mock.calls[0] as [{ trigger_id: string; view: unknown }];
     expect(opened.trigger_id).toBe('trigger-1');

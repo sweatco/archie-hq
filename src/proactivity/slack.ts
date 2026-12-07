@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {
-  getSlackClient,
+  createFailFastSlackClient,
   getHomeTeamId,
   getBotId,
   getBotUserId,
@@ -12,7 +12,6 @@ import {
   assertSlackMarkdownLength,
 } from '../connectors/slack/client.js';
 import { exploreBody } from '../connectors/slack/message-body.js';
-import { WebClient } from '@slack/web-api';
 import { getActiveTaskIds, getTask } from '../tasks/task.js';
 import type { Delivery, SourceMessage } from './types.js';
 
@@ -79,11 +78,7 @@ export interface ProposalSlack extends ObservationSlack {
 }
 
 export class PublicSlack implements ProposalSlack {
-  private readonly client = new WebClient(getSlackClient().token, {
-    retryConfig: { retries: 0 },
-    rejectRateLimitedCalls: true,
-    timeout: 15_000,
-  });
+  private readonly client = createFailFastSlackClient(15_000);
   async inspect(channel: string, recipient?: string): Promise<SourceAccess | null> {
     if (!/^C[A-Z0-9]+$/.test(channel) || !getHomeTeamId()) return null;
     const result = await this.client.conversations.info({ channel });

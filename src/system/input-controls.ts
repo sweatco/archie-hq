@@ -11,6 +11,7 @@ import type {
   StaticSelectAction,
 } from '@slack/bolt';
 import {
+  createFailFastSlackClient,
   fetchMessage,
   getSlackClient,
   getUserInfo,
@@ -141,7 +142,7 @@ async function openSettings({ body, action }: ButtonClick): Promise<void> {
   }
   const { services, input } = owned;
   // Only what is on this host is read before the window opens: Slack gives a click three seconds.
-  await getSlackClient().views.open({
+  await createFailFastSlackClient(3000).views.open({
     trigger_id: body.trigger_id,
     view: settingsView({
       input,

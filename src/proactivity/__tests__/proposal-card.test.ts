@@ -6,14 +6,9 @@ import type { Delivery } from '../types.js';
 const f = vi.hoisted(() => ({
   update: vi.fn<import('@slack/web-api').WebClient['chat']['update']>(),
 }));
-vi.mock('@slack/web-api', () => ({
-  WebClient: vi.fn(function () {
-    return { chat: { update: f.update } };
-  }),
-}));
 vi.mock('../../connectors/slack/client.js', async (original) => ({
   ...(await original<typeof import('../../connectors/slack/client.js')>()),
-  getSlackClient: () => ({ token: 'test-token' }),
+  createFailFastSlackClient: () => ({ chat: { update: f.update } }),
   isSlackDryRun: () => false,
 }));
 import { PublicSlack } from '../slack.js';
