@@ -181,7 +181,7 @@ export class SourceCollector {
     return this.store.attention.channelProgress(channel)?.allowed === 1;
   }
 
-  // A failed read is rechecked too: a removed bot sees not_in_channel before access loss is recorded.
+  // Checked after a failed read too: a removed bot gets not_in_channel.
   private async checkedPage(
     channel: string,
     read: () => Promise<SlackPage>,
