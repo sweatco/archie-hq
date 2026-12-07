@@ -1119,7 +1119,7 @@ export class Task {
   }
 
   /**
-   * Upload one or more files to the user via Slack's `files.uploadV2`.
+   * Upload one or more files to the user in Slack.
    *
    * Posts to the default channel or to an already-linked channel via
    * `target.channel`. New thread / DM creation is intentionally not supported —

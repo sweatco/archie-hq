@@ -11,7 +11,10 @@
  * before each test so the client's internal caches (channel info, shared status,
  * user info) never leak across cases.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { expectDefined } from '../../../test-support/assertions.js';
 
 // One shared fake WebClient; methods are reconfigured per test.
@@ -23,6 +26,7 @@ const slackApi = {
   pins: { list: vi.fn() },
   reactions: { get: vi.fn(), add: vi.fn() },
   chat: { update: vi.fn() },
+  files: { getUploadURLExternal: vi.fn(), completeUploadExternal: vi.fn() },
 };
 
 // WebClient is used with `new`, so the mock implementation must be a regular
@@ -135,6 +139,110 @@ describe('addReaction', () => {
 
     await expect(client.addReaction('C1', '1.0', 'thumbsup')).resolves.toBeUndefined();
     expect(slackApi.reactions.add).not.toHaveBeenCalled();
+  });
+});
+
+describe('postSlackFiles', () => {
+  const fetchMock = vi.fn<typeof fetch>();
+  let events: string[];
+  let dir: string;
+  let upload: { channel: string; threadTs: string; files: { path: string; filename: string }[] };
+
+  beforeEach(async () => {
+    events = [];
+    dir = await mkdtemp(join(tmpdir(), 'archie-slack-files-'));
+    await writeFile(join(dir, 'a.md'), 'first');
+    await writeFile(join(dir, 'b.md'), 'second file');
+    upload = {
+      channel: 'D1',
+      threadTs: '1.0',
+      files: [
+        { path: join(dir, 'a.md'), filename: 'a.md' },
+        { path: join(dir, 'b.md'), filename: 'b.md' },
+      ],
+    };
+    slackApi.files.getUploadURLExternal
+      .mockReset()
+      .mockImplementation(async ({ filename }: { filename: string }) => ({
+        ok: true,
+        file_id: `F-${filename}`,
+        upload_url: `https://files.slack.test/${filename}`,
+      }));
+    slackApi.files.completeUploadExternal.mockReset().mockImplementation(async () => {
+      events.push('complete');
+      return { ok: true };
+    });
+    fetchMock.mockReset().mockImplementation(async (url) => {
+      events.push(`bytes ${String(url)}`);
+      return new Response('OK');
+    });
+    vi.stubGlobal('fetch', fetchMock);
+  });
+
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    await rm(dir, { recursive: true });
+  });
+
+  it('completes the batch as one message before it sends any bytes', async () => {
+    await expect(client.postSlackFiles(upload)).resolves.toBeUndefined();
+
+    expect(slackApi.files.getUploadURLExternal).toHaveBeenCalledWith({
+      filename: 'a.md',
+      length: 5,
+    });
+    expect(slackApi.files.getUploadURLExternal).toHaveBeenCalledWith({
+      filename: 'b.md',
+      length: 11,
+    });
+    expect(slackApi.files.completeUploadExternal).toHaveBeenCalledExactlyOnceWith({
+      channel_id: 'D1',
+      thread_ts: '1.0',
+      files: [
+        { id: 'F-a.md', title: 'a.md' },
+        { id: 'F-b.md', title: 'b.md' },
+      ],
+    });
+    expect(events).toEqual([
+      'complete',
+      'bytes https://files.slack.test/a.md',
+      'bytes https://files.slack.test/b.md',
+    ]);
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      'https://files.slack.test/b.md',
+      expect.objectContaining({ method: 'POST', body: Buffer.from('second file') }),
+    );
+  });
+
+  it('posts to the channel itself without a thread', async () => {
+    await client.postSlackFiles({ channel: 'C1', files: upload.files.slice(0, 1) });
+
+    expect(slackApi.files.completeUploadExternal).toHaveBeenCalledExactlyOnceWith({
+      channel_id: 'C1',
+      files: [{ id: 'F-a.md', title: 'a.md' }],
+    });
+  });
+
+  it('sends no bytes when Slack rejects the completion', async () => {
+    const failure = new Error('channel_not_found');
+    slackApi.files.completeUploadExternal.mockRejectedValue(failure);
+
+    await expect(client.postSlackFiles(upload)).rejects.toBe(failure);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("fails when Slack refuses a file's bytes", async () => {
+    fetchMock.mockImplementation(async () => new Response('nope', { status: 500 }));
+
+    await expect(client.postSlackFiles(upload)).rejects.toThrow('HTTP 500 nope');
+  });
+
+  it('preserves dry-run suppression', async () => {
+    client.setSlackDryRun(true);
+
+    await expect(client.postSlackFiles(upload)).resolves.toBeUndefined();
+    expect(slackApi.files.getUploadURLExternal).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 
