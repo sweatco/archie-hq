@@ -6,6 +6,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
 import type { Block } from '@slack/types';
 import { WebClient } from '@slack/web-api';
@@ -270,9 +271,10 @@ export async function postSlackMessage(
 }
 
 /**
- * Upload one or more files via `files.uploadV2`.
+ * Upload one or more files as one message. Completes before sending the bytes: Slack drops
+ * the share when a file finishes processing during `files.completeUploadExternal`.
  *
- * No accompanying text — uploadV2 does not support the `markdown` block type
+ * No accompanying text — the upload does not support the `markdown` block type
  * we use elsewhere, so callers post narrative text via `postSlackMessage`
  * separately (typically immediately before this call to seed a thread root).
  *
@@ -295,17 +297,51 @@ export async function postSlackFiles(args: {
   }
   const client = getSlackClient();
   try {
-    await client.files.uploadV2({
-      channel_id: channel,
-      ...(threadTs ? { thread_ts: threadTs } : {}),
-      file_uploads: files.map((f) => ({ file: f.path, filename: f.filename })),
+    const uploads = await Promise.all(
+      files.map(async (file) => {
+        const data = await readFile(file.path);
+        const target = await client.files.getUploadURLExternal({
+          filename: file.filename,
+          length: data.length,
+        });
+        assert(
+          target.file_id && target.upload_url,
+          'files.getUploadURLExternal returned no upload target',
+        );
+        return { id: target.file_id, title: file.filename, url: target.upload_url, data };
+      }),
+    );
+    const [first, ...rest] = uploads.map(({ id, title }) => ({ id, title }));
+    assert(first);
+    await client.files.completeUploadExternal({
+      ...(threadTs ? { channel_id: channel, thread_ts: threadTs } : { channel_id: channel }),
+      files: [first, ...rest],
     });
+    await Promise.all(
+      uploads.map(async ({ url, data }) => {
+        const response = await fetch(url, {
+          method: 'POST',
+          body: data,
+          signal: AbortSignal.timeout(5 * 60_000),
+        });
+        const answer = await response.text();
+        if (!response.ok) {
+          throw new Error(
+            `Slack file upload failed: HTTP ${response.status} ${answer.slice(0, 200)}`,
+          );
+        }
+      }),
+    );
   } catch (uploadErr) {
     const errAny = uploadErr as { code?: string; data?: unknown; message?: string };
+    const cause =
+      uploadErr instanceof Error && uploadErr.cause instanceof Error
+        ? uploadErr.cause.message
+        : 'n/a';
     logger.warn(
       'Slack',
-      `files.uploadV2 failed channel=${channel} threadTs=${threadTs ?? '-'} files=${files.length} ` +
-        `code=${errAny.code ?? 'n/a'} message=${errAny.message ?? 'n/a'} data=${JSON.stringify(errAny.data ?? null)}`,
+      `file upload failed channel=${channel} threadTs=${threadTs ?? '-'} files=${files.length} ` +
+        `code=${errAny.code ?? 'n/a'} message=${errAny.message ?? 'n/a'} cause=${cause} data=${JSON.stringify(errAny.data ?? null)}`,
     );
     throw uploadErr;
   }
