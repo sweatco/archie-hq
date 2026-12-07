@@ -376,7 +376,6 @@ export class InitiativeService {
   private async extract(job: Job, now: number, signal: AbortSignal): Promise<void> {
     for (const source of this.store.dirty(16, now)) {
       signal.throwIfAborted();
-      if (!(await this.access.check(source.channel))) continue;
       try {
         await this.extractThread(job, source, now, signal);
       } catch (error) {
@@ -571,6 +570,9 @@ export class InitiativeService {
       explain('resolved');
       return;
     }
+    let ownerAccess: Promise<boolean> | undefined;
+    const ownerCanRead = (owner: string) =>
+      (ownerAccess ??= this.access.check(matter.channel, owner));
     const suggestion = assessment.suggestion;
     if (suggestion) {
       if (
@@ -581,7 +583,7 @@ export class InitiativeService {
       }
       if (
         matter.owner &&
-        (await this.access.check(matter.channel, matter.owner)) &&
+        (await ownerCanRead(matter.owner)) &&
         this.store.current(sources) &&
         this.store.owns(job) &&
         this.store.matter(matter.id)?.valid &&
@@ -603,9 +605,7 @@ export class InitiativeService {
       bounded.every((s) => !s.gap) &&
       inactivityPhase(snapshot, now) === 'abandoned';
     const recipient =
-      !publicReply && matter.owner && (await this.access.check(matter.channel, matter.owner))
-        ? matter.owner
-        : null;
+      !publicReply && matter.owner && (await ownerCanRead(matter.owner)) ? matter.owner : null;
     if (!publicReply && !recipient) return nextCheck;
     const previous = ['pending', 'sending', 'uncertain', 'sent'].flatMap((state) =>
       this.store.deliveries(state as Delivery['state'], [matter.id]),
@@ -704,10 +704,15 @@ export class InitiativeService {
 
   private async digest(now: number): Promise<void> {
     const recipients = new Map<string, Matter[]>();
+    const allowed = new Map<string, boolean>();
     for (const matter of this.store.matters()) {
       if (matter.state === 'snoozed' || !matter.owner) continue;
       const matters = recipients.get(matter.owner) ?? [];
-      if (matters.length < 5 && (await this.access.check(matter.channel, matter.owner))) {
+      if (matters.length >= 5) continue;
+      const key = `${matter.channel}:${matter.owner}`;
+      if (!allowed.has(key))
+        allowed.set(key, await this.access.check(matter.channel, matter.owner));
+      if (allowed.get(key)) {
         matters.push(matter);
         recipients.set(matter.owner, matters);
       }

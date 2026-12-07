@@ -246,12 +246,14 @@ describe('owner-approved proposal handoff', () => {
 
   it('creates one correlated ordinary task for concurrent clicks and records approval before preparation', async () => {
     const delivery = await presented();
+    vi.mocked(slack.inspect).mockClear();
     await Promise.all([
       handoff.approve('U_OWNER', delivery.id, expectDefined(delivery.proposal).version),
       handoff.approve('U_OWNER', delivery.id, expectDefined(delivery.proposal).version),
     ]);
     expect(records.size).toBe(1);
     expect(tasks.start).toHaveBeenCalledTimes(1);
+    expect(slack.inspect).toHaveBeenCalledWith('C1', undefined);
     const record = expectDefined(store.handoff(proposalId));
     expect(record).toMatchObject({
       actor: 'U_OWNER',

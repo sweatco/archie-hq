@@ -715,7 +715,7 @@ async function fetchThreadHistory(
     }
   } while (cursor);
 
-  return resolveRawMessages(raw, channel);
+  return resolveRawMessages(raw);
 }
 
 /** Max `conversations.replies` pages per thread fetch (1000 messages each). */
@@ -996,10 +996,7 @@ function collectUnrenderedText(
  * (resolveAuthorsAndMap / fetchSlackThread). Order is preserved, so the caller
  * controls chronology (history is newest-first and must be reversed first).
  */
-async function resolveRawMessages(
-  rawMessages: SlackHistoryMessage[],
-  channel: string,
-): Promise<RawSlackMessage[]> {
+async function resolveRawMessages(rawMessages: SlackHistoryMessage[]): Promise<RawSlackMessage[]> {
   if (rawMessages.length === 0) {
     return [];
   }
@@ -1450,11 +1447,7 @@ async function resolveRawMessages(
       text: [ownText, ...attachments.map((a) => a.text)].filter(Boolean).join('\n'),
     };
   });
-  const channelIds = new Set([channel]); // Include the thread's channel
-  const { userInfoMap, groupInfoMap, channelInfoMap } = await fetchMentionInfo(
-    messages,
-    channelIds,
-  );
+  const { userInfoMap, groupInfoMap, channelInfoMap } = await fetchMentionInfo(messages);
 
   // Extract files from a message (including from attachments/forwarded messages)
   const extractFiles = (msg: SlackHistoryMessage): SlackFile[] | undefined => {
@@ -1795,7 +1788,6 @@ export async function fetchChannelHistory(
   // conversations.history returns newest-first; reverse to chronological.
   const raw = await resolveRawMessages(
     (result.messages ?? []).slice().reverse() as SlackHistoryMessage[],
-    channelId,
   );
   return { channel: channelInfo, messages: await resolveAuthorsAndMap(raw) };
 }
@@ -1814,7 +1806,7 @@ export async function fetchExploreThread(
   const client = getSlackClient();
   const channelInfo = await assertAccessibleChannel(channelId, allowedIds);
   const result = await client.conversations.replies({ channel: channelId, ts: threadTs });
-  const raw = await resolveRawMessages((result.messages ?? []) as SlackHistoryMessage[], channelId);
+  const raw = await resolveRawMessages((result.messages ?? []) as SlackHistoryMessage[]);
   return { channel: channelInfo, messages: await resolveAuthorsAndMap(raw) };
 }
 
@@ -2399,7 +2391,6 @@ export async function listChannelPins(channelId: string): Promise<PinnedItem[] |
     const messageItems = (raw.items ?? []).filter((i) => i.type === 'message' && i.message?.ts);
     const resolved = await resolveRawMessages(
       messageItems.map((i) => i.message as SlackHistoryMessage),
-      channelId,
     );
     const byTs = new Map(resolved.map((m) => [m.ts, m]));
 
@@ -2600,9 +2591,8 @@ export function isBotMention(text: string, botUserId: string): boolean {
  */
 export async function extractMessageContent(
   message: unknown,
-  channelId: string,
 ): Promise<{ text: string; attachments?: SlackAttachment[]; files?: SlackFile[] }> {
-  const [resolved] = await resolveRawMessages([message as SlackHistoryMessage], channelId);
+  const [resolved] = await resolveRawMessages([message as SlackHistoryMessage]);
   if (!resolved) return { text: '' };
   const authorless = (resolved.attachments ?? []).map((a) => ({ text: a.text }));
   return {

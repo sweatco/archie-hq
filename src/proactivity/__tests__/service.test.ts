@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { InitiativeStore } from '../store.js';
 import { InitiativeService, nextMorning, notificationWindow } from '../service.js';
+import { SourceCollector } from '../collection.js';
 import type { BackgroundModel } from '../model.js';
 import type { ObservationSlack } from '../slack.js';
 import type { TaskMetadata } from '../../types/task.js';
@@ -838,3 +839,166 @@ it.each(['sent', 'uncertain'] as const)(
     expect(slack.send).toHaveBeenCalledTimes(1);
   },
 );
+
+describe('Slack channel checks', () => {
+  const inspections = (recipient?: string) =>
+    vi.mocked(slack.inspect).mock.calls.filter(([, r]) => r === recipient).length;
+  const allowed = () => store.attention.channelProgress('C1')?.allowed;
+  const message = {
+    channel: 'C1',
+    thread: TS,
+    ts: TS,
+    version: TS,
+    author: 'U1',
+    text: 'Read after conversion',
+  };
+
+  it('checks once per page when refreshing or collecting an allowed channel', async () => {
+    store.record(message, NOW);
+    expect(await service.refreshEvidence({ channel: 'C1', thread: TS })).not.toBeNull();
+    expect(slack.inspect).toHaveBeenCalledTimes(1);
+    vi.mocked(slack.inspect).mockClear();
+    await new SourceCollector(store, slack).collect('C1', NOW, new AbortController().signal);
+    expect(slack.inspect).toHaveBeenCalledTimes(1);
+  });
+
+  it('records nothing from a read whose following check denies access', async () => {
+    vi.mocked(slack.page).mockResolvedValue({ messages: [message] });
+    vi.mocked(slack.inspect).mockResolvedValue(null);
+    expect(await service.refreshEvidence({ channel: 'C1', thread: TS })).toBeNull();
+    store.channel('C1', true, false);
+    vi.mocked(slack.inspect).mockRejectedValue(new Error('Slack unavailable'));
+    expect(await service.refreshEvidence({ channel: 'C1', thread: TS })).toBeNull();
+    store.channel('C1', true, false);
+    vi.mocked(slack.inspect).mockResolvedValue(null);
+    vi.mocked(slack.page).mockResolvedValue({ messages: [message], cursor: 'next' });
+    const progress = () => {
+      const { checkpoint, cursor } = expectDefined(store.attention.channelProgress('C1'));
+      return { checkpoint, cursor };
+    };
+    const before = progress();
+    expect(
+      await new SourceCollector(store, slack).collect('C1', NOW, new AbortController().signal),
+    ).toBe(NOW + 3_600_000);
+    expect(progress()).toEqual(before);
+    expect(allowed()).toBe(0);
+    expect(store['rows']('SELECT id FROM revisions')).toEqual([]);
+  });
+
+  it('records access loss after a failed read and propagates the failure otherwise', async () => {
+    vi.mocked(slack.page).mockRejectedValue(new Error('not_in_channel'));
+    await expect(service.refreshEvidence({ channel: 'C1', thread: TS })).rejects.toThrow(
+      'not_in_channel',
+    );
+    expect(allowed()).toBe(1);
+    vi.mocked(slack.inspect).mockResolvedValue(null);
+    expect(await service.refreshEvidence({ channel: 'C1', thread: TS })).toBeNull();
+    expect(allowed()).toBe(0);
+  });
+
+  it('records access loss after a failed collection read and propagates the failure otherwise', async () => {
+    const collector = new SourceCollector(store, slack);
+    vi.mocked(slack.page).mockRejectedValue(new Error('not_in_channel'));
+    await expect(collector.collect('C1', NOW, new AbortController().signal)).rejects.toThrow(
+      'not_in_channel',
+    );
+    expect(allowed()).toBe(1);
+    vi.mocked(slack.inspect).mockResolvedValue(null);
+    expect(await collector.collect('C1', NOW, new AbortController().signal)).toBe(NOW + 3_600_000);
+    expect(allowed()).toBe(0);
+  });
+
+  it('checks the owner once for a suggestion and its private recipient', async () => {
+    const id = await extract();
+    const evidence = expectDefined(store.matter(id)).evidence;
+    service.config.repositories = ['owner/repo'];
+    vi.mocked(model.complete).mockResolvedValueOnce({
+      resolved: false,
+      help: 'I can prepare the release checklist.',
+      public: false,
+      evidence,
+      suggestion: { repository: 'owner/repo', outcome: 'Prepare the checklist', evidence },
+    });
+    vi.mocked(slack.inspect).mockClear();
+    await service.tick(NOW + 60_000, true);
+    expect(store.listProposals()).toHaveLength(1);
+    expect(store.deliveries('pending')).toMatchObject([{ recipient: 'U1' }]);
+    expect(inspections('U1')).toBe(1);
+  });
+
+  it('checks each channel and owner once per digest', async () => {
+    const id = await extract();
+    const matter = expectDefined(store.matter(id));
+    store.apply(
+      [expectDefined(store.snapshot('C1', TS))],
+      [],
+      [matter, { ...matter, id: `${id}-second`, title: 'Second' }],
+    );
+    vi.mocked(slack.inspect).mockClear();
+    store.schedule('digest', 'global', NOW);
+    await service.tick(NOW, true);
+    expect(store.deliveries('pending').find((d) => d.digest)?.matters).toHaveLength(2);
+    expect(inspections('U1')).toBe(1);
+  });
+
+  it('still checks the source channel before sending a delivery', async () => {
+    await investigate();
+    service.config.mode = 'live';
+    vi.mocked(slack.inspect).mockClear();
+    await service.deliver(NOW + 60_000);
+    expect(slack.send).toHaveBeenCalledTimes(1);
+    const checked = vi.mocked(slack.inspect).mock.calls.findIndex(([, r]) => r === undefined);
+    expect(checked).toBeGreaterThanOrEqual(0);
+    expect(vi.mocked(slack.inspect).mock.invocationCallOrder[checked]).toBeLessThan(
+      vi.mocked(slack.send).mock.invocationCallOrder[0],
+    );
+  });
+});
+
+describe('thread reads after events', () => {
+  const threadJobs = () => store['rows']("SELECT target FROM jobs WHERE kind='thread'");
+  const at = (ts: string, thread = ts, author = 'U1') => ({
+    channel: 'C1',
+    thread,
+    ts,
+    version: ts,
+    author,
+    text: `Message ${ts}`,
+  });
+  const reply = (Number(TS) + 1).toFixed(6);
+
+  it('reads nothing for top-level messages, own replies and replies to a known parent', async () => {
+    await service.capture(at(TS), NOW);
+    await service.capture(at(reply, TS), NOW);
+    await service.capture({ ...at((Number(TS) + 3).toFixed(6), '1792490300.000001'), own: true });
+    expect(store['rows']('SELECT id FROM revisions')).toHaveLength(3);
+    expect(threadJobs()).toEqual([]);
+    expect(store.dirty().map((s) => s.thread)).toContain(TS);
+    expect(slack.page).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['newer', TS, 1],
+    ['older', '1792490300.000001', 2],
+  ])('reads the thread once to record an unknown %s parent', async (_age, parent, reads) => {
+    const second = (Number(TS) + 2).toFixed(6);
+    await service.capture(at(reply, parent), NOW);
+    await service.capture(at(second, parent), NOW);
+    expect(threadJobs()).toEqual([{ target: `C1:${parent}` }]);
+    expect(slack.page).not.toHaveBeenCalled();
+    vi.mocked(slack.page).mockResolvedValue({
+      messages: [at(parent), at(reply, parent), at(second, parent)],
+    });
+    await service.tick(NOW, true);
+    expect(slack.page).toHaveBeenCalledTimes(reads);
+    expect(store['rows']('SELECT id FROM revisions WHERE ts=?', parent)).toHaveLength(1);
+  });
+
+  it('schedules a thread read only for messages the sweep newly records', async () => {
+    const missed = (Number(TS) + 2).toFixed(6);
+    await service.capture(at(TS), NOW);
+    vi.mocked(slack.page).mockResolvedValue({ messages: [at(TS), at(missed)] });
+    await new SourceCollector(store, slack).collect('C1', NOW, new AbortController().signal);
+    expect(threadJobs()).toEqual([{ target: `C1:${missed}` }]);
+  });
+});

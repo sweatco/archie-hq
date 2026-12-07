@@ -1176,7 +1176,7 @@ async function dispatchChannelMessageTriggers(
   // Rendered once, after the no-triggers short-circuit above: a channel nobody
   // is watching must stay free, and extraction resolves mentions (a network
   // read) so it is not free.
-  const body = await rawMessageBody(event.raw, event.channel);
+  const body = await rawMessageBody(event.raw);
 
   // The author, as BOTH ids the payload can carry. An app post routinely has a
   // `bot_id` and no `user`, so an author filter tested against `event.user`
@@ -1273,7 +1273,7 @@ async function handleSlackEdit(raw: unknown): Promise<void> {
   // `label (url)`, and anything carried in `blocks` was lost on the edit path.
   // Only the new text is logged — the pre-edit text already lives in the log
   // under the same `msg:<ts>` id.
-  const newText = await rawMessageBody(msg, channelId);
+  const newText = await rawMessageBody(msg);
   const author: SlackAuthor = {
     id: authorId,
     username: authorInfo?.name ?? authorId,

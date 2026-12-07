@@ -244,7 +244,7 @@ describe('an attachment-only bot post survives into every agent-facing entry poi
     const { rawMessageBody } = await import('../message-body.js');
 
     // The edit handler has a raw payload rather than a fetched thread, so it renders through this entry point (`handleSlackEdit` in events.ts). An edit that only touched the attachment card must still re-render to the card's content.
-    const body = await rawMessageBody(attachmentOnlyBotPost(), CHANNEL);
+    const body = await rawMessageBody(attachmentOnlyBotPost());
 
     expect(body).toContain(PHRASE);
   });

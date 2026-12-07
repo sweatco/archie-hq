@@ -172,17 +172,6 @@ describe('public-source Slack boundary', () => {
     expect(await slack.inspect('C1', 'U_OWNER')).toEqual({ shared: true, recipientCanRead: false });
   });
 
-  it('rejects a page if source access changes during retrieval', async () => {
-    const slack = new PublicSlack();
-    f.api.conversations.info
-      .mockResolvedValueOnce({ channel })
-      .mockResolvedValueOnce({ channel: { ...channel, is_private: true } });
-    f.api.conversations.history.mockResolvedValue({
-      messages: [{ ts: '10.000001', user: 'U1', text: 'Public before conversion' }],
-    });
-    await expect(slack.page('C1', '10', '11')).rejects.toThrow('changed audience');
-  });
-
   it('preserves pagination and strips attachments/files before rendering evidence', async () => {
     const slack = new PublicSlack();
     f.api.conversations.replies.mockResolvedValue({

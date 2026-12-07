@@ -55,7 +55,7 @@ export async function normalizeSlackSource(
   const ts = typeof raw.ts === 'string' ? raw.ts : '';
   if (!ts || (typeof raw.user !== 'string' && typeof raw.bot_id !== 'string')) return null;
   // The common renderer receives no attachment bodies, downloads or external-link expansion.
-  const content = await extractMessageContent({ ...raw, files: [], attachments: [] }, channel);
+  const content = await extractMessageContent({ ...raw, files: [], attachments: [] });
   return {
     channel,
     thread: typeof raw.thread_ts === 'string' ? raw.thread_ts : ts,
@@ -139,7 +139,6 @@ export class PublicSlack implements ProposalSlack {
     cursor?: string,
     thread?: string,
   ): Promise<SlackPage> {
-    if (!(await this.inspect(channel))) throw new Error('Public source unavailable');
     const args = { channel, oldest, latest, cursor, inclusive: true, limit: 200 };
     const page = thread
       ? await this.client.conversations.replies({ ...args, ts: thread })
@@ -149,8 +148,6 @@ export class PublicSlack implements ProposalSlack {
       const message = await normalizeSlackSource(raw as Payload, channel);
       if (message) messages.push(message);
     }
-    if (!(await this.inspect(channel)))
-      throw new Error('Source changed audience during collection');
     return { messages, cursor: page.response_metadata?.next_cursor || undefined };
   }
 

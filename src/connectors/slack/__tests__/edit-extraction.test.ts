@@ -88,7 +88,7 @@ describe('extractMessageContent — the edit path renders like every other path'
       ],
     };
 
-    const { text } = await client.extractMessageContent(edited, 'C1');
+    const { text } = await client.extractMessageContent(edited);
 
     expect(text).toBe(
       'I am just testing some changes. [BE][CoreExp] Support failed flow for joinable offer ' +
@@ -109,7 +109,7 @@ describe('extractMessageContent — the edit path renders like every other path'
       ],
     };
 
-    const { text, attachments } = await client.extractMessageContent(edited, 'C1');
+    const { text, attachments } = await client.extractMessageContent(edited);
 
     expect(text).toBe('');
     expect(attachments?.[0].text).toContain('[FIRING:2] DiskFull');
@@ -124,16 +124,42 @@ describe('extractMessageContent — the edit path renders like every other path'
       text: 'ping <@UOTHER> about this',
     };
 
-    const { text } = await client.extractMessageContent(edited, 'C1');
+    const { text } = await client.extractMessageContent(edited);
 
     expect(text).toBe('ping <@UOTHER:Real UOTHER> about this');
   });
 
   it('returns empty text rather than throwing on a payload it cannot read', async () => {
-    const { text } = await client.extractMessageContent(
-      { type: 'message', ts: '4.0', blocks: null },
-      'C1',
-    );
+    const { text } = await client.extractMessageContent({
+      type: 'message',
+      ts: '4.0',
+      blocks: null,
+    });
     expect(typeof text).toBe('string');
+  });
+
+  it('asks Slack about no channel when the message mentions none', async () => {
+    await client.extractMessageContent({ type: 'message', ts: '5.0', user: 'UHUMAN', text: 'hi' });
+    expect(slackApi.conversations.info).not.toHaveBeenCalled();
+  });
+
+  it('resolves only the channel a message mentions', async () => {
+    slackApi.conversations.info.mockResolvedValue({ ok: true, channel: { name: 'general' } });
+    const { text } = await client.extractMessageContent({
+      type: 'message',
+      ts: '6.0',
+      user: 'UHUMAN',
+      text: 'see <#C123|general>',
+    });
+    expect(slackApi.conversations.info).toHaveBeenCalledExactlyOnceWith({ channel: 'C123' });
+    expect(text).toBe('see #<C123:general>');
+  });
+
+  it('still resolves a mention of the thread channel itself', async () => {
+    slackApi.conversations.replies.mockResolvedValue({
+      messages: [{ type: 'message', ts: '7.0', user: 'UHUMAN', text: 'moving to <#C1>' }],
+    });
+    const thread = await client.fetchSlackThread('C1', '7.0', '7.0');
+    expect(thread.messages[0].ownText).toBe('moving to #<C1:bot-test>');
   });
 });

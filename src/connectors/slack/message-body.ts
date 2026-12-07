@@ -145,8 +145,8 @@ export function pinBody(
  *
  * This path cannot emit the forwarded-from-external provenance label: `extractMessageContent` strips attachment authors, handing back an authorless `{ text }` shape, so `renderMessageBody` has no author to classify. Extraction may also yield neither attachments nor files at all (a bare `{ text: '' }` when the resolver produces nothing), which renders as an empty body.
  */
-export async function rawMessageBody(raw: unknown, channelId: string): Promise<string> {
-  const extracted = await extractMessageContent(raw, channelId);
+export async function rawMessageBody(raw: unknown): Promise<string> {
+  const extracted = await extractMessageContent(raw);
   return renderMessageBody(
     { ownText: extracted.text, attachments: extracted.attachments, files: extracted.files },
     { redacted: false },
