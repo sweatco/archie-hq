@@ -814,10 +814,6 @@ export function registerMergeActionHandlers(boltApp: Pick<AppType, 'action'>): v
   });
 }
 
-// ============================================================================
-// Task Title Pipeline
-// ============================================================================
-
 /** Parse a tool-approval button value (`<taskId>|<digest>`). */
 function parseToolApprovalButtonValue(value: string): { taskId: string; digest: string } {
   const pipe = value.indexOf('|');

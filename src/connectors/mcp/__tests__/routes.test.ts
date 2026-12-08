@@ -237,6 +237,17 @@ describe('tools', () => {
     expect(waitForResult).not.toHaveBeenCalled();
   });
 
+  it('ask refuses a message longer than Slack allows and starts nothing', async () => {
+    const result = await client.callTool({
+      name: 'ask',
+      arguments: { message: 'x'.repeat(40_001) },
+    });
+
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain('Input validation error');
+    expect(startAsk).not.toHaveBeenCalled();
+  });
+
   it('ask starts a task as the verified caller and returns its result', async () => {
     const result = await client.callTool({
       name: 'ask',

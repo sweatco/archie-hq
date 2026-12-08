@@ -818,12 +818,9 @@ export class Task {
   }
 
   /**
-   * Link a DM thread whose root Archie posted on a member's behalf, and log their request as a
-   * message from them. Returns the written lines for the PM, as `append` does.
-   *
-   * `member` must already be verified as a full member of the home workspace. The request is
-   * deliberately absent from `memory_message_authors`: it did not arrive as that member's own
-   * Slack message, so it cannot be cited as the source of a profile write.
+   * Link a DM thread whose root Archie posted for a verified member, and log their request.
+   * The request stays out of `memory_message_authors`: it is not the member's own Slack
+   * message, so it cannot be the source of a profile write.
    */
   async linkRelayedRequest(
     channel: { id: string; name: string },
@@ -1706,10 +1703,8 @@ export class Task {
    * Link an existing Slack thread to this task and promote it to the default
    * channel. Posts nothing — this is how a task takes ownership of a thread it is
    * about to speak in, so every human reply to that thread routes back here. Its
-   * callers link a thread whose root Archie just posted: `openHomeThread` in the
-   * task's home channel, `linkRelayedRequest` in a member's DM. Idempotent;
-   * mirrors the channel-registration shape used by `append`. Returns the
-   * channel key.
+   * callers link a thread whose root Archie just posted. Idempotent; mirrors the
+   * channel-registration shape used by `append`. Returns the channel key.
    */
   linkSlackThread(channelId: string, threadTs: string, channelName: string): string {
     const key = `slack:${channelId}:${threadTs}`;

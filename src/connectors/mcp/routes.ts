@@ -1,7 +1,4 @@
-/**
- * `/mcp`: lets a full workspace member ask Archie from an MCP client. Cloudflare Access signs
- * the caller in; each request is authenticated before the MCP server sees it.
- */
+/** `/mcp`: lets a full workspace member ask Archie from an MCP client. */
 
 import type { Application, Request, Response } from 'express';
 import { createRequire } from 'module';
@@ -29,6 +26,9 @@ const ACCESS_ASSERTION_HEADER = 'Cf-Access-Jwt-Assertion';
 
 // Counted per connecting address: behind a proxy that is every caller, so sized for the workspace.
 export const MCP_REQUESTS_PER_MINUTE = 300;
+
+// Slack's own limit for one message.
+const ASK_MESSAGE_MAX_CHARS = 40_000;
 
 const REPLY_STATES = `The result has \`state\`:
 - \`idle\`: Archie's turn has ended; \`replies\` holds what Archie said.
@@ -64,6 +64,7 @@ function createMcpServer(caller: Caller): McpServer {
         message: z
           .string()
           .min(1)
+          .max(ASK_MESSAGE_MAX_CHARS)
           .describe('The request, as you would write it to Archie in Slack'),
       },
       outputSchema: askResultShape,

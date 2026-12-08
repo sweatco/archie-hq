@@ -1,7 +1,4 @@
-/**
- * Verifies the Cloudflare Access assertion (`Cf-Access-Jwt-Assertion`) that
- * identifies an MCP caller. The assertion is the only source of identity.
- */
+/** Verifies the Cloudflare Access assertion, the only source of an MCP caller's identity. */
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 
 export interface AccessConfig {

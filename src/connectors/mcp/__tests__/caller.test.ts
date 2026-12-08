@@ -95,18 +95,22 @@ describe('resolveCaller', () => {
     expect(slackApi.conversations.open).not.toHaveBeenCalled();
   });
 
-  it('refuses when the lookup fails', async () => {
-    slackApi.users.lookupByEmail.mockRejectedValue(slackApiError('ratelimited'));
+  it('fails rather than refuses when the lookup fails', async () => {
+    slackApi.users.lookupByEmail.mockRejectedValueOnce(slackApiError('ratelimited'));
 
-    await expect(resolveCaller('ada@acme.com')).resolves.toBeNull();
+    await expect(resolveCaller('ada@acme.com')).rejects.toThrow(/ratelimited/);
     expect(slackApi.conversations.open).not.toHaveBeenCalled();
+    await resolveCaller('ada@acme.com');
+    expect(slackApi.users.lookupByEmail).toHaveBeenCalledTimes(2);
   });
 
-  it('refuses when the member details cannot be read', async () => {
-    slackApi.users.info.mockRejectedValue(slackApiError('ratelimited'));
+  it('fails rather than refuses when the member details cannot be read', async () => {
+    slackApi.users.info.mockRejectedValueOnce(slackApiError('ratelimited'));
 
-    await expect(resolveCaller('ada@acme.com')).resolves.toBeNull();
+    await expect(resolveCaller('ada@acme.com')).rejects.toThrow(/ratelimited/);
     expect(slackApi.conversations.open).not.toHaveBeenCalled();
+    await resolveCaller('ada@acme.com');
+    expect(slackApi.users.info).toHaveBeenCalledTimes(2);
   });
 
   it('refuses everyone when the home workspace is unknown', async () => {

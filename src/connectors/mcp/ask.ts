@@ -22,10 +22,7 @@ function renderRequestRoot(message: string): string {
   return plain(copy);
 }
 
-/**
- * Start a task for a member's request: post it as a new thread in their DM with Archie, link
- * the task to that thread and hand the PM the request.
- */
+/** Posts the request as a new thread of the member's DM and starts a task in it. */
 export async function startAsk(caller: Caller, message: string): Promise<{ taskId: string }> {
   const channel = await getChannelInfo(caller.dmChannelId);
   const rootTs = await postSlackMessage({

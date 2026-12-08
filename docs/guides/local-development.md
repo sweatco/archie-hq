@@ -129,7 +129,7 @@ curl http://localhost:3000/api/tasks
 
 ### MCP endpoint
 
-`POST /mcp` lets a workspace member ask Archie from an MCP client; [security](../architecture/security.md#trust-boundary) says how it authenticates. To try it without Cloudflare, run the test issuer, which stands in for Access, and Archie with `npm run dev` and Slack configured (the issuer listens on loopback only):
+To try `POST /mcp` without Cloudflare, run the test issuer, which stands in for Access ([security](../architecture/security.md#trust-boundary) says how the endpoint authenticates):
 
 ```bash
 npx tsx tools/e2e/access-issuer.ts --port 8788
@@ -137,7 +137,7 @@ npx tsx tools/e2e/access-issuer.ts --port 8788
 curl -s 'http://127.0.0.1:8788/mint?email=<your-slack-email>&aud=archie-local'
 ```
 
-Send the minted assertion in the `Cf-Access-Jwt-Assertion` header, for example `claude mcp add --transport http archie http://localhost:3000/mcp --header "Cf-Access-Jwt-Assertion: <assertion>"`.
+Send the assertion in the `Cf-Access-Jwt-Assertion` header, for example `claude mcp add --transport http archie http://localhost:3000/mcp --header "Cf-Access-Jwt-Assertion: <assertion>"`.
 
 ## Working Directory
 
