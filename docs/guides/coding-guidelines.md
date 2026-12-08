@@ -67,6 +67,8 @@ Small duplication can be clearer than coupling unrelated behavior. Extract when 
 
 ### 9. Preserve rationale, remove narration
 
+Rely on the code first: add a comment or document change only when a reader needs it, and keep it minimal.
+
 Comments explain a surprising constraint, dependency limitation, ordering requirement or intentional tradeoff. They do not restate a name or narrate assignments and branches. Existing incident rationale is valuable when it explains behavior that would otherwise look unnecessary. Prefer a focused explanation beside that behavior and link longer architecture or operational detail.
 
 Update the owning architecture or guide document in the same change when a contract, lifecycle or operating assumption changes. Keep agent instructions focused on actionable repository-specific rules. Maintain each rule in one canonical place and link to it from other tools. Keep Markdown paragraphs and bullets on single source lines, as the repository already requires.
