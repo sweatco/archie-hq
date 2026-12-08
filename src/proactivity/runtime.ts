@@ -172,11 +172,28 @@ export async function startInitiative(
         store.feedback(matter, feedback[2], Date.now(), nextMorning(Date.now()));
     }
 
-    async function capturePublic(event: Record<string, unknown>): Promise<void> {
-      const channel = typeof event.channel === 'string' ? event.channel : '';
+    async function admitPublic(event: Record<string, unknown>, channel: string): Promise<boolean> {
+      if (
+        event.subtype === 'channel_convert_to_private' ||
+        event.subtype === 'channel_archive' ||
+        (typeof event.channel_type === 'string' && event.channel_type !== 'channel')
+      ) {
+        store.channel(channel, false, false);
+        return false;
+      }
+      if (
+        event.channel_type === 'channel' &&
+        store.attention.channelProgress(channel)?.allowed === 1
+      )
+        return true;
       const access = await slack.inspect(channel);
       store.channel(channel, !!access, access?.shared ?? false);
-      if (!access) return;
+      return !!access;
+    }
+
+    async function capturePublic(event: Record<string, unknown>): Promise<void> {
+      const channel = typeof event.channel === 'string' ? event.channel : '';
+      if (!(await admitPublic(event, channel))) return;
       if (event.subtype === 'message_deleted') {
         const previous = event.previous_message as Record<string, unknown> | undefined;
         const ts = String(event.deleted_ts ?? '');
@@ -205,29 +222,11 @@ export async function startInitiative(
         Record<string, unknown> | undefined;
       if (!raw) return;
       const source = await normalizeSlackSource(raw, channel);
-      if (source) {
+      if (source)
         await service.capture({
           ...source,
           eventId: typeof event.event_id === 'string' ? event.event_id : undefined,
         });
-        if (
-          !source.own &&
-          source.thread !== source.ts &&
-          !store.attention.messageKnown(channel, source.thread)
-        ) {
-          const parent = await slack.page(channel, source.thread, source.thread);
-          if (await slack.inspect(channel)) {
-            for (const message of parent.messages.filter((m) => m.ts === source.thread))
-              store.record({ ...message, context: true });
-            if (!parent.messages.length)
-              store.attention.setThreadGap(
-                'Thread parent unavailable; context incomplete',
-                channel,
-                source.thread,
-              );
-          }
-        }
-      }
     }
 
     return {

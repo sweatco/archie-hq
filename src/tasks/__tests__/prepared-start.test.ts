@@ -51,6 +51,7 @@ import type { TaskMetadata } from '../../types/task.js';
 import { InitiativeStore } from '../../proactivity/store.js';
 import { InitiativeService } from '../../proactivity/service.js';
 import { ProposalHandoff } from '../../proactivity/handoff.js';
+import { SourceAccess } from '../../proactivity/access.js';
 import type { BackgroundModel } from '../../proactivity/model.js';
 import type { ProposalSlack } from '../../proactivity/slack.js';
 import { expectDefined } from '../../test-support/assertions.js';
@@ -189,7 +190,9 @@ describe('durable prepared task starts', () => {
         () => ['owner/repo'],
         (source) => service.refreshEvidence(source),
       );
+      const access = new SourceAccess(store, slack);
       try {
+        expect(await access.check('C_PUBLIC')).toBe(true);
         await service.capture(source, now);
         service.seed(now);
         vi.setSystemTime(now + 3_600_000);
@@ -206,6 +209,7 @@ describe('durable prepared task starts', () => {
           expect(store.deliveries('cancelled')).toHaveLength(1);
           const suggestion = expectDefined(store.proposal(store.pendingProposalIds()[0]));
           expect(store.matter(expectDefined(suggestion.matter))?.valid).toBe(false);
+          expect(await access.check('C_PUBLIC')).toBe(true);
           await service.capture(source, Date.now());
           vi.setSystemTime(now + 2 * 3_600_000);
           await service.tick(Date.now(), true);

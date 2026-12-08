@@ -38,7 +38,7 @@ vi.mock('../slack.js', () => ({
     channel,
     thread: raw.thread_ts ?? raw.ts,
     ts: raw.ts,
-    version: raw.ts,
+    version: (raw.edited as { ts?: string } | undefined)?.ts ?? raw.ts,
     author: raw.user,
     text: raw.text,
   }),
@@ -506,5 +506,156 @@ describe('initiative runtime integration', () => {
     expect(origin?.deliveryId).toBe('delivery');
     expect(origin?.matterIds).toEqual([]);
     expect(origin?.brief).not.toContain('Cached source text');
+  });
+});
+
+describe('public event access', () => {
+  const prior = `${NOW / 1000}.000001`;
+  const ts = (NOW / 1000 + 1).toFixed(6);
+  const event = { channel: 'C1', user: OWNER, text: 'Release Friday', ts };
+
+  async function capture(
+    changes: Record<string, unknown> | Record<string, unknown>[],
+    known = true,
+  ) {
+    runtime = await startInitiative('T1', 'shadow');
+    const setup = openStore();
+    try {
+      if (known) {
+        setup.channel('C1', true, false);
+        const revision = expectDefined(
+          setup.record(
+            {
+              channel: 'C1',
+              thread: prior,
+              ts: prior,
+              version: prior,
+              author: OWNER,
+              text: 'Plan',
+            },
+            NOW,
+          ),
+        );
+        setup.apply(
+          [expectDefined(setup.snapshot('C1', prior))],
+          [
+            {
+              id: 'plan',
+              channel: 'C1',
+              thread: prior,
+              kind: 'change',
+              text: 'Plan',
+              evidence: [revision],
+            },
+          ],
+          [],
+        );
+      }
+    } finally {
+      setup.close();
+    }
+    for (const change of [changes].flat()) await runtime.capture({ ...event, ...change });
+    await runtime.close();
+    runtime = undefined;
+    const store = openStore();
+    try {
+      return {
+        allowed: store.attention.channelProgress('C1')?.allowed,
+        recorded: store['rows']('SELECT id FROM revisions WHERE ts=?', ts).length,
+        threadJobs: store['rows']("SELECT target FROM jobs WHERE kind='thread'").map(
+          (job) => job.target,
+        ),
+        priorRevisions: store['rows']('SELECT id FROM revisions WHERE ts=?', prior).length,
+        evidenceValid: store['row']("SELECT valid FROM observations WHERE id='plan'")?.valid,
+      };
+    } finally {
+      store.close();
+    }
+  }
+
+  it('records an allowed public channel message without asking Slack', async () => {
+    expect(await capture({ channel_type: 'channel' })).toMatchObject({
+      allowed: 1,
+      recorded: 1,
+      threadJobs: [],
+    });
+    expect(f.slack.inspect).not.toHaveBeenCalled();
+    expect(f.slack.page).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: 'a reply', changes: { channel_type: 'channel', thread_ts: prior } },
+    {
+      name: 'an edit',
+      changes: {
+        channel_type: 'channel',
+        subtype: 'message_changed',
+        message: { user: OWNER, text: 'Plan v2', ts: prior, edited: { ts } },
+      },
+    },
+    {
+      name: 'a deletion',
+      changes: {
+        channel_type: 'channel',
+        subtype: 'message_deleted',
+        deleted_ts: prior,
+        event_ts: ts,
+      },
+    },
+  ])('records $name for a known thread without reading it', async ({ changes }) => {
+    const result = await capture(changes);
+    expect(result.recorded + result.priorRevisions).toBe(2);
+    expect(result.threadJobs).toEqual([]);
+    expect(f.slack.page).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { channel_type: 'group' },
+    { channel_type: 'channel', subtype: 'channel_archive' },
+    { channel_type: 'channel', subtype: 'channel_convert_to_private' },
+  ])('records access loss for $channel_type $subtype without asking Slack', async (changes) => {
+    expect(await capture(changes)).toEqual({
+      allowed: 0,
+      recorded: 0,
+      threadJobs: [],
+      priorRevisions: 1,
+      evidenceValid: 0,
+    });
+    expect(f.slack.inspect).not.toHaveBeenCalled();
+  });
+
+  it('asks Slack once for an event without a channel type', async () => {
+    expect(await capture({})).toMatchObject({ allowed: 1, recorded: 1 });
+    expect(f.slack.inspect).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves an unseen thread parent to one scheduled read', async () => {
+    const parent = (NOW / 1000 + 0.5).toFixed(6);
+    const second = (NOW / 1000 + 2).toFixed(6);
+    expect(
+      await capture([
+        { channel_type: 'channel', thread_ts: parent },
+        { channel_type: 'channel', thread_ts: parent, ts: second },
+      ]),
+    ).toMatchObject({ recorded: 1, threadJobs: [`C1:${parent}`] });
+    expect(f.slack.page).not.toHaveBeenCalled();
+  });
+
+  it('asks Slack once for a public channel the store does not know', async () => {
+    expect(await capture({ channel_type: 'channel' }, false)).toMatchObject({
+      allowed: 1,
+      recorded: 1,
+    });
+    expect(f.slack.inspect).toHaveBeenCalledTimes(1);
+  });
+
+  it('records nothing from a public channel the store does not know when Slack denies it', async () => {
+    f.slack.inspect.mockResolvedValue(null);
+    expect(await capture({ channel_type: 'channel' }, false)).toMatchObject({
+      allowed: 0,
+      recorded: 0,
+      threadJobs: [],
+    });
+    expect(f.slack.inspect).toHaveBeenCalledTimes(1);
   });
 });
