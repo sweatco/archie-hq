@@ -1,6 +1,6 @@
 /**
  * Editing a gated MCP call before approving it: which arguments can be edited,
- * how a submitted edit is parsed back, and how the change is described.
+ * how the entered values are parsed back, and how the change is described.
  * See docs/architecture/tool-approvals.md#editing-before-approving.
  */
 
@@ -57,42 +57,32 @@ export function editableInput(toolInput: unknown): Record<string, unknown> | und
   return toolInput;
 }
 
-/** Block ids are positional so an argument name never reaches Slack's id space. */
-export function argumentBlockId(index: number): string {
-  return `arg_${index}`;
-}
+/** What the approver entered for one argument: a checkbox for a boolean, text for every other kind. */
+export type EnteredValue = string | boolean;
 
-/** The submitted state of one modal field, as Slack reports it. */
-export interface SubmittedField {
-  value?: string | null;
-  selected_options?: unknown[];
-}
-
-export type EditSubmission =
+export type EditedInput =
   | { status: 'valid'; input: Record<string, unknown> }
-  | { status: 'invalid'; errors: Record<string, string> }
-  /** The window does not have this call's fields, so it was built for another request. */
+  /** One message per argument name. */
+  | { status: 'invalid'; errors: Map<string, string> }
+  /** An editable argument has no entered value of its kind, so the values were entered for another request. */
   | { status: 'mismatch' };
 
 type ParsedField = { value: unknown } | { error: string };
+type TextEntryField = Extract<EditField, { kind: 'text' | 'number' | 'json' }>;
 
-function parseField(field: EditField, submitted: SubmittedField | undefined): ParsedField {
+function parseText(field: TextEntryField, text: string): ParsedField {
   switch (field.kind) {
-    case 'fixed':
-      return { value: field.value };
-    case 'boolean':
-      return { value: (submitted?.selected_options?.length ?? 0) > 0 };
     case 'text':
-      return { value: submitted?.value ?? '' };
+      return { value: text };
     case 'number': {
-      const raw = submitted?.value?.trim() ?? '';
+      const raw = text.trim();
       const number = Number(raw);
       return raw && Number.isFinite(number) ? { value: number } : { error: 'Enter a number.' };
     }
     case 'json': {
       let parsed: unknown;
       try {
-        parsed = JSON.parse(submitted?.value ?? '');
+        parsed = JSON.parse(text);
       } catch {
         return { error: 'Enter valid JSON.' };
       }
@@ -105,24 +95,33 @@ function parseField(field: EditField, submitted: SubmittedField | undefined): Pa
 }
 
 /**
- * Parse a submitted edit against the stored input. The result has exactly the
- * stored arguments in their order: a submission changes values, never keys.
+ * Parse the values entered for a call, keyed by argument name, against its stored input. The result has
+ * exactly the stored arguments in their order: an edit changes values, never keys.
  */
-export function parseEditSubmission(
+export function parseEditedInput(
   input: Record<string, unknown>,
-  state: Record<string, Record<string, SubmittedField>>,
-): EditSubmission {
-  const errors: Record<string, string> = {};
+  entered: ReadonlyMap<string, EnteredValue>,
+): EditedInput {
+  const errors = new Map<string, string>();
   const entries: [string, unknown][] = [];
-  for (const [index, field] of editFields(input).entries()) {
-    const blockId = argumentBlockId(index);
-    const submitted = state[blockId]?.[blockId];
-    if (!submitted && field.kind !== 'fixed') return { status: 'mismatch' };
-    const parsed = parseField(field, submitted);
-    if ('error' in parsed) errors[blockId] = parsed.error;
+  for (const field of editFields(input)) {
+    if (field.kind === 'fixed') {
+      entries.push([field.key, field.value]);
+      continue;
+    }
+    const value = entered.get(field.key);
+    let parsed: ParsedField;
+    if (field.kind === 'boolean') {
+      if (typeof value !== 'boolean') return { status: 'mismatch' };
+      parsed = { value };
+    } else {
+      if (typeof value !== 'string') return { status: 'mismatch' };
+      parsed = parseText(field, value);
+    }
+    if ('error' in parsed) errors.set(field.key, parsed.error);
     entries.push([field.key, 'error' in parsed ? field.value : parsed.value]);
   }
-  if (Object.keys(errors).length > 0) return { status: 'invalid', errors };
+  if (errors.size > 0) return { status: 'invalid', errors };
   return { status: 'valid', input: Object.fromEntries(entries) };
 }
 

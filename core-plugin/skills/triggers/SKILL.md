@@ -99,5 +99,5 @@ Where that result lands depends on what fired it, and the fired task is told whi
 ### Delivering results
 
 - **Setup confirmation**: once approved, confirm in one line what was set up and where it will deliver (e.g. "Done — I'll post a digest in #standup every weekday at 9am London time").
-- **Listing**: present visible triggers as a short list — what each does, where it delivers, whether it's active or paused.
+- **Listing**: call `show_triggers`. In Slack it posts the list itself as a panel, so don't repeat it in your reply. To show only the automations the person asked about, pass their `ids`. Where no panel can be posted (a task with no Slack conversation), it returns the list as text instead: present that as a short list — what each does, where it delivers, whether it's active or paused.
 - **Revision**: if the user wants a change, edit the existing trigger rather than stacking a second one — this holds whether it's live or still awaiting approval. Rescheduling a trigger that had been paused (including a one-off that already fired) automatically re-enables it — the update tool tells you when that happened, so pass that on to the user ("done — rescheduled and back on for 4pm") rather than leaving them to wonder whether it's live.

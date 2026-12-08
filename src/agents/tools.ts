@@ -53,9 +53,8 @@ import {
   assertPostableChannel,
   getChannelInfo,
   getUserInfo,
-  listWorkspaceChannels,
-  fetchChannelIsPrivate,
 } from '../connectors/slack/client.js';
+import { makePrivacyResolver } from '../connectors/slack/channel-privacy.js';
 import { readCanvas } from '../connectors/slack/canvas-read.js';
 import {
   collectCanvasFileAllowlist,
@@ -171,7 +170,7 @@ import {
   type TriggerOrigin,
 } from '../system/trigger-visibility.js';
 import { isSlackAuthorId, isAppAuthorId } from '../system/trigger-match.js';
-import { inputServices } from '../incoming/access.js';
+import { inputServices, routineMayUseInput } from '../incoming/access.js';
 import { incomingEventsEnabled } from '../incoming/runtime.js';
 import {
   describeInputHistory,
@@ -181,6 +180,7 @@ import {
   type InventoryLookups,
 } from '../system/input-inventory.js';
 import { inputsPanelBlocks } from '../system/input-panels.js';
+import { triggersPanelBlocks } from '../system/trigger-panels.js';
 import { INPUT_ID_PATTERN, inputFilterSchema, inputPurposeSchema } from '../incoming/types.js';
 import {
   routineDestinationRefusal,
@@ -2887,42 +2887,6 @@ async function resolveTriggerOrigin(task: Task): Promise<TriggerOrigin> {
   }
 }
 
-/** Memoized live channel-privacy resolver for one list/visibility pass. */
-function makePrivacyResolver(): (channelId: string) => Promise<boolean> {
-  const cache = new Map<string, Promise<boolean>>();
-  // Built once per resolver: the workspace channel map (id → isPrivate), served
-  // from listWorkspaceChannels()'s 10-min process-wide cache. The common case is
-  // then an O(1) lookup with zero per-channel Slack calls. On a workspace-list
-  // failure the map is empty and every channel falls through to the live path.
-  let mapPromise: Promise<Map<string, boolean>> | undefined;
-  const workspaceMap = () => {
-    if (!mapPromise) {
-      mapPromise = listWorkspaceChannels()
-        .then((channels) => new Map(channels.map((c) => [c.id, c.isPrivate])))
-        .catch(() => new Map<string, boolean>());
-    }
-    return mapPromise;
-  };
-  return (channelId: string) => {
-    let p = cache.get(channelId);
-    if (!p) {
-      p = workspaceMap().then((map) => {
-        const isPrivate = map.get(channelId);
-        if (isPrivate !== undefined) return isPrivate;
-        // Miss — a brand-new, just-converted, or (crucially) a private channel
-        // the bot was removed from and so dropped out of the workspace cache.
-        // Resolve it live via the STRICT lookup that throws on error, and fail
-        // closed on any error (treat as private) so a private channel is never
-        // leaked into a public/DM listing. getChannelInfo can't be used here —
-        // it swallows errors and returns isPrivate:false (i.e. fails open).
-        return fetchChannelIsPrivate(channelId).catch(() => true);
-      });
-      cache.set(channelId, p);
-    }
-    return p;
-  };
-}
-
 /**
  * Validate + normalize tool-supplied conditions into stored TriggerConditions.
  * Recurring schedules are interval-checked (≥1h) and get an initial next_run_at;
@@ -3270,33 +3234,84 @@ function createProposeTriggerTool(task: Task) {
   );
 }
 
+/** What `list_triggers` and `show_triggers` list: the triggers visible from the task's conversation, and the proposals it made. */
+async function listedTriggers(task: Task): Promise<Trigger[]> {
+  // A pending proposal is visible to the task that made it, not by its binding.
+  const all = await listTriggers();
+  const origin = await resolveTriggerOrigin(task);
+  const resolvePrivacy = makePrivacyResolver();
+  const visible: Trigger[] = [];
+  for (const t of all) {
+    if (t.status === 'pending' && !pendingTriggerIsLegacy(t)) {
+      if (pendingTriggerOwnedBy(t, task.taskId) || origin.kind === 'operator') visible.push(t);
+      continue;
+    }
+    if (await triggerVisibleFrom(t, origin, resolvePrivacy)) visible.push(t);
+  }
+  return visible;
+}
+
+const NO_TRIGGERS_VISIBLE = 'There are no triggers set up that are visible from here.';
+
+function describeTriggers(visible: Trigger[]): string {
+  const lines = visible.map((t) => {
+    const where = triggerWhere(t);
+    const last = t.last_fired_at ? `; last fired ${t.last_fired_at}` : '';
+    const state = t.status === 'pending' ? 'awaiting approval — not running' : t.status;
+    return `• [${t.id}] (${state}) ${describeTrigger(t)} — delivers to ${where}${last}`;
+  });
+  return `Triggers visible here (${visible.length}):\n${lines.join('\n')}`;
+}
+
 function createListTriggersTool(task: Task) {
   return tool(
     'list_triggers',
     'List the triggers visible from this conversation (per privacy rules), one summary line each, including any still awaiting the user\'s approval. Returns everything visible — filter or narrow it yourself when the user asks for "the ones in this channel", "just the schedules", etc. Never describe a trigger marked "awaiting approval" as set up or running. These lines are summaries, not the stored rule: call `get_trigger` for the exact conditions, filters and action prompt before answering a question about what one watches, and always before editing one.',
     {},
     async () => {
-      // A pending proposal is visible to the task that made it, not by its binding.
-      const all = await listTriggers();
-      const origin = await resolveTriggerOrigin(task);
-      const resolvePrivacy = makePrivacyResolver();
-      const visible: Trigger[] = [];
-      for (const t of all) {
-        if (t.status === 'pending' && !pendingTriggerIsLegacy(t)) {
-          if (pendingTriggerOwnedBy(t, task.taskId) || origin.kind === 'operator') visible.push(t);
-          continue;
-        }
-        if (await triggerVisibleFrom(t, origin, resolvePrivacy)) visible.push(t);
-      }
-      if (visible.length === 0)
-        return ok('There are no triggers set up that are visible from here.');
-      const lines = visible.map((t) => {
-        const where = triggerWhere(t);
-        const last = t.last_fired_at ? `; last fired ${t.last_fired_at}` : '';
-        const state = t.status === 'pending' ? 'awaiting approval — not running' : t.status;
-        return `• [${t.id}] (${state}) ${describeTrigger(t)} — delivers to ${where}${last}`;
-      });
-      return ok(`Triggers visible here (${visible.length}):\n${lines.join('\n')}`);
+      const visible = await listedTriggers(task);
+      return ok(visible.length === 0 ? NO_TRIGGERS_VISIBLE : describeTriggers(visible));
+    },
+  );
+}
+
+/** The purpose of each input a listed trigger takes events from. Empty while incoming events are off. */
+function linkedInputNames(triggers: Trigger[]): Map<string, string> {
+  const names = new Map<string, string>();
+  const services = inputServices();
+  if (!services) return names;
+  for (const trigger of triggers)
+    for (const condition of trigger.conditions) {
+      if (condition.type !== 'incoming_event') continue;
+      const input = services.store.input(condition.input_id);
+      // The inputs listing shows an input wherever its routine is visible, so its name follows the same link.
+      if (input?.purpose && routineMayUseInput(input, trigger.id))
+        names.set(input.id, input.purpose);
+    }
+  return names;
+}
+
+function createShowTriggersTool(task: Task) {
+  return tool(
+    'show_triggers',
+    "Post a panel in this conversation that lists the triggers visible from it, scoped like `list_triggers`: what each does, when it runs and where it delivers. Each approved trigger has an Edit button, which opens a window to change its summary and instructions. Use it when someone asks to see or list their automations, and don't repeat the panel's content in your reply. Use `list_triggers` when you only need to read the triggers yourself.",
+    {
+      ids: z.array(z.string()).optional().describe('Show only these triggers.'),
+    },
+    async ({ ids }) => {
+      const visible = await listedTriggers(task);
+      if (visible.length === 0) return ok(NO_TRIGGERS_VISIBLE);
+      const shown = ids?.length ? visible.filter((t) => ids.includes(t.id)) : visible;
+      if (shown.length === 0) return ok('None of those triggers is visible from here.');
+      const posted = await task.postPanelToUser(
+        `Automations visible here (${shown.length})`,
+        triggersPanelBlocks(shown, linkedInputNames(shown)),
+      );
+      return ok(
+        posted
+          ? `Posted the panel with ${shown.length} trigger${shown.length === 1 ? '' : 's'}. Don't repeat its content.`
+          : `No panel can be posted in this conversation, so here is the list.\n${describeTriggers(shown)}`,
+      );
     },
   );
 }
@@ -3930,6 +3945,7 @@ export function createOrchestrationMcpServer(agent: Agent, task: Task) {
       createMountRepoTool(agent, task),
       createProposeTriggerTool(task),
       createListTriggersTool(task),
+      createShowTriggersTool(task),
       createGetTriggerTool(task),
       createListInputsTool(task),
       createShowInputsTool(task),

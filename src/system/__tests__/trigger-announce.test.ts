@@ -89,4 +89,27 @@ describe('a channel-bound trigger is still announced in its channel', () => {
     expect(call.channel).toBe(CHANNEL);
     expect(call.text).toContain('Morning digest');
   });
+
+  it.each(['enabled', 'edited', 'paused', 'resumed', 'deleted'] as const)(
+    'posts the %s notice as text alone, with no button',
+    async (change) => {
+      await announceTriggerChange(channelTrigger(), change);
+
+      expect(postSlackMessageMock).toHaveBeenCalledExactlyOnceWith({
+        channel: CHANNEL,
+        text: expect.any(String) as unknown,
+      });
+    },
+  );
+
+  it('names who edited it only when the edit has an actor', async () => {
+    await announceTriggerChange(channelTrigger(), 'edited', 'U0EVE');
+    await announceTriggerChange(channelTrigger(), 'edited');
+
+    const [byEve, byArchie] = postSlackMessageMock.mock.calls.map(
+      (call) => (call[0] as { text: string }).text,
+    );
+    expect(byEve).toMatch(/^✏️ Automation updated by <@U0EVE> — \*Morning digest\* · now /);
+    expect(byArchie).toMatch(/^✏️ Automation updated — \*Morning digest\* · now /);
+  });
 });

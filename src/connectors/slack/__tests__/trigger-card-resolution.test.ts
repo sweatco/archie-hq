@@ -13,14 +13,23 @@
  * unit tests reach `handleTriggerApproval`/`handleTriggerDenial` directly, so
  * the status gate in the **no-task fallback** (taken when no task resolves from
  * the thread) and every branch of the card copy were unpinned. Both are
- * reachable only through the registered handler, which is why this file mounts
- * the app the way `subtype-sweep.test.ts` does and captures `app.action`.
+ * reachable only through the registered handler, which is why this file
+ * registers the handlers on a fake Bolt app that keeps `app.action`.
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { Application } from 'express';
 import type { Trigger } from '../../../types/trigger.js';
 
+type Click = {
+  ack: () => Promise<void>;
+  action: { value: string };
+  body: {
+    user: { id: string };
+    channel: { id: string };
+    message: { ts: string; thread_ts?: string };
+    trigger_id?: string;
+  };
+};
 type Submission = {
   ack: () => Promise<void>;
   body: { user: { id: string } };
@@ -30,88 +39,22 @@ type Submission = {
   };
 };
 
-// events.ts loads Bolt through `createRequire`, which bypasses vitest's module
-// registry — so `module` is mocked and its `createRequire` hands back a fake Bolt.
-// Unlike the sweep's fake, this one KEEPS the action handlers: they are the subject.
-const bolt = vi.hoisted(() => {
-  const actions = new Map<
-    string,
-    (arg: {
-      ack: () => Promise<void>;
-      action: { value: string };
-      body: {
-        user: { id: string };
-        channel: { id: string };
-        message: { ts: string; thread_ts?: string };
-        trigger_id?: string;
-      };
-    }) => Promise<unknown>
-  >();
-  const views = new Map<string, (arg: Submission) => Promise<unknown>>();
-  class FakeApp {
-    constructor(_opts: unknown) {}
-    view(id: string, handler: (arg: Submission) => Promise<unknown>) {
-      views.set(id, handler);
-    }
-    event(_name: string, _handler: unknown) {}
-    action(
-      name: string,
-      handler: (arg: {
-        ack: () => Promise<void>;
-        action: { value: string };
-        body: {
-          user: { id: string };
-          channel: { id: string };
-          message: { ts: string; thread_ts?: string };
-        };
-      }) => Promise<unknown>,
-    ) {
-      actions.set(name, handler);
-    }
-    async start() {}
-    async stop() {}
-  }
-  class FakeReceiver {
-    constructor(_opts: unknown) {}
-  }
-  return {
-    actions,
-    views,
-    exports: { App: FakeApp, ExpressReceiver: FakeReceiver, SocketModeReceiver: FakeReceiver },
-  };
-});
+const bolt = {
+  actions: new Map<string, (click: Click) => Promise<unknown>>(),
+  views: new Map<string, (submission: Submission) => Promise<unknown>>(),
+};
+const boltApp = {
+  action: (name: string, handler: (click: Click) => Promise<unknown>) =>
+    bolt.actions.set(name, handler),
+  view: (id: string, handler: (submission: Submission) => Promise<unknown>) =>
+    bolt.views.set(id, handler),
+};
 
-vi.mock('module', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('module')>();
-  return {
-    ...actual,
-    createRequire: (url: string | URL) => {
-      const real = actual.createRequire(url);
-      const patched = (id: string): unknown => (id === '@slack/bolt' ? bolt.exports : real(id));
-      return Object.assign(patched, real);
-    },
-  };
-});
-
-const { updateMessage } = vi.hoisted(() => ({
-  updateMessage: vi.fn().mockResolvedValue(undefined),
-}));
 vi.mock('../client.js', () => ({
-  initSlackClient: vi.fn(),
-  updateMessage,
-  getBotUserId: vi.fn().mockReturnValue('U_BOT'),
-  fetchSlackThread: vi.fn(),
-  getBotId: vi.fn().mockReturnValue('B_OURS'),
-  addReaction: vi.fn().mockResolvedValue(undefined),
-  setSlackDryRun: vi.fn(),
   getUserInfo: vi.fn(),
-  isExternalUser: vi.fn().mockReturnValue(false),
   isInternalMemoryUser: vi.fn().mockReturnValue(true),
-  isChannelShared: vi.fn().mockResolvedValue(false),
   postEphemeral: vi.fn(),
   getSlackClient: vi.fn(),
-  cleanSlackText: vi.fn((s: string) => s),
-  extractMessageContent: vi.fn(async () => ({ text: '' })),
 }));
 
 const { loadTrigger, deleteTrigger, enableProposedTrigger, withdrawPendingTrigger } = vi.hoisted(
@@ -141,8 +84,6 @@ vi.mock('../../../system/trigger-store.js', () => ({
 }));
 
 vi.mock('../../../system/trigger-scheduler.js', () => ({
-  getChannelMessageTriggers: vi.fn().mockReturnValue([]),
-  fireTrigger: vi.fn().mockResolvedValue(undefined),
   triggerWhat: vi.fn((t: Trigger) => t.summary ?? ''),
   triggerWhen: vi.fn(() => 'every weekday at 09:00'),
   triggerWhere: vi.fn(() => '#standup'),
@@ -160,39 +101,14 @@ vi.mock('../../../system/trigger-scheduler.js', () => ({
 const { findTaskByThread } = vi.hoisted(() => ({
   findTaskByThread: vi.fn().mockResolvedValue(undefined),
 }));
-vi.mock('../../../tasks/persistence.js', () => ({
-  findTaskByThread,
-  readKnowledgeLog: vi.fn(),
-  loadMetadata: vi.fn(),
-  appendCliMessage: vi.fn(),
-  readEvents: vi.fn(),
-}));
+vi.mock('../../../tasks/persistence.js', () => ({ findTaskByThread }));
 
 const { taskGet, updateSlackMessageSafely } = vi.hoisted(() => ({
   taskGet: vi.fn(),
   updateSlackMessageSafely: vi.fn().mockResolvedValue(undefined),
 }));
-vi.mock('../../../tasks/task.js', () => ({
-  Task: { get: taskGet, create: vi.fn() },
-  activeTasks: new Map(),
-}));
+vi.mock('../../../tasks/task.js', () => ({ Task: { get: taskGet } }));
 
-vi.mock('../channel-canvas.js', () => ({ ensureChannelCanvas: vi.fn() }));
-vi.mock('../channel-pins.js', () => ({ ensureChannelPins: vi.fn() }));
-vi.mock('../title.js', () => ({ setAssistantThreadTitle: vi.fn() }));
-vi.mock('../../../tasks/title-generator.js', () => ({ generateTaskTitle: vi.fn() }));
-vi.mock('../../../system/shutdown.js', () => ({
-  getIsShuttingDown: vi.fn().mockReturnValue(false),
-}));
-vi.mock('../../../system/event-bus.js', () => ({
-  onEvent: vi.fn(),
-  offEvent: vi.fn(),
-  emitEvent: vi.fn(),
-}));
-vi.mock('../../../system/workdir.js', () => ({
-  SESSIONS_DIR: '/tmp/sessions',
-  WORKDIR: '/tmp/workdir',
-}));
 vi.mock('../../../system/logger.js', () => ({
   logger: {
     system: vi.fn(),
@@ -206,11 +122,10 @@ vi.mock('../../../system/logger.js', () => ({
   },
 }));
 
-import { mountSlackApp } from '../events.js';
-import { getSlackClient, getUserInfo, isInternalMemoryUser, postEphemeral } from '../client.js';
+import { registerTriggerApprovalHandlers } from '../trigger-approval-handlers.js';
+import { getSlackClient, isInternalMemoryUser, postEphemeral } from '../client.js';
 import type { ModalView } from '@slack/web-api';
 import { routineDigest } from '../../../system/routine-review.js';
-import type { EditedApproval } from '../../../tasks/task.js';
 import { setInputServices } from '../../../incoming/access.js';
 import { expectDefined } from '../../../test-support/assertions.js';
 
@@ -274,7 +189,7 @@ function cardBlocks(): unknown[] {
   return expectDefined(updateSlackMessageSafely.mock.calls[0])[3] as unknown[];
 }
 
-beforeEach(async () => {
+beforeEach(() => {
   vi.clearAllMocks();
   bolt.actions.clear();
   bolt.views.clear();
@@ -284,10 +199,7 @@ beforeEach(async () => {
   loadTrigger.mockResolvedValue(null);
   vi.mocked(isInternalMemoryUser).mockReturnValue(true);
   vi.mocked(getSlackClient).mockReturnValue({ views: { open: openView } } as never);
-  await mountSlackApp({} as Application, {
-    slackBotToken: 'xoxb-test',
-    slackAppToken: 'xapp-test',
-  });
+  registerTriggerApprovalHandlers(boltApp as never);
 });
 
 describe('deny_trigger — with no task, the status gate still holds', () => {
@@ -618,18 +530,10 @@ describe('approve_trigger — an event routine is approved from the card that wa
   });
 });
 
+// The windows are pinned in approval-views.test.ts and trigger-approval-handlers.test.ts; these cases pin how the card reaches them.
 describe('approve_trigger — the approval window', () => {
   const pending = makeTrigger('pending');
   const REFERENCE = `${TRIGGER_ID}|${routineDigest(pending)}`;
-  const ORIGIN = {
-    trigger_id: TRIGGER_ID,
-    digest: routineDigest(pending),
-    channel: 'C_THREAD',
-    ts: '1722250000.000100',
-    thread_ts: '1722249000.000100',
-  };
-  const UNCHANGED = { what: 'the standup digest', instructions: 'post the digest' };
-  const CHANGED = { what: 'the weekly digest', instructions: 'post the weekly digest' };
 
   beforeEach(() => {
     loadTrigger.mockResolvedValue(pending);
@@ -643,9 +547,8 @@ describe('approve_trigger — the approval window', () => {
     });
   }
 
-  function windowTask(approval: EditedApproval) {
+  function cardTask() {
     const task = {
-      approveTriggerWithEdit: vi.fn().mockResolvedValue(approval),
       approveEventRoutine: vi.fn().mockResolvedValue({ status: 'refused', reason: 'stale_card' }),
       handleTriggerApproval: vi.fn().mockResolvedValue(null),
       updateSlackMessageSafely,
@@ -655,80 +558,61 @@ describe('approve_trigger — the approval window', () => {
     return task;
   }
 
-  const APPROVED: EditedApproval = {
-    status: 'approved',
-    trigger: { ...pending, status: 'enabled', summary: 'the weekly digest' },
-    linked: [],
-    awaitingOperator: [],
-    created: [],
-    edited: true,
-  };
-
-  async function submit(fields = CHANGED): Promise<ReturnType<typeof vi.fn>> {
-    const ack = vi.fn().mockResolvedValue(undefined);
-    await expectDefined(bolt.views.get('approve_trigger'))({
-      ack,
-      body: { user: { id: 'U_CLICKER' } },
-      view: {
-        private_metadata: JSON.stringify(ORIGIN),
-        state: {
-          values: {
-            what: { what: { value: fields.what } },
-            instructions: { instructions: { value: fields.instructions } },
-          },
-        },
-      },
-    });
-    expect(ack).toHaveBeenCalledTimes(1);
-    return ack;
-  }
-
-  const toldSubmitter = () => vi.mocked(postEphemeral).mock.calls[0]?.[2];
-
   it.each([
     ['a review card, which carries the digest', REFERENCE],
     ['a plain card, which carries none', TRIGGER_ID],
-  ])('opens the window pre-filled from %s, approving nothing', async (_case, reference) => {
-    const task = windowTask(APPROVED);
+  ])('opens the window from %s, approving nothing', async (_case, reference) => {
+    const task = cardTask();
 
     await clickApprove(reference);
 
+    const { trigger_id, view } = expectDefined(openView.mock.calls[0])[0];
+    expect(trigger_id).toBe('trigger-1');
+    expect(view.callback_id).toBe('approve_trigger');
+    expect(JSON.parse(expectDefined(view.private_metadata))).toEqual({
+      trigger_id: TRIGGER_ID,
+      digest: routineDigest(pending),
+      channel: 'C_THREAD',
+      ts: '1722250000.000100',
+      thread_ts: '1722249000.000100',
+    });
     expect(findTaskByThread).not.toHaveBeenCalled();
     expect(task.handleTriggerApproval).not.toHaveBeenCalled();
     expect(updateSlackMessageSafely).not.toHaveBeenCalled();
-    const { trigger_id, view } = expectDefined(openView.mock.calls[0])[0];
-    expect(trigger_id).toBe('trigger-1');
-    expect(view).toMatchObject({
-      callback_id: 'approve_trigger',
-      title: { text: 'Approve automation' },
-      submit: { text: 'Approve' },
-    });
-    expect(view.blocks.slice(0, 2)).toMatchObject([
-      {
-        block_id: 'what',
-        optional: true,
-        element: { initial_value: 'the standup digest', max_length: 150 },
-      },
-      {
-        block_id: 'instructions',
-        element: { multiline: true, initial_value: 'post the digest', max_length: 3000 },
-      },
-    ]);
-    expect(JSON.parse(expectDefined(view.private_metadata))).toEqual(ORIGIN);
   });
 
-  it('shows instructions too long to edit read-only', async () => {
-    const long = { ...pending, action: { prompt: 'x'.repeat(3001) } };
-    loadTrigger.mockResolvedValue(long);
+  it.each([
+    ['changed since', { ...pending, action: { prompt: 'changed since' } }],
+    ['was approved', makeTrigger('enabled')],
+    ['is gone', null],
+  ])('leaves the click to the card when the proposal %s', async (_case, stored) => {
+    cardTask();
+    loadTrigger.mockResolvedValue(stored);
 
-    await clickApprove(`${TRIGGER_ID}|${routineDigest(long)}`);
+    await clickApprove();
 
-    const { view } = expectDefined(openView.mock.calls[0])[0];
-    expect(view.blocks[1]).toMatchObject({ type: 'section' });
+    expect(openView).not.toHaveBeenCalled();
+    expect(updateSlackMessageSafely).toHaveBeenCalledTimes(1);
+  });
+
+  it('tells only the clicker when the window cannot open, and approves nothing', async () => {
+    const task = cardTask();
+    openView.mockRejectedValueOnce(new Error('expired_trigger_id'));
+
+    await clickApprove();
+
+    expect(postEphemeral).toHaveBeenCalledExactlyOnceWith(
+      'C_THREAD',
+      'U_CLICKER',
+      '⚠️ The approval window could not open, so nothing was approved. Click Approve again.',
+      '1722249000.000100',
+    );
+    expect(task.approveEventRoutine).not.toHaveBeenCalled();
+    expect(updateSlackMessageSafely).not.toHaveBeenCalled();
   });
 
   it('opens no window for a card that no longer shows the proposal', async () => {
-    const task = windowTask(APPROVED);
+    const task = cardTask();
     loadTrigger.mockResolvedValue({ ...pending, action: { prompt: 'changed since' } });
 
     await clickApprove();
@@ -737,136 +621,15 @@ describe('approve_trigger — the approval window', () => {
     expect(task.approveEventRoutine).toHaveBeenCalledWith(
       { kind: 'slack_user', userId: 'U_CLICKER' },
       TRIGGER_ID,
-      ORIGIN.digest,
+      routineDigest(pending),
     );
     expect(cardText()).toMatch(/This card is out of date/);
   });
 
-  it('tells only the clicker when the window cannot open, and approves nothing', async () => {
-    const task = windowTask(APPROVED);
-    openView.mockRejectedValueOnce(new Error('expired_trigger_id'));
-
-    await clickApprove();
-
-    expect(task.approveTriggerWithEdit).not.toHaveBeenCalled();
-    expect(updateSlackMessageSafely).not.toHaveBeenCalled();
-    expect(postEphemeral).toHaveBeenCalledExactlyOnceWith(
-      'C_THREAD',
-      'U_CLICKER',
-      expect.stringContaining('could not open, so nothing was approved. Click Approve again'),
-      '1722249000.000100',
+  it('registers the windows of a trigger, and the Edit button of a running one', () => {
+    expect([...bolt.views.keys()]).toEqual(
+      expect.arrayContaining(['approve_trigger', 'edit_trigger']),
     );
-  });
-
-  it('approves with the edit and rewrites the card', async () => {
-    const task = windowTask(APPROVED);
-
-    await submit();
-
-    expect(task.approveTriggerWithEdit).toHaveBeenCalledWith(
-      { kind: 'slack_user', userId: 'U_CLICKER' },
-      TRIGGER_ID,
-      ORIGIN.digest,
-      { summary: 'the weekly digest', prompt: 'post the weekly digest' },
-    );
-    expect(cardText()).toBe(
-      '✅ Approved with edits by <@U_CLICKER> — *the weekly digest* is now on.',
-    );
-  });
-
-  it.each([
-    ['a member', () => {}],
-    [
-      'a user not confirmed as a member',
-      () => vi.mocked(isInternalMemoryUser).mockReturnValue(false),
-    ],
-  ])('approves the proposal as shown when %s changed nothing', async (_case, arrange) => {
-    const task = windowTask({
-      ...APPROVED,
-      trigger: { ...pending, status: 'enabled' },
-      edited: false,
-    });
-    arrange();
-
-    await submit(UNCHANGED);
-
-    expect(task.approveTriggerWithEdit).toHaveBeenCalledWith(
-      { kind: 'slack_user', userId: 'U_CLICKER' },
-      TRIGGER_ID,
-      ORIGIN.digest,
-      { summary: 'the standup digest', prompt: 'post the digest' },
-    );
-    expect(cardText()).toBe('✅ Approved by <@U_CLICKER> — *the standup digest* is now on.');
-  });
-
-  it('reports the approval, not a failure, when the card cannot be rewritten', async () => {
-    windowTask(APPROVED);
-    updateSlackMessageSafely.mockRejectedValueOnce(new Error('message_not_found'));
-
-    await submit();
-
-    expect(postEphemeral).toHaveBeenCalledTimes(1);
-    expect(toldSubmitter()).toMatch(/Approved with edits .* is now on/);
-  });
-
-  it.each([[''], ['  \n ']])('answers blank instructions %j in the ack', async (instructions) => {
-    const task = windowTask(APPROVED);
-
-    const ack = await submit({ ...CHANGED, instructions });
-
-    expect(ack).toHaveBeenCalledWith({
-      response_action: 'errors',
-      errors: { instructions: expect.any(String) as unknown },
-    });
-    expect(task.approveTriggerWithEdit).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    [
-      'a user not confirmed as a member',
-      () => vi.mocked(isInternalMemoryUser).mockReturnValue(false),
-    ],
-    [
-      'a user Slack cannot look up',
-      () => vi.mocked(getUserInfo).mockRejectedValueOnce(new Error('users.info failed')),
-    ],
-  ])('approves nothing for %s who changed a value', async (_case, arrange) => {
-    const task = windowTask(APPROVED);
-    arrange();
-
-    await submit();
-
-    expect(task.approveTriggerWithEdit).not.toHaveBeenCalled();
-    expect(updateSlackMessageSafely).not.toHaveBeenCalled();
-    expect(toldSubmitter()).toBe(
-      'Only a member of this workspace can change the values, so nothing was approved. ' +
-        'Click Approve again and leave them as they are.',
-    );
-  });
-
-  it('tells only the submitter why a refused approval enabled nothing', async () => {
-    windowTask({ status: 'refused', reason: 'destination' });
-
-    await submit();
-
-    expect(updateSlackMessageSafely).not.toHaveBeenCalled();
-    expect(toldSubmitter()).toMatch(/can no longer deliver/);
-  });
-
-  it('tells only the submitter when the proposal is no longer pending', async () => {
-    windowTask({ status: 'not_pending' });
-
-    await submit();
-
-    expect(updateSlackMessageSafely).not.toHaveBeenCalled();
-    expect(toldSubmitter()).toMatch(/Nothing was approved/);
-  });
-
-  it('tells only the submitter when no task owns the card', async () => {
-    await submit();
-
-    expect(taskGet).not.toHaveBeenCalled();
-    expect(enableProposedTrigger).not.toHaveBeenCalled();
-    expect(toldSubmitter()).toMatch(/Nothing was approved/);
+    expect(bolt.actions.has('edit_trigger')).toBe(true);
   });
 });

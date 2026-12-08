@@ -127,6 +127,8 @@ The window has one field per top-level argument: text up to 3000 characters, pla
 
 Submitting with nothing changed is a plain approval. Submitting a change grants the edited call's digest only; the original stays ungranted. The hook is unchanged: the agent is woken with the full edited arguments and retries, and the retry passes because its digest has a grant. The finding records the editor and each changed argument. Only members of this workspace may change a value: an external or guest user, one Slack cannot look up, or anyone while the home workspace is unknown is told so and nothing is granted.
 
+The window is Slack's alone. The CLI/API path keeps plain approve and deny for an editable call: it calls the same `handleToolCallApproval` without an edit, which grants exactly the call as requested.
+
 ## Who may approve
 
 Anyone in the workspace — deliberately the same trust model as the edit-mode and merge gates. Identity is resolved for the audit trail; external/guest clickers resolve with identity omitted, mirroring the other gates. What keeps the button meaningful is what it says and its single-use binding, not who may press it.
@@ -143,11 +145,12 @@ Resolution has the same surfaces as every other gate: Slack buttons, and the CLI
 ## Relevant source files
 
 - `src/agents/tool-approval-gate.ts` — tiers, classification, digest, rendering/sanitization, hook factory
-- `src/agents/tool-call-edit.ts` — which arguments are editable, parsing an edit, describing it
+- `src/agents/tool-call-edit.ts` — which arguments are editable, parsing the entered values, describing an edit
 - `src/system/plugin-loader.ts` — `loadMcpJson` / `parseServerPolicy` (strict validation, throws on a malformed policy)
 - `src/agents/registry.ts` — `buildPmDef` (unions every server's policy onto the session; `deny` → `disallowedTools` via `deniedToolNames`)
-- `src/tasks/task.ts` — `requestToolApproval`, `consumeToolApproval`, `handleToolCallApproval` / `…Denial` / `…Edit`
+- `src/tasks/task.ts` — `requestToolApproval`, `consumeToolApproval`, `handleToolCallApproval` (plain, or with the window's edit) / `…Denial`
 - `src/types/task.ts` — `pending_tool_approval`, `approved_tool_calls`, `ApprovedToolCall`
-- `src/connectors/slack/events.ts` — `registerToolApprovalHandlers` (buttons, plus the approval window and its submission)
+- `src/connectors/slack/tool-approval-handlers.ts` — `registerToolApprovalHandlers`: the buttons, and the handlers that open the approval window and take its submission
+- `src/connectors/slack/approval-views.ts` — the approval window and the card texts
 - `src/agents/spawn.ts` — hook wiring (only when some server declares a policy) and the tool-description capture
-- Tests: `src/agents/__tests__/tool-approval-gate.test.ts`, `src/agents/__tests__/tool-call-edit.test.ts`, `src/agents/__tests__/registry-mcp-policy.test.ts`, `src/tasks/__tests__/tool-approval.test.ts`, `src/system/__tests__/plugin-loader.test.ts`
+- Tests: `src/agents/__tests__/tool-approval-gate.test.ts`, `src/agents/__tests__/tool-call-edit.test.ts`, `src/agents/__tests__/registry-mcp-policy.test.ts`, `src/tasks/__tests__/tool-approval.test.ts`, `src/connectors/slack/__tests__/approval-views.test.ts`, `src/connectors/slack/__tests__/tool-approval-handlers.test.ts`, `src/system/__tests__/plugin-loader.test.ts`

@@ -681,6 +681,7 @@ type TriggerChange = 'enabled' | 'edited' | 'paused' | 'resumed' | 'deleted';
 export async function announceTriggerChange(
   trigger: Trigger,
   change: TriggerChange,
+  actorId?: string,
 ): Promise<void> {
   // A DM's only reader is the person who just made the change.
   if (trigger.binding.type === 'user') return;
@@ -696,7 +697,7 @@ export async function announceTriggerChange(
       text = `🔔 New automation added — *${what}* · ${when}`;
       break;
     case 'edited':
-      text = `✏️ Automation updated — *${what}* · now ${when}`;
+      text = `✏️ Automation updated${actorId ? ` by <@${actorId}>` : ''} — *${what}* · now ${when}`;
       break;
     case 'paused':
       text = `⏸️ Automation paused — *${what}* won't run until it's resumed.`;
@@ -819,13 +820,18 @@ function describeOneOff(iso: string, tz: string): string {
  * which is the case a listing is otherwise unable to express — in the common
  * watch-here-deliver-here trigger it would just be noise.
  */
-function describeCondition(c: TriggerCondition, bindingChannelId?: string): string {
+function describeCondition(
+  c: TriggerCondition,
+  bindingChannelId?: string,
+  inputNames?: ReadonlyMap<string, string>,
+): string {
   if (c.type === 'schedule') {
     return c.cron ? describeSchedule(c.cron, c.tz) : describeOneOff(c.next_run_at, c.tz);
   }
   if (c.type === 'incoming_event') {
     const filter = c.filter?.length ? ` where ${describeEventFilter(c.filter)}` : '';
-    return `on an event from input \`${c.input_id}\`${filter}`;
+    const name = inputNames?.get(c.input_id);
+    return `on an event from input ${name ? `“${name}”` : `\`${c.input_id}\``}${filter}`;
   }
   if (c.type === 'new_input_event') {
     const filter = c.filter?.length ? ` where ${describeEventFilter(c.filter)}` : '';
@@ -867,10 +873,10 @@ export function triggerWhat(trigger: Trigger): string {
   return raw.replace(/[.\s]+$/, '');
 }
 
-/** WHEN it runs, across all conditions ("every day at 9:00 AM" / "on a new message …"). */
-export function triggerWhen(trigger: Trigger): string {
+/** WHEN it runs, across all conditions ("every day at 9:00 AM" / "on a new message …"). An input in `inputNames` is named by it instead of its id. */
+export function triggerWhen(trigger: Trigger, inputNames?: ReadonlyMap<string, string>): string {
   const bound = trigger.binding.type === 'channel' ? trigger.binding.channel_id : undefined;
-  return trigger.conditions.map((c) => describeCondition(c, bound)).join(' or ');
+  return trigger.conditions.map((c) => describeCondition(c, bound, inputNames)).join(' or ');
 }
 
 /** WHERE results are delivered ("#general" / "DM with Dana"). Not "your DM": the operator lists everyone's. */

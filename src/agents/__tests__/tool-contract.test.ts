@@ -150,6 +150,7 @@ const PM_ORCHESTRATION_TOOLS = [
   'mcp__orchestration-tools__mount_repo',
   'mcp__orchestration-tools__propose_trigger',
   'mcp__orchestration-tools__list_triggers',
+  'mcp__orchestration-tools__show_triggers',
   'mcp__orchestration-tools__get_trigger',
   'mcp__orchestration-tools__list_inputs',
   'mcp__orchestration-tools__show_inputs',

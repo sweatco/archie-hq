@@ -1,18 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import {
-  argumentBlockId,
   describeEdits,
   editFields,
   editableInput,
-  parseEditSubmission,
-  type SubmittedField,
+  parseEditedInput,
+  type EnteredValue,
 } from '../tool-call-edit.js';
 
-function state(fields: SubmittedField[]): Record<string, Record<string, SubmittedField>> {
-  return Object.fromEntries(
-    fields.map((field, index) => [argumentBlockId(index), { [argumentBlockId(index)]: field }]),
-  );
-}
+const entered = (values: Record<string, EnteredValue>) => new Map(Object.entries(values));
 
 describe('editFields', () => {
   it('derives one field per argument, in key order, by value', () => {
@@ -72,7 +67,7 @@ describe('editableInput', () => {
   });
 });
 
-describe('parseEditSubmission', () => {
+describe('parseEditedInput', () => {
   const INPUT = {
     body: 'Hello',
     count: 3,
@@ -83,15 +78,16 @@ describe('parseEditSubmission', () => {
   };
 
   it('parses every kind back and keeps fixed values and key order', () => {
-    const result = parseEditSubmission(
+    const result = parseEditedInput(
       INPUT,
-      state([
-        { value: 'Hi' },
-        { value: '4.5' },
-        { selected_options: [{ value: 'true' }] },
-        { value: '["a","b"]' },
-        { value: '{"dry":false}' },
-      ]),
+      entered({
+        options: '{"dry":false}',
+        body: 'Hi',
+        count: ' 4.5 ',
+        force: true,
+        tags: '["a","b"]',
+        note: 'ignored',
+      }),
     );
     expect(result).toEqual({
       status: 'valid',
@@ -107,48 +103,52 @@ describe('parseEditSubmission', () => {
     expect(result.status === 'valid' && Object.keys(result.input)).toEqual(Object.keys(INPUT));
   });
 
-  it('reads an empty text box as an empty string', () => {
-    expect(parseEditSubmission({ body: 'Hello' }, state([{ value: null }]))).toEqual({
+  it('takes an empty text as an empty string', () => {
+    expect(parseEditedInput({ body: 'Hello' }, entered({ body: '' }))).toEqual({
       status: 'valid',
       input: { body: '' },
     });
   });
 
-  it('answers field errors by positional block id', () => {
-    const result = parseEditSubmission(
+  it('answers errors by argument name', () => {
+    const result = parseEditedInput(
       INPUT,
-      state([
-        { value: 'Hi' },
-        { value: '' },
-        { selected_options: [] },
-        { value: '{"not":"array"}' },
-        { value: 'not json' },
-      ]),
+      entered({
+        body: 'Hi',
+        count: '',
+        force: false,
+        tags: '{"not":"array"}',
+        options: 'not json',
+      }),
     );
     expect(result).toEqual({
       status: 'invalid',
-      errors: {
-        arg_1: 'Enter a number.',
-        arg_3: 'Must stay a JSON array.',
-        arg_4: 'Enter valid JSON.',
-      },
+      errors: new Map([
+        ['count', 'Enter a number.'],
+        ['tags', 'Must stay a JSON array.'],
+        ['options', 'Enter valid JSON.'],
+      ]),
     });
   });
 
-  it('calls a submission missing an editable field a mismatch, not a default', () => {
-    expect(parseEditSubmission({ body: 'Hello', force: true }, state([{ value: 'Hi' }]))).toEqual({
+  it.each([
+    ['is missing', { body: 'Hi' }],
+    ['is text where a checkbox stood', { body: 'Hi', force: 'true' }],
+    ['is a checkbox where text stood', { body: true, force: true }],
+  ])('calls it a mismatch, not a default, when an editable argument %s', (_case, values) => {
+    expect(parseEditedInput({ body: 'Hello', force: true }, entered(values))).toEqual({
       status: 'mismatch',
     });
   });
 
-  it.each([['Infinity'], ['abc']])('rejects the number %s', (value) => {
-    expect(parseEditSubmission({ count: 1 }, state([{ value }])).status).toBe('invalid');
+  it.each([['Infinity'], ['abc']])('rejects the number %s', (count) => {
+    expect(parseEditedInput({ count: 1 }, entered({ count })).status).toBe('invalid');
   });
 
   it('rejects an array where an object stood', () => {
-    expect(parseEditSubmission({ options: {} }, state([{ value: '[]' }]))).toEqual({
+    expect(parseEditedInput({ options: {} }, entered({ options: '[]' }))).toEqual({
       status: 'invalid',
-      errors: { arg_0: 'Must stay a JSON object.' },
+      errors: new Map([['options', 'Must stay a JSON object.']]),
     });
   });
 
@@ -157,8 +157,14 @@ describe('parseEditSubmission', () => {
       ['__proto__', 'x'],
       ['b', 'y'],
     ]);
-    const result = parseEditSubmission(input, state([{ value: 'edited' }, { value: 'y' }]));
-    if (result.status !== 'valid') throw new Error('expected a valid submission');
+    const result = parseEditedInput(
+      input,
+      new Map([
+        ['__proto__', 'edited'],
+        ['b', 'y'],
+      ]),
+    );
+    if (result.status !== 'valid') throw new Error('expected a valid input');
     expect(Object.getPrototypeOf(result.input)).toBe(Object.prototype);
     expect(Object.keys(result.input)).toEqual(['__proto__', 'b']);
     expect(JSON.stringify(result.input)).toBe('{"__proto__":"edited","b":"y"}');
