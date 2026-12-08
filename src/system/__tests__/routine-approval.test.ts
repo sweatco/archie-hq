@@ -80,10 +80,14 @@ import { createInput } from '../../incoming/inputs.js';
 import { vaultInputSecrets, type InputSecrets } from '../../incoming/secrets.js';
 import { IncomingStore } from '../../incoming/store.js';
 import type { InputActor } from '../../incoming/types.js';
-import { Task } from '../../tasks/task.js';
+import { Task, type EditedApproval } from '../../tasks/task.js';
 import { appendAgentFinding } from '../../tasks/persistence.js';
 import type { Trigger, TriggerCondition } from '../../types/trigger.js';
-import { routineInputRefusal, type RoutineApproval } from '../routine-approval.js';
+import {
+  denyPendingTrigger,
+  routineInputRefusal,
+  type RoutineApproval,
+} from '../routine-approval.js';
 import { routineDigest } from '../routine-review.js';
 import {
   getTriggerPath,
@@ -157,7 +161,7 @@ const stored = async (trigger: Trigger) => {
   if (!record) throw new Error(`Trigger ${trigger.id} has no record`);
   return record;
 };
-function refusal(approval: RoutineApproval) {
+function refusal(approval: RoutineApproval | EditedApproval) {
   if (approval.status !== 'refused') throw new Error(`Expected a refusal, got ${approval.status}`);
   return approval;
 }
@@ -527,6 +531,7 @@ describe('approving with an edit from the card', () => {
     edit: { summary: string; prompt?: string },
     card: Trigger = trigger,
     task = editTask(trigger.id),
+    mayChange = true,
   ) {
     return Task.prototype.approveTriggerWithEdit.call(
       task as unknown as Task,
@@ -534,8 +539,15 @@ describe('approving with an edit from the card', () => {
       trigger.id,
       routineDigest(card),
       edit,
+      mayChange,
     );
   }
+
+  const mayNotChange = (
+    trigger: Trigger,
+    edit: { summary: string; prompt?: string },
+    card = trigger,
+  ) => approveEdited(trigger, edit, card, editTask(trigger.id), false);
 
   const findings = () => vi.mocked(appendAgentFinding).mock.calls.map((call) => call[2]);
 
@@ -603,6 +615,51 @@ describe('approving with an edit from the card', () => {
     expect(findings().some((finding) => finding.includes('edited by'))).toBe(false);
   });
 
+  it('is the same plain approval from an approver who may not change it', async () => {
+    const trigger = await proposed([SCHEDULE]);
+
+    expect(await mayNotChange(trigger, UNCHANGED)).toMatchObject({
+      status: 'approved',
+      edited: false,
+    });
+    expect((await stored(trigger)).status).toBe('enabled');
+  });
+
+  it('refuses an edit from an approver who may not change it, leaving the proposal pending and unedited', async () => {
+    const trigger = await proposed([SCHEDULE]);
+
+    expect(refusal(await mayNotChange(trigger, EDIT)).reason).toBe('may_not_change');
+    expect(await stored(trigger)).toMatchObject({
+      status: 'pending',
+      summary: 'Meeting notes',
+      action: { prompt: 'Summarize the meeting.' },
+    });
+    expect(scheduler.indexTrigger).not.toHaveBeenCalled();
+  });
+
+  // Out of date comes first: an approver who may not change it is told what is true of the card, whatever they entered.
+  it.each([
+    ['unchanged', UNCHANGED],
+    ['changed', EDIT],
+  ])(
+    'calls a card that no longer shows the proposal out of date for a %s submission from such an approver',
+    async (_case, edit) => {
+      const card = await proposed([SCHEDULE]);
+      await updatePendingTrigger(card.id, (pending) => {
+        pending.action.prompt = 'Archie changed this.';
+      });
+
+      expect(refusal(await mayNotChange(await stored(card), edit, card)).reason).toBe('stale_card');
+    },
+  );
+
+  it('reports a proposal that is no longer pending to such an approver, too', async () => {
+    const trigger = await proposed([SCHEDULE]);
+    await withdrawPendingTrigger(trigger.id);
+
+    expect(await mayNotChange(trigger, EDIT)).toEqual({ status: 'not_pending' });
+  });
+
   it('refuses an unchanged submission when Archie edits the proposal before the write', async () => {
     const trigger = await proposed([SCHEDULE]);
     beforeEnabling.run = async () => {
@@ -668,5 +725,33 @@ describe('approving with an edit from the card', () => {
     await withdrawPendingTrigger(trigger.id);
 
     expect(await approveEdited(trigger, EDIT)).toEqual({ status: 'not_pending' });
+  });
+});
+
+describe('declining a proposal', () => {
+  it('withdraws one that is still pending', async () => {
+    const trigger = await proposed([NEW_INPUT]);
+
+    await expect(denyPendingTrigger(trigger.id)).resolves.toEqual({ outcome: 'withdrawn' });
+
+    expect(await loadTrigger(trigger.id)).toBeNull();
+  });
+
+  it.each(['enabled', 'paused'] as const)('leaves a trigger that is %s alone', async (status) => {
+    const trigger = await proposed([NEW_INPUT], { status });
+
+    await expect(denyPendingTrigger(trigger.id)).resolves.toEqual({
+      outcome: 'already_live',
+      status,
+    });
+
+    expect((await stored(trigger)).status).toBe(status);
+  });
+
+  it('finds nothing once the proposal is gone', async () => {
+    const trigger = await proposed([NEW_INPUT]);
+    await withdrawPendingTrigger(trigger.id);
+
+    await expect(denyPendingTrigger(trigger.id)).resolves.toEqual({ outcome: 'not_found' });
   });
 });

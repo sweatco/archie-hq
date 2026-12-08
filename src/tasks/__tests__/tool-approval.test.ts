@@ -9,6 +9,8 @@
  * means "a prompt exists in Slack" (a failed post clears it), one-at-a-time
  * with a 1h age-out, grants are single-use / digest-deduped / TTL-bounded, and
  * a stale or expired click resolves to a no-op instead of minting a grant.
+ * The approval window's edit and the console's plain approval go through the
+ * same method, so both are pinned here without any Slack shape.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
@@ -25,6 +27,7 @@ vi.mock('../../system/logger.js', () => ({
     warn: vi.fn(),
     debug: vi.fn(),
     info: vi.fn(),
+    plain: vi.fn(),
     slack: vi.fn(),
     agentAction: vi.fn(),
     agentFinding: vi.fn(),
@@ -34,7 +37,9 @@ vi.mock('../../system/logger.js', () => ({
 
 vi.mock('../../system/event-bus.js', () => ({ emitEvent: vi.fn() }));
 
+import type { Application, Request, Response } from 'express';
 import { Task } from '../task.js';
+import { mountApiRoutes } from '../../connectors/api/routes.js';
 import { appendAgentFinding } from '../persistence.js';
 import { emitEvent } from '../../system/event-bus.js';
 import {
@@ -72,6 +77,7 @@ type FakeTask = {
   suspendStatus: ReturnType<typeof vi.fn>;
   stop: ReturnType<typeof vi.fn>;
   handleToolCallApproval: Task['handleToolCallApproval'];
+  handleToolCallDenial: Task['handleToolCallDenial'];
 };
 
 function makeFakeTask(metadata: Partial<TaskMetadata> = {}): FakeTask {
@@ -88,6 +94,7 @@ function makeFakeTask(metadata: Partial<TaskMetadata> = {}): FakeTask {
     suspendStatus: vi.fn(),
     stop: vi.fn(),
     handleToolCallApproval: Task.prototype.handleToolCallApproval,
+    handleToolCallDenial: Task.prototype.handleToolCallDenial,
   };
 }
 
@@ -97,12 +104,18 @@ const consume = (task: FakeTask, digest: string) =>
   Task.prototype.consumeToolApproval.call(task as unknown as Task, digest);
 const approve = (task: FakeTask, digest: string, approver = { id: 'U1', name: 'Misha' }) =>
   Task.prototype.handleToolCallApproval.call(task as unknown as Task, approver, digest);
-const edit = (task: FakeTask, digest: string, input: Record<string, unknown>) =>
-  Task.prototype.handleToolCallEdit.call(
+/** The approval window's submission: the plain approval plus what was entered in it. */
+const approveEdited = (
+  task: FakeTask,
+  digest: string,
+  input: Record<string, unknown>,
+  { mayChange = true, requestedAt = task.metadata.pending_tool_approval?.requested_at ?? '' } = {},
+) =>
+  Task.prototype.handleToolCallApproval.call(
     task as unknown as Task,
     { id: 'U1', name: 'Misha' },
     digest,
-    input,
+    { input, requestedAt, mayChange },
   );
 const editable = (task: FakeTask, digest: string) =>
   editableToolApproval(task.metadata.pending_tool_approval, digest);
@@ -318,11 +331,24 @@ describe('editing a tool call', () => {
     expect(editable(task, EDITABLE_REQUEST.digest)).toBeUndefined();
   });
 
+  it('exposes it to a window only for the request that window was opened for', async () => {
+    const task = makeFakeTask();
+    await request(task, EDITABLE_REQUEST);
+    const pending = expectDefined(task.metadata.pending_tool_approval);
+
+    expect(
+      editableToolApproval(pending, EDITABLE_REQUEST.digest, pending.requested_at),
+    ).toBeDefined();
+    expect(
+      editableToolApproval(pending, EDITABLE_REQUEST.digest, '2026-08-07T11:00:00.000Z'),
+    ).toBeUndefined();
+  });
+
   it('grants the edited call and not the original', async () => {
     const task = makeFakeTask();
     await request(task, EDITABLE_REQUEST);
 
-    expect(await edit(task, EDITABLE_REQUEST.digest, EDITED)).toBe('edited');
+    expect(await approveEdited(task, EDITABLE_REQUEST.digest, EDITED)).toBe('edited');
     expect(task.metadata.pending_tool_approval).toBeUndefined();
     expect(task.agent.clearPendingTeardown).toHaveBeenCalled();
     expect(task.save).toHaveBeenCalledWith(true);
@@ -334,7 +360,7 @@ describe('editing a tool call', () => {
   it('records each change, and hands the agent the edited arguments', async () => {
     const task = makeFakeTask();
     await request(task, EDITABLE_REQUEST);
-    await edit(task, EDITABLE_REQUEST.digest, EDITED);
+    await approveEdited(task, EDITABLE_REQUEST.digest, EDITED);
 
     const line =
       'Tool call approved with edits by Misha: tramline:send_note — Re-run this failed CI build ' +
@@ -351,11 +377,16 @@ describe('editing a tool call', () => {
     expect(notice).toContain(`<edited_arguments>${JSON.stringify(EDITED)}</edited_arguments>`);
   });
 
-  it('treats unchanged arguments as a plain approval', async () => {
+  it.each([
+    ['an approver who may change values', true],
+    ['an approver who may not', false],
+  ])('treats unchanged arguments from %s as the plain approval', async (_case, mayChange) => {
     const task = makeFakeTask();
     await request(task, EDITABLE_REQUEST);
 
-    expect(await edit(task, EDITABLE_REQUEST.digest, { ...INPUT })).toBe('approved');
+    const outcome = await approveEdited(task, EDITABLE_REQUEST.digest, { ...INPUT }, { mayChange });
+
+    expect(outcome).toBe('resolved');
     expect(await consume(task, EDITABLE_REQUEST.digest)).toBe(true);
     expect(vi.mocked(appendAgentFinding)).toHaveBeenCalledWith(
       'task-123',
@@ -365,11 +396,27 @@ describe('editing a tool call', () => {
     );
   });
 
+  it('refuses changed arguments from an approver who may not change them, and keeps the request', async () => {
+    const task = makeFakeTask();
+    await request(task, EDITABLE_REQUEST);
+    task.save.mockClear();
+
+    const outcome = await approveEdited(task, EDITABLE_REQUEST.digest, EDITED, {
+      mayChange: false,
+    });
+
+    expect(outcome).toBe('refused');
+    expect(expectDefined(task.metadata.pending_tool_approval).digest).toBe(EDITABLE_REQUEST.digest);
+    expect(task.metadata.approved_tool_calls ?? []).toHaveLength(0);
+    expect(task.save).not.toHaveBeenCalled();
+    expect(task.sendMessage).not.toHaveBeenCalled();
+  });
+
   it('grants nothing for a stale digest', async () => {
     const task = makeFakeTask();
     await request(task, EDITABLE_REQUEST);
 
-    expect(await edit(task, OTHER_DIGEST, EDITED)).toBe('stale');
+    expect(await approveEdited(task, OTHER_DIGEST, EDITED)).toBe('stale');
     expect(task.metadata.pending_tool_approval).toBeDefined();
     expect(task.metadata.approved_tool_calls ?? []).toHaveLength(0);
   });
@@ -379,8 +426,24 @@ describe('editing a tool call', () => {
     await request(task, EDITABLE_REQUEST);
     vi.advanceTimersByTime(PENDING_APPROVAL_TTL_MS + 1000);
 
-    expect(await edit(task, EDITABLE_REQUEST.digest, EDITED)).toBe('stale');
+    expect(await approveEdited(task, EDITABLE_REQUEST.digest, EDITED)).toBe('stale');
     expect(task.metadata.pending_tool_approval).toBeUndefined();
+    expect(task.metadata.approved_tool_calls ?? []).toHaveLength(0);
+  });
+
+  it('grants nothing to a window opened for an earlier request of the same call', async () => {
+    const task = makeFakeTask();
+    await request(task, EDITABLE_REQUEST);
+
+    const outcome = await approveEdited(
+      task,
+      EDITABLE_REQUEST.digest,
+      { ...INPUT },
+      { requestedAt: '2026-08-07T11:00:00.000Z' },
+    );
+
+    expect(outcome).toBe('stale');
+    expect(task.metadata.pending_tool_approval).toBeDefined();
     expect(task.metadata.approved_tool_calls ?? []).toHaveLength(0);
   });
 
@@ -388,7 +451,7 @@ describe('editing a tool call', () => {
     const task = makeFakeTask();
     await request(task);
 
-    expect(await edit(task, REQUEST.digest, { id: 'wf-2' })).toBe('stale');
+    expect(await approveEdited(task, REQUEST.digest, { id: 'wf-2' })).toBe('stale');
     expect(editable(task, REQUEST.digest)).toBeUndefined();
     expect(task.metadata.approved_tool_calls ?? []).toHaveLength(0);
   });
@@ -404,9 +467,97 @@ describe('editing a tool call', () => {
       { body: 'Ship it on Tuesday', channel: 'C1', count: 3 },
     ];
     for (const input of changed) {
-      expect(await edit(task, EDITABLE_REQUEST.digest, input)).toBe('stale');
+      expect(await approveEdited(task, EDITABLE_REQUEST.digest, input)).toBe('stale');
     }
     expect(task.metadata.pending_tool_approval).toBeDefined();
+    expect(task.metadata.approved_tool_calls ?? []).toHaveLength(0);
+  });
+
+  // The order is stale, then unchanged, then who may change: a request that is gone is never called "members only".
+  it.each([
+    ['a stale digest', async () => OTHER_DIGEST],
+    [
+      'an expired request',
+      async () => {
+        vi.advanceTimersByTime(PENDING_APPROVAL_TTL_MS + 1000);
+        return EDITABLE_REQUEST.digest;
+      },
+    ],
+  ])('calls %s stale before it asks who may change values', async (_case, arrange) => {
+    const task = makeFakeTask();
+    await request(task, EDITABLE_REQUEST);
+    const digest = await arrange();
+
+    expect(await approveEdited(task, digest, EDITED, { mayChange: false })).toBe('stale');
+  });
+});
+
+describe('the console resolves an editable call without a window', () => {
+  const INPUT = { channel: 'C1', body: 'Ship it on Monday' };
+  const EDITABLE_REQUEST = {
+    ...REQUEST,
+    tool: 'send_note',
+    digest: callDigest('tramline', 'send_note', INPUT),
+    input: INPUT,
+  };
+
+  type RouteHandler = (req: Request, res: Response) => Promise<void>;
+
+  /** `POST /api/tasks/:id/approve`, as mounted. */
+  function approveRoute(): RouteHandler {
+    const app = { use: vi.fn() };
+    mountApiRoutes(app as unknown as Application);
+    const router = expectDefined(app.use.mock.calls[0])[1] as {
+      stack: Array<{
+        route?: { path: string; methods: { post?: boolean }; stack: [{ handle: RouteHandler }] };
+      }>;
+    };
+    const layer = router.stack.find(
+      (l) => l.route?.path === '/tasks/:id/approve' && l.route.methods.post,
+    );
+    return expectDefined(layer?.route).stack[0].handle;
+  }
+
+  async function resolve(task: FakeTask, approve: boolean) {
+    vi.spyOn(Task, 'get').mockResolvedValue(task as unknown as Task);
+    const res = { status: vi.fn().mockReturnThis(), json: vi.fn() };
+    await approveRoute()(
+      {
+        params: { id: task.taskId },
+        body: { type: 'tool_call', approve, ref: EDITABLE_REQUEST.digest },
+      } as unknown as Request,
+      res as unknown as Response,
+    );
+    return res;
+  }
+
+  it('approve grants exactly the call as requested', async () => {
+    const task = makeFakeTask();
+    await request(task, EDITABLE_REQUEST);
+
+    const res = await resolve(task, true);
+
+    expect(res.json).toHaveBeenCalledExactlyOnceWith({ ok: true });
+    expect(task.metadata.pending_tool_approval).toBeUndefined();
+    expect(task.metadata.approved_tool_calls?.map((grant) => grant.digest)).toEqual([
+      EDITABLE_REQUEST.digest,
+    ]);
+    expect(vi.mocked(appendAgentFinding)).toHaveBeenCalledWith(
+      'task-123',
+      'system',
+      expect.stringMatching(/^Tool call approved: tramline:send_note/),
+      'decision',
+    );
+  });
+
+  it('deny denies it and grants nothing', async () => {
+    const task = makeFakeTask();
+    await request(task, EDITABLE_REQUEST);
+
+    const res = await resolve(task, false);
+
+    expect(res.json).toHaveBeenCalledExactlyOnceWith({ ok: true });
+    expect(task.metadata.pending_tool_approval).toBeUndefined();
     expect(task.metadata.approved_tool_calls ?? []).toHaveLength(0);
   });
 });

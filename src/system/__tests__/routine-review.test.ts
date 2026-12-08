@@ -5,9 +5,11 @@ import {
   approvalReference,
   bindNewInputs,
   buildRoutineReviewBlocks,
+  cardShowsProposal,
   isEventRoutine,
   parseApprovalReference,
   routineDigest,
+  whyNothingApproved,
   type RoutineReview,
 } from '../routine-review.js';
 
@@ -16,6 +18,18 @@ const NEW_INPUT: TriggerCondition = {
   type: 'new_input_event',
   purpose: 'Meeting recordings',
   filter: [ENDED],
+};
+type Schedule = Extract<TriggerCondition, { type: 'schedule' }>;
+const SCHEDULE: Schedule = {
+  type: 'schedule',
+  tz: 'UTC',
+  cron: '0 9 * * 1',
+  next_run_at: '2026-11-30T09:00:00.000Z',
+};
+const ONE_OFF: Schedule = {
+  type: 'schedule',
+  tz: 'UTC',
+  next_run_at: '2026-11-30T09:00:00.000Z',
 };
 
 function proposal(over: Partial<Trigger> = {}): Trigger {
@@ -58,6 +72,27 @@ describe('routineDigest', () => {
   ])('changes with %s', (_what, change) => {
     expect(routineDigest(proposal(change))).not.toBe(routineDigest(proposal()));
   });
+
+  const scheduled = (condition: Schedule) => routineDigest(proposal({ conditions: [condition] }));
+
+  it('stays the same when a recurring schedule moves on to its next run', () => {
+    expect(scheduled({ ...SCHEDULE, next_run_at: '2026-12-07T09:00:00.000Z' })).toBe(
+      scheduled(SCHEDULE),
+    );
+  });
+
+  it.each<[string, Partial<Schedule>]>([
+    ['cadence', { cron: '0 10 * * 1' }],
+    ['time zone', { tz: 'Europe/London' }],
+  ])('changes with the %s of a recurring schedule', (_what, change) => {
+    expect(scheduled({ ...SCHEDULE, ...change })).not.toBe(scheduled(SCHEDULE));
+  });
+
+  it('changes with the time of a one-off schedule', () => {
+    expect(scheduled({ ...ONE_OFF, next_run_at: '2026-12-07T09:00:00.000Z' })).not.toBe(
+      scheduled(ONE_OFF),
+    );
+  });
 });
 
 describe('an approval reference', () => {
@@ -73,6 +108,65 @@ describe('an approval reference', () => {
   it('has no digest when it is a bare trigger id', () => {
     expect(parseApprovalReference('trg-20261124-0900-notes1')).toEqual({
       triggerId: 'trg-20261124-0900-notes1',
+    });
+  });
+});
+
+describe('whether a card still shows its proposal', () => {
+  it("does when its digest is the proposal's", () => {
+    const trigger = proposal();
+    expect(cardShowsProposal(trigger, routineDigest(trigger))).toBe(true);
+  });
+
+  it('does not once the proposal changed', () => {
+    const shown = routineDigest(proposal());
+    expect(cardShowsProposal(proposal({ summary: 'Something else' }), shown)).toBe(false);
+  });
+
+  it('does not once the proposal was approved', () => {
+    const trigger = proposal({ status: 'enabled' });
+    expect(cardShowsProposal(trigger, routineDigest(trigger))).toBe(false);
+  });
+
+  it('shows no event routine when it carries no digest', () => {
+    expect(cardShowsProposal(proposal({ conditions: [SCHEDULE] }), undefined)).toBe(true);
+    expect(cardShowsProposal(proposal(), undefined)).toBe(false);
+  });
+});
+
+describe('why an Approve click approved nothing', () => {
+  const plain = (over: Partial<Trigger> = {}) => proposal({ conditions: [SCHEDULE], ...over });
+
+  it.each([true, false])('is that the proposal is gone (card with a digest: %s)', (digest) => {
+    expect(whyNothingApproved(null, digest)).toEqual({ reason: 'gone' });
+  });
+
+  it.each([
+    ['enabled', 'already_on'],
+    ['paused', 'already_paused'],
+  ] as const)('is that the trigger is %s, whatever the card', (status, reason) => {
+    const routine = proposal({ status });
+    const scheduled = plain({ status });
+
+    expect(whyNothingApproved(routine, true)).toEqual({ reason, trigger: routine });
+    expect(whyNothingApproved(routine, false)).toEqual({ reason, trigger: routine });
+    expect(whyNothingApproved(scheduled, false)).toEqual({ reason, trigger: scheduled });
+  });
+
+  it('is an old card when an event routine is still pending', () => {
+    expect(whyNothingApproved(proposal(), false)).toEqual({ reason: 'old_card' });
+    expect(whyNothingApproved(proposal(), true)).toEqual({ reason: 'old_card' });
+  });
+
+  it('is a stale card when a review card names a pending trigger of another kind', () => {
+    expect(whyNothingApproved(plain(), true)).toEqual({ reason: 'stale_card' });
+  });
+
+  it('is that a plain proposal is still pending', () => {
+    const pending = plain();
+    expect(whyNothingApproved(pending, false)).toEqual({
+      reason: 'still_pending',
+      trigger: pending,
     });
   });
 });

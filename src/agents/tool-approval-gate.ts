@@ -302,16 +302,21 @@ export function isPendingApprovalExpired(pending: { requested_at: string }): boo
   return Date.parse(pending.requested_at) <= Date.now() - PENDING_APPROVAL_TTL_MS;
 }
 
-/** What the approval window shows, while the pending call for `digest` can still be edited. */
+/**
+ * What the approval window shows, while the pending call for `digest` can still be edited.
+ * With `requestedAt`, only the request a window was opened for: the same call may have been requested again since.
+ */
 export function editableToolApproval(
   pending:
     | { digest: string; heading: string; requested_at: string; input?: Record<string, unknown> }
     | undefined,
   digest: string,
+  requestedAt?: string,
 ): { heading: string; input: Record<string, unknown>; requestedAt: string } | undefined {
   if (!pending?.input || pending.digest !== digest || isPendingApprovalExpired(pending)) {
     return undefined;
   }
+  if (requestedAt !== undefined && pending.requested_at !== requestedAt) return undefined;
   return { heading: pending.heading, input: pending.input, requestedAt: pending.requested_at };
 }
 

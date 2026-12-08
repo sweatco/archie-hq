@@ -27,6 +27,9 @@ export function routineDigest(trigger: Trigger): string {
         return [condition.type, condition.purpose, condition.filter ?? []];
       if (condition.type === 'incoming_event')
         return [condition.type, condition.input_id, condition.filter ?? []];
+      // A recurring schedule's next run is derived from its cron and moves with every fire.
+      if (condition.type === 'schedule' && condition.cron)
+        return { type: condition.type, tz: condition.tz, cron: condition.cron };
       return condition;
     }),
   };
@@ -42,6 +45,32 @@ export function approvalReference(trigger: Trigger): string {
 export function parseApprovalReference(reference: string): { triggerId: string; shown?: string } {
   const [triggerId = '', shown] = reference.split('|');
   return shown ? { triggerId, shown } : { triggerId };
+}
+
+/** Whether a card still shows a pending proposal. A card without a digest shows no event routine. */
+export function cardShowsProposal(trigger: Trigger, shown: string | undefined): boolean {
+  if (trigger.status !== 'pending') return false;
+  return shown === undefined ? !isEventRoutine(trigger) : routineDigest(trigger) === shown;
+}
+
+/** Why an Approve click approved nothing, with the trigger where its card names it. */
+export type NothingApproved =
+  | { reason: 'already_on' | 'already_paused' | 'still_pending'; trigger: Trigger }
+  | { reason: 'gone' | 'old_card' | 'stale_card' };
+
+/** Reads why from the trigger as it is now, and from whether the clicked card carried a digest. */
+export function whyNothingApproved(
+  existing: Trigger | null,
+  cardHasDigest: boolean,
+): NothingApproved {
+  if (!existing) return { reason: 'gone' };
+  if (existing.status === 'enabled') return { reason: 'already_on', trigger: existing };
+  if (existing.status === 'paused') return { reason: 'already_paused', trigger: existing };
+  // A card from before reviews carried a digest cannot say what it showed.
+  if (isEventRoutine(existing)) return { reason: 'old_card' };
+  // A review card of a proposal that was edited into another kind of trigger.
+  if (cardHasDigest) return { reason: 'stale_card' };
+  return { reason: 'still_pending', trigger: existing };
 }
 
 /** Turns each new-input condition into a condition on the input created for it, in order. False, changing nothing, when one has no input. */
