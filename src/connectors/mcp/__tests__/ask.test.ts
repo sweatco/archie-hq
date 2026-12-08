@@ -46,6 +46,7 @@ vi.mock('../../../tasks/persistence.js', async (importOriginal) => ({
 import { Task } from '../../../tasks/task.js';
 import { AGENT_PROMPTS } from '../../../agents/prompts.js';
 import { ASK_SLACK_COPY_MAX_CHARS, startAsk } from '../ask.js';
+import type { Caller, ServiceCaller } from '../caller.js';
 
 const TaskCtor = Task as unknown as new (
   taskId: string,
@@ -54,7 +55,8 @@ const TaskCtor = Task as unknown as new (
 ) => Task;
 const PM_DEF = { id: 'pm-agent', key: 'pm', isPm: true } as AgentDef;
 
-const CALLER = {
+const CALLER: Caller = {
+  kind: 'member',
   slackUserId: 'U07ADA0001',
   displayName: 'Ada Lovelace',
   dmChannelId: 'D07ADA0001',
@@ -194,5 +196,94 @@ describe('startAsk', () => {
 
     await expect(startAsk(CALLER, 'hello')).rejects.toThrow(/timestamp/);
     expect(createMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('startAsk for a service', () => {
+  const SERVICE: ServiceCaller = {
+    kind: 'service',
+    clientId: 'e367826f93b8d71185e03fe518aff3b4.access',
+    name: 'data-agent',
+    channelId: 'C0123ABCD',
+  };
+  const LOGGED = '[ts] <@mcp:e367826f93b8d71185e03fe518aff3b4.access:data-agent> — hi';
+  let task: Task;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    task = stubTask();
+    vi.spyOn(Task, 'create').mockResolvedValue(task);
+    postMock.mockResolvedValue(ROOT_TS);
+    channelInfoMock.mockResolvedValue({
+      id: SERVICE.channelId,
+      name: 'data-requests',
+      isPrivate: false,
+      isIm: false,
+    });
+    classifyMock.mockResolvedValue({ kind: 'public', channel_id: SERVICE.channelId });
+    appendMock.mockResolvedValue(LOGGED);
+    titleMock.mockResolvedValue(undefined);
+  });
+
+  it('posts the root in the bound channel with the service named in the footer', async () => {
+    await startAsk(SERVICE, 'Weekly active users?');
+
+    expect(postMock).toHaveBeenCalledTimes(1);
+    const args = expectDefined(postMock.mock.calls[0])[0] as {
+      channel: string;
+      text: string;
+      footer?: string;
+    };
+    expect(args.channel).toBe(SERVICE.channelId);
+    expect(args.text).toBe('Weekly active users?');
+    expect(args.footer).toBe('Asked through MCP by data-agent');
+  });
+
+  it('links the task to that thread and marks it as the service’s', async () => {
+    const result = await startAsk(SERVICE, 'Weekly active users?');
+
+    expect(result).toEqual({ taskId: task.taskId });
+    const key = `slack:${SERVICE.channelId}:${ROOT_TS}`;
+    expect(task.metadata.default_channel).toBe(key);
+    expect(task.metadata.channels[key]).toMatchObject({ last_processed_ts: ROOT_TS });
+    expect(task.metadata.memory_destination).toEqual({ channel_id: SERVICE.channelId });
+    expect(task.metadata.mcp_service).toEqual({ client_id: SERVICE.clientId, name: 'data-agent' });
+  });
+
+  it('never makes the service a memory author or its request a profile-write source', async () => {
+    await startAsk(SERVICE, 'Weekly active users?');
+
+    expect(task.metadata.memory_authors).toEqual({});
+    expect(task.metadata.memory_message_authors).toEqual({});
+  });
+
+  it('hands the PM the request attributed to the service as an automated caller', async () => {
+    await startAsk(SERVICE, 'Weekly active users?');
+
+    const author = expectDefined(appendMock.mock.calls[0])[3] as SlackAuthor;
+    expect(author).toEqual({
+      id: `mcp:${SERVICE.clientId}`,
+      username: 'data-agent',
+      realName: 'data-agent (automated MCP caller)',
+      isBot: true,
+      isAppUser: true,
+    });
+    expect(expectDefined(appendMock.mock.calls[0])[4]).toBe('Weekly active users?');
+    const save = task.save as ReturnType<typeof vi.fn>;
+    const send = task.sendMessage as ReturnType<typeof vi.fn>;
+    expect(send).toHaveBeenCalledWith(AGENT_PROMPTS.inboundNewTask([LOGGED]));
+    expect(expectDefined(save.mock.invocationCallOrder[0])).toBeLessThan(
+      expectDefined(send.mock.invocationCallOrder[0]),
+    );
+  });
+
+  it('starts title generation from the request authored by the service', async () => {
+    await startAsk(SERVICE, 'Weekly active users?');
+
+    const [, thread] = expectDefined(titleMock.mock.calls[0]) as [Task, SlackThread];
+    expect(thread.channel.id).toBe(SERVICE.channelId);
+    const root = expectDefined(thread.messages[0]);
+    expect(root.user.id).toBe(`mcp:${SERVICE.clientId}`);
+    expect(root.ownText).toBe('Weekly active users?');
   });
 });

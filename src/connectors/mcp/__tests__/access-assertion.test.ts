@@ -74,10 +74,11 @@ describe('readAccessConfig', () => {
 });
 
 describe('verifyAccessAssertion', () => {
-  it('yields the email of a valid assertion, using the issuer certs', async () => {
+  it('yields the member email of a valid assertion, using the issuer certs', async () => {
     const token = await signAssertion({ audience: ['other-app', AUDIENCE] });
 
     await expect(verifyAccessAssertion(token, config)).resolves.toEqual({
+      kind: 'member',
       email: 'ada@acme.com',
     });
     const requested = fetchMock.mock.calls.map(([input]) =>
@@ -106,12 +107,39 @@ describe('verifyAccessAssertion', () => {
     await expect(verifyAccessAssertion(token, config)).rejects.toThrow();
   });
 
-  it('refuses an assertion without an email', async () => {
+  it('yields the client ID of a service token assertion, which has no email', async () => {
+    const token = await signAssertion({
+      claims: { type: 'app', sub: '', common_name: 'e367826f93b8d71185e03fe518aff3b4.access' },
+    });
+
+    await expect(verifyAccessAssertion(token, config)).resolves.toEqual({
+      kind: 'service',
+      clientId: 'e367826f93b8d71185e03fe518aff3b4.access',
+    });
+  });
+
+  it('takes the email when an assertion carries both', async () => {
+    const token = await signAssertion({
+      claims: { email: 'ada@acme.com', common_name: 'e367826f93b8d71185e03fe518aff3b4.access' },
+    });
+
+    await expect(verifyAccessAssertion(token, config)).resolves.toEqual({
+      kind: 'member',
+      email: 'ada@acme.com',
+    });
+  });
+
+  it('refuses an assertion with neither an email nor a client ID', async () => {
     const missing = await signAssertion({ claims: { sub: 'service-token' } });
     await expect(verifyAccessAssertion(missing, config)).rejects.toThrow(/email/);
 
-    const blank = await signAssertion({ claims: { email: '' } });
+    const blank = await signAssertion({ claims: { email: '', common_name: ' ' } });
     await expect(verifyAccessAssertion(blank, config)).rejects.toThrow(/email/);
+  });
+
+  it('refuses a service token assertion that does not verify', async () => {
+    const token = await signAssertion({ key: otherKey, claims: { common_name: 'c.access' } });
+    await expect(verifyAccessAssertion(token, config)).rejects.toThrow();
   });
 
   it('refuses garbage', async () => {

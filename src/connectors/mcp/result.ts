@@ -181,12 +181,15 @@ export async function waitForResult(
   }
 }
 
-/** A caller may read a task only when the task's conversation is their own DM with Archie. */
-export async function callerOwnsTask(
-  caller: Pick<Caller, 'dmChannelId'>,
-  taskId: string,
-): Promise<boolean> {
-  if (!caller.dmChannelId.startsWith('D')) return false;
+/**
+ * A member may read a task only when its conversation is their own DM with Archie; a service only
+ * a task it started.
+ */
+export async function callerOwnsTask(caller: Caller, taskId: string): Promise<boolean> {
   const metadata = await readMetadata(taskId);
-  return metadata?.memory_destination?.channel_id === caller.dmChannelId;
+  if (caller.kind === 'service') return metadata?.mcp_service?.client_id === caller.clientId;
+  return (
+    caller.dmChannelId.startsWith('D') &&
+    metadata?.memory_destination?.channel_id === caller.dmChannelId
+  );
 }

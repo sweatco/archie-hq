@@ -28,6 +28,7 @@ vi.mock('../../../tasks/task.js', () => ({
 import { PENDING_APPROVAL_TTL_MS } from '../../../agents/tool-approval-gate.js';
 import { emitEvent, offEvent, onEvent } from '../../../system/event-bus.js';
 import { callerOwnsTask, readResult, waitForResult } from '../result.js';
+import type { Caller } from '../caller.js';
 
 const TASK_ID = 'task-20261203-1200-abc';
 const DM = 'D07ADA0001';
@@ -275,22 +276,59 @@ describe('waitForResult', () => {
 });
 
 describe('callerOwnsTask', () => {
+  const member = (dmChannelId: string): Caller => ({
+    kind: 'member',
+    slackUserId: 'U07ADA0001',
+    displayName: 'Ada Lovelace',
+    dmChannelId,
+  });
+  const service = (clientId: string): Caller => ({
+    kind: 'service',
+    clientId,
+    name: 'data-agent',
+    channelId: 'C0123ABCD',
+  });
+  const DATA_AGENT = 'e367826f93b8d71185e03fe518aff3b4.access';
+  const serviceTask = (clientId: string): TaskMetadata =>
+    metadata({
+      memory_destination: { channel_id: 'C0123ABCD' },
+      mcp_service: { client_id: clientId, name: 'data-agent' },
+    });
+
   it('is true only for a task whose conversation is the caller’s DM', async () => {
-    await expect(callerOwnsTask({ dmChannelId: DM }, TASK_ID)).resolves.toBe(true);
-    await expect(callerOwnsTask({ dmChannelId: 'D07BOB0001' }, TASK_ID)).resolves.toBe(false);
+    await expect(callerOwnsTask(member(DM), TASK_ID)).resolves.toBe(true);
+    await expect(callerOwnsTask(member('D07BOB0001'), TASK_ID)).resolves.toBe(false);
   });
 
   it('is false for a channel task, an unknown task and an unsafe id', async () => {
     metadataById.set(TASK_ID, metadata({ memory_destination: { channel_id: 'C07OPS0001' } }));
-    await expect(callerOwnsTask({ dmChannelId: DM }, TASK_ID)).resolves.toBe(false);
-    await expect(callerOwnsTask({ dmChannelId: DM }, 'task-20261203-1200-zzz')).resolves.toBe(
-      false,
-    );
-    await expect(callerOwnsTask({ dmChannelId: DM }, '../etc')).resolves.toBe(false);
+    await expect(callerOwnsTask(member(DM), TASK_ID)).resolves.toBe(false);
+    await expect(callerOwnsTask(member(DM), 'task-20261203-1200-zzz')).resolves.toBe(false);
+    await expect(callerOwnsTask(member(DM), '../etc')).resolves.toBe(false);
   });
 
   it('is false for a task without a destination', async () => {
     metadataById.set(TASK_ID, metadata({ memory_destination: undefined }));
-    await expect(callerOwnsTask({ dmChannelId: DM }, TASK_ID)).resolves.toBe(false);
+    await expect(callerOwnsTask(member(DM), TASK_ID)).resolves.toBe(false);
+  });
+
+  it('lets a service read only a task it started', async () => {
+    metadataById.set(TASK_ID, serviceTask(DATA_AGENT));
+    await expect(callerOwnsTask(service(DATA_AGENT), TASK_ID)).resolves.toBe(true);
+    await expect(callerOwnsTask(service('other.access'), TASK_ID)).resolves.toBe(false);
+  });
+
+  it('keeps a member out of a service’s task', async () => {
+    metadataById.set(TASK_ID, serviceTask(DATA_AGENT));
+    await expect(callerOwnsTask(member(DM), TASK_ID)).resolves.toBe(false);
+    await expect(callerOwnsTask(member('C0123ABCD'), TASK_ID)).resolves.toBe(false);
+  });
+
+  it('keeps a service out of a member’s task, an unknown task and an unsafe id', async () => {
+    await expect(callerOwnsTask(service(DATA_AGENT), TASK_ID)).resolves.toBe(false);
+    await expect(callerOwnsTask(service(DATA_AGENT), 'task-20261203-1200-zzz')).resolves.toBe(
+      false,
+    );
+    await expect(callerOwnsTask(service(DATA_AGENT), '../etc')).resolves.toBe(false);
   });
 });

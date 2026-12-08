@@ -24,10 +24,14 @@ function accessKeySet(issuer: string): ReturnType<typeof createRemoteJWKSet> {
   return keySet;
 }
 
+/** A member signs in with an identity provider; a service presents an Access service token. */
+export type AccessIdentity =
+  { kind: 'member'; email: string } | { kind: 'service'; clientId: string };
+
 export async function verifyAccessAssertion(
   token: string,
   config: AccessConfig,
-): Promise<{ email: string }> {
+): Promise<AccessIdentity> {
   const { payload } = await jwtVerify(token, accessKeySet(config.issuer), {
     issuer: config.issuer,
     audience: config.audience,
@@ -35,8 +39,9 @@ export async function verifyAccessAssertion(
     requiredClaims: ['exp'],
   });
   const email = payload.email;
-  if (typeof email !== 'string' || email.trim() === '') {
-    throw new Error('Access assertion has no email claim');
-  }
-  return { email };
+  if (typeof email === 'string' && email.trim() !== '') return { kind: 'member', email };
+  // A service token's assertion has no email; `common_name` holds the token's client ID.
+  const clientId = payload.common_name;
+  if (typeof clientId === 'string' && clientId.trim() !== '') return { kind: 'service', clientId };
+  throw new Error('Access assertion has neither an email nor a service token claim');
 }

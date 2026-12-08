@@ -182,6 +182,17 @@ export function shouldClearCompletionIntent(active: boolean, wasActive: boolean)
   return active && !wasActive;
 }
 
+/** Shaped like an app post, with an ID no Slack user can have, so nothing treats a service as a human. */
+export function serviceRequestAuthor(service: { clientId: string; name: string }): SlackAuthor {
+  return {
+    id: `mcp:${service.clientId}`,
+    username: service.name,
+    realName: `${service.name} (automated MCP caller)`,
+    isBot: true,
+    isAppUser: true,
+  };
+}
+
 export class Task {
   readonly taskId: string;
   metadata: TaskMetadata;
@@ -841,20 +852,39 @@ export class Task {
         this.metadata.memory_authors[member.id] = member.displayName;
       }
     }
-    // The root is Archie's own post and becomes the watermark; flushing lets a quick Slack reply
-    // find this task on disk instead of starting another, without the root a second time.
-    this.linkSlackThread(channel.id, rootTs, channel.name);
-    await this.save(true);
-
     const author: SlackAuthor = {
       id: member.id,
       username: member.displayName,
       realName: member.displayName,
     };
-    const entry = await appendSlackMessage(this.taskId, channel, rootTs, author, request, {
-      ts: rootTs,
-    });
-    return [entry];
+    return [await this.linkRequestRoot(channel, rootTs, author, request)];
+  }
+
+  /** Link a channel thread whose root Archie posted for an MCP service; a service is never a memory author. */
+  async linkServiceRequest(
+    channel: { id: string; name: string },
+    rootTs: string,
+    service: { clientId: string; name: string },
+    request: string,
+  ): Promise<string[]> {
+    if (!/^[CG]/.test(channel.id) || !/^\d+\.\d+$/.test(rootTs))
+      throw new Error('A service request requires a channel thread');
+    this.setMemoryDestination(channel.id);
+    this.metadata.mcp_service = { client_id: service.clientId, name: service.name };
+    return [await this.linkRequestRoot(channel, rootTs, serviceRequestAuthor(service), request)];
+  }
+
+  private async linkRequestRoot(
+    channel: { id: string; name: string },
+    rootTs: string,
+    author: SlackAuthor,
+    request: string,
+  ): Promise<string> {
+    // The root is Archie's own post and becomes the watermark; flushing lets a quick Slack reply
+    // find this task on disk instead of starting another, without the root a second time.
+    this.linkSlackThread(channel.id, rootTs, channel.name);
+    await this.save(true);
+    return appendSlackMessage(this.taskId, channel, rootTs, author, request, { ts: rootTs });
   }
 
   /**

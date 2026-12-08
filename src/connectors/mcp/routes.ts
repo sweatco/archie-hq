@@ -1,4 +1,4 @@
-/** `/mcp`: lets a full workspace member ask Archie from an MCP client. */
+/** `/mcp`: lets a full workspace member, or a registered service, ask Archie from an MCP client. */
 
 import type { Application, NextFunction, Request, Response } from 'express';
 import { createRequire } from 'module';
@@ -11,8 +11,13 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import { z } from 'zod';
 import { logger } from '../../system/logger.js';
-import { readAccessConfig, verifyAccessAssertion, type AccessConfig } from './access-assertion.js';
-import { resolveCaller, type Caller } from './caller.js';
+import {
+  readAccessConfig,
+  verifyAccessAssertion,
+  type AccessConfig,
+  type AccessIdentity,
+} from './access-assertion.js';
+import { readServiceCallers, resolveCaller, type Caller, type ServiceRegistry } from './caller.js';
 import { startAsk } from './ask.js';
 import {
   ASK_WAIT_MS,
@@ -55,11 +60,14 @@ function toolError(text: string): CallToolResult {
 
 function createMcpServer(caller: Caller): McpServer {
   const server = new McpServer({ name: 'archie', version: '1.0.0' });
+  const asker = caller.kind === 'member' ? caller.slackUserId : `service ${caller.name}`;
+  const askedIn =
+    caller.kind === 'member' ? 'your DM with Archie' : 'the Slack channel this service asks in';
 
   server.registerTool(
     'ask',
     {
-      description: `Ask Archie, as yourself. Each call starts a new task in a new thread of your DM with Archie and waits up to ${ASK_WAIT_MS / 1000} seconds for the answer.\n\n${REPLY_STATES}`,
+      description: `Ask Archie, as yourself. Each call starts a new task in a new thread of ${askedIn} and waits up to ${ASK_WAIT_MS / 1000} seconds for the answer.\n\n${REPLY_STATES}`,
       inputSchema: {
         message: z
           .string()
@@ -74,7 +82,7 @@ function createMcpServer(caller: Caller): McpServer {
       try {
         ({ taskId } = await startAsk(caller, message));
       } catch (error) {
-        logger.error('MCP', `ask could not start a task for ${caller.slackUserId}`, error);
+        logger.error('MCP', `ask could not start a task for ${asker}`, error);
         return toolError('Archie could not start this request. Try again later.');
       }
       return toolResult(await waitForResult(taskId));
@@ -91,7 +99,7 @@ function createMcpServer(caller: Caller): McpServer {
     async ({ task_id }) => {
       // An unknown task and someone else's task get the same answer, so IDs cannot be probed.
       if (!(await callerOwnsTask(caller, task_id))) {
-        return toolError('No such task in your DM with Archie.');
+        return toolError(`No such task in ${askedIn}.`);
       }
       return toolResult(await readResult(task_id));
     },
@@ -105,19 +113,21 @@ function sendRpcError(res: Response, status: number, message: string): void {
 }
 
 const REFUSALS = {
-  401: 'Sign in through Cloudflare Access',
-  403: 'Only full members of the workspace can ask Archie',
+  unauthenticated: { status: 401, message: 'Sign in through Cloudflare Access' },
+  not_a_member: { status: 403, message: 'Only full members of the workspace can ask Archie' },
+  unregistered_service: { status: 403, message: 'This service is not registered to ask Archie' },
 } as const;
 
 type Authentication = { caller: Caller } | { refusal: keyof typeof REFUSALS };
 
 function refuse(res: Response, refusal: keyof typeof REFUSALS): void {
-  sendRpcError(res, refusal, REFUSALS[refusal]);
+  const { status, message } = REFUSALS[refusal];
+  sendRpcError(res, status, message);
 }
 
-const verifiedIdentities = new WeakMap<Request, { email: string }>();
+const verifiedIdentities = new WeakMap<Request, AccessIdentity>();
 
-function verifiedIdentity(req: Request): { email: string } {
+function verifiedIdentity(req: Request): AccessIdentity {
   const identity = verifiedIdentities.get(req);
   if (!identity) throw new Error('MCP request has no verified identity');
   return identity;
@@ -127,7 +137,7 @@ function verifiedIdentity(req: Request): { email: string } {
 async function verifyIdentity(
   req: Request,
   config: AccessConfig,
-): Promise<{ email: string } | undefined> {
+): Promise<AccessIdentity | undefined> {
   const assertion = req.get(ACCESS_ASSERTION_HEADER);
   if (!assertion) return undefined;
   try {
@@ -140,28 +150,46 @@ async function verifyIdentity(
 
 function requireIdentity(req: Request, res: Response, next: NextFunction): void {
   if (!verifiedIdentities.has(req)) {
-    refuse(res, 401);
+    refuse(res, 'unauthenticated');
     return;
   }
   next();
 }
 
-function rateLimitKey(identity: { email: string }): string {
-  return `member:${identity.email.trim().toLowerCase()}`;
+function rateLimitKey(identity: AccessIdentity): string {
+  return identity.kind === 'member'
+    ? `member:${identity.email.trim().toLowerCase()}`
+    : `service:${identity.clientId}`;
 }
 
 /** A Slack failure propagates. */
-async function resolveIdentity(identity: { email: string }): Promise<Authentication> {
+async function resolveIdentity(
+  identity: AccessIdentity,
+  services: ServiceRegistry,
+): Promise<Authentication> {
+  if (identity.kind === 'service') {
+    const service = services.get(identity.clientId);
+    if (!service) {
+      logger.warn('MCP', 'Refused a service token that is not registered');
+      return { refusal: 'unregistered_service' };
+    }
+    return { caller: service };
+  }
+
   const caller = await resolveCaller(identity.email);
   if (!caller) {
     logger.warn('MCP', 'Refused a caller who is not a full member of the workspace');
-    return { refusal: 403 };
+    return { refusal: 'not_a_member' };
   }
   return { caller };
 }
 
-async function handleMcpRequest(req: Request, res: Response): Promise<void> {
-  const resolution = await resolveIdentity(verifiedIdentity(req));
+async function handleMcpRequest(
+  req: Request,
+  res: Response,
+  services: ServiceRegistry,
+): Promise<void> {
+  const resolution = await resolveIdentity(verifiedIdentity(req), services);
   if ('refusal' in resolution) {
     refuse(res, resolution.refusal);
     return;
@@ -179,6 +207,7 @@ async function handleMcpRequest(req: Request, res: Response): Promise<void> {
 export function mountMcpRoutes(app: Application): void {
   const config = readAccessConfig();
   if (!config) return;
+  const services = readServiceCallers();
 
   const limiter = rateLimit({
     windowMs: 60_000,
@@ -200,7 +229,7 @@ export function mountMcpRoutes(app: Application): void {
     express.json({ limit: '1mb' }),
     async (req: Request, res: Response) => {
       try {
-        await handleMcpRequest(req, res);
+        await handleMcpRequest(req, res, services);
       } catch (error) {
         logger.error('MCP', 'Request failed', error);
         if (!res.headersSent) sendRpcError(res, 500, 'Internal error');

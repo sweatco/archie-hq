@@ -18,7 +18,10 @@ vi.mock('../access-assertion.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../access-assertion.js')>()),
   verifyAccessAssertion: vi.fn(),
 }));
-vi.mock('../caller.js', () => ({ resolveCaller: vi.fn() }));
+vi.mock('../caller.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../caller.js')>()),
+  resolveCaller: vi.fn(),
+}));
 vi.mock('../ask.js', () => ({ startAsk: vi.fn() }));
 vi.mock('../result.js', () => ({
   ASK_WAIT_MS: 45_000,
@@ -28,15 +31,16 @@ vi.mock('../result.js', () => ({
 }));
 
 import { MCP_REQUESTS_PER_MINUTE, mountMcpRoutes } from '../routes.js';
-import { verifyAccessAssertion } from '../access-assertion.js';
-import { resolveCaller, type Caller } from '../caller.js';
+import { verifyAccessAssertion, type AccessIdentity } from '../access-assertion.js';
+import { resolveCaller, type MemberCaller, type ServiceCaller } from '../caller.js';
 import { startAsk } from '../ask.js';
 import { callerOwnsTask, readResult, waitForResult, type AskResult } from '../result.js';
 
 const express = require('express') as typeof import('express');
 
 const ASSERTION = 'signed.access.assertion';
-const CALLER: Caller = {
+const CALLER: MemberCaller = {
+  kind: 'member',
   slackUserId: 'U07ALICE01',
   displayName: 'Alice',
   dmChannelId: 'D07ALICE01',
@@ -84,6 +88,24 @@ function postInitialize(headers: Record<string, string> = {}): Promise<globalThi
   });
 }
 
+const SERVICE: ServiceCaller = {
+  kind: 'service',
+  clientId: 'e367826f93b8d71185e03fe518aff3b4.access',
+  name: 'data-agent',
+  channelId: 'C0123ABCD',
+};
+
+function registerService(): void {
+  vi.stubEnv(
+    'ARCHIE_MCP_SERVICE_CALLERS',
+    JSON.stringify({ [SERVICE.clientId]: { name: SERVICE.name, channel: SERVICE.channelId } }),
+  );
+}
+
+function assertService(clientId: string): void {
+  vi.mocked(verifyAccessAssertion).mockResolvedValue({ kind: 'service', clientId });
+}
+
 async function connectClient(): Promise<Client> {
   const client = new Client({ name: 'test', version: '1.0.0' });
   await client.connect(
@@ -98,7 +120,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.stubEnv('ARCHIE_MCP_ACCESS_ISSUER', 'https://archie.cloudflareaccess.com');
   vi.stubEnv('ARCHIE_MCP_ACCESS_AUDIENCE', 'archie-mcp-aud');
-  vi.mocked(verifyAccessAssertion).mockResolvedValue({ email: 'alice@example.com' });
+  vi.mocked(verifyAccessAssertion).mockResolvedValue({
+    kind: 'member',
+    email: 'alice@example.com',
+  });
   vi.mocked(resolveCaller).mockResolvedValue(CALLER);
   vi.mocked(startAsk).mockResolvedValue({ taskId: RESULT.task_id });
   vi.mocked(waitForResult).mockResolvedValue(RESULT);
@@ -175,6 +200,11 @@ describe('authentication', () => {
     const res = await postInitialize({ 'Cf-Access-Jwt-Assertion': ASSERTION });
 
     expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: 'Only full members of the workspace can ask Archie' },
+      id: null,
+    });
     expect(resolveCaller).toHaveBeenCalledWith('alice@example.com');
     expectNothingStarted();
   });
@@ -190,9 +220,10 @@ describe('authentication', () => {
 });
 
 describe('rate limit', () => {
-  const IDENTITIES: Record<string, { email: string }> = {
-    alice: { email: 'alice@example.com' },
-    bob: { email: 'bob@example.com' },
+  const IDENTITIES: Record<string, AccessIdentity> = {
+    alice: { kind: 'member', email: 'alice@example.com' },
+    bob: { kind: 'member', email: 'bob@example.com' },
+    service: { kind: 'service', clientId: SERVICE.clientId },
   };
 
   beforeEach(async () => {
@@ -201,6 +232,7 @@ describe('rate limit', () => {
       if (!identity) throw new Error('signature verification failed');
       return identity;
     });
+    registerService();
     await startServer();
   });
 
@@ -235,6 +267,14 @@ describe('rate limit', () => {
       id: null,
     });
     expect((await as('bob')).status).toBe(200);
+    expect((await as('service')).status).toBe(200);
+  });
+
+  it('counts a service apart from the members', async () => {
+    await sendLimit({ 'Cf-Access-Jwt-Assertion': 'service' });
+
+    expect((await as('service')).status).toBe(429);
+    expect((await as('alice')).status).toBe(200);
   });
 
   it('counts requests without a valid assertion per address, apart from every caller', async () => {
@@ -246,6 +286,7 @@ describe('rate limit', () => {
     expect((await postInitialize()).status).toBe(429);
     expect((await as('forged')).status).toBe(429);
     expect((await as('alice')).status).toBe(200);
+    expect((await as('service')).status).toBe(200);
   });
 });
 
@@ -327,5 +368,69 @@ describe('tools', () => {
     expect(someoneElses).toEqual(unknown);
     expect(readResult).not.toHaveBeenCalled();
     expect(startAsk).not.toHaveBeenCalled();
+  });
+});
+
+describe('service callers', () => {
+  it('refuses a service that is not registered with 403 and starts nothing', async () => {
+    registerService();
+    assertService('unknown.access');
+    await startServer();
+
+    const res = await postInitialize({ 'Cf-Access-Jwt-Assertion': ASSERTION });
+
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: 'This service is not registered to ask Archie' },
+      id: null,
+    });
+    expect(resolveCaller).not.toHaveBeenCalled();
+    expectNothingStarted();
+  });
+
+  it('refuses every service when none is registered', async () => {
+    assertService(SERVICE.clientId);
+    await startServer();
+
+    const res = await postInitialize({ 'Cf-Access-Jwt-Assertion': ASSERTION });
+
+    expect(res.status).toBe(403);
+    expectNothingStarted();
+  });
+
+  it('lets a registered service ask, as itself, without resolving a member', async () => {
+    registerService();
+    assertService(SERVICE.clientId);
+    await startServer();
+    const client = await connectClient();
+
+    try {
+      const { tools } = await client.listTools();
+      const result = await client.callTool({
+        name: 'ask',
+        arguments: { message: 'Weekly active users?' },
+      });
+
+      expect(tools.map((tool) => tool.description).join('\n')).not.toContain('your DM');
+      expect(startAsk).toHaveBeenCalledExactlyOnceWith(SERVICE, 'Weekly active users?');
+      expect(resolveCaller).not.toHaveBeenCalled();
+      expect(result.structuredContent).toEqual(RESULT);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('keeps members working when the registry is malformed', async () => {
+    vi.stubEnv('ARCHIE_MCP_SERVICE_CALLERS', '{not json');
+    await startServer();
+    const client = await connectClient();
+
+    try {
+      await client.callTool({ name: 'ask', arguments: { message: 'Hello' } });
+      expect(startAsk).toHaveBeenCalledExactlyOnceWith(CALLER, 'Hello');
+    } finally {
+      await client.close();
+    }
   });
 });

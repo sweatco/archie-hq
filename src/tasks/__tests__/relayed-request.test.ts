@@ -192,3 +192,70 @@ describe('Task.linkRelayedRequest', () => {
     expect(task.metadata.memory_message_authors).not.toHaveProperty(ROOT_TS);
   });
 });
+
+describe('Task.linkServiceRequest', () => {
+  const CHANNEL = { id: 'C0123ABCD', name: 'data-requests' };
+  const SERVICE = { clientId: 'e367826f93b8d71185e03fe518aff3b4.access', name: 'data-agent' };
+
+  beforeEach(() => {
+    classifyMock.mockReset();
+    classifyMock.mockResolvedValue({ kind: 'public', channel_id: CHANNEL.id });
+    appendMock.mockReset();
+    appendMock.mockResolvedValue('logged line');
+    memoryReady.value = true;
+  });
+
+  it('links the channel thread at the root and logs the request as an app post by the service', async () => {
+    const task = newTask();
+
+    const entries = await task.linkServiceRequest(CHANNEL, ROOT_TS, SERVICE, 'Weekly actives?');
+
+    expect(entries).toEqual(['logged line']);
+    expect(task.metadata.memory_destination).toEqual({ channel_id: CHANNEL.id });
+    expect(task.metadata.default_channel).toBe(`slack:${CHANNEL.id}:${ROOT_TS}`);
+    const [, channel, threadId, author, body, options] = expectDefined(
+      appendMock.mock.calls[0],
+    ) as [string, unknown, string, SlackAuthor, string, unknown];
+    expect([channel, threadId, body, options]).toEqual([
+      CHANNEL,
+      ROOT_TS,
+      'Weekly actives?',
+      { ts: ROOT_TS },
+    ]);
+    expect(author).toMatchObject({ id: `mcp:${SERVICE.clientId}`, isBot: true, isAppUser: true });
+    expect(author.realName).toContain('data-agent');
+  });
+
+  it('persists the service marker before writing the request', async () => {
+    const task = newTask();
+    const save = vi.mocked(task.save);
+    let markerAtSave: unknown;
+    save.mockImplementation(async () => {
+      markerAtSave = task.metadata.mcp_service;
+    });
+
+    await task.linkServiceRequest(CHANNEL, ROOT_TS, SERVICE, 'hello');
+
+    expect(save).toHaveBeenCalledWith(true);
+    expect(markerAtSave).toEqual({ client_id: SERVICE.clientId, name: 'data-agent' });
+    expect(expectDefined(save.mock.invocationCallOrder[0])).toBeLessThan(
+      expectDefined(appendMock.mock.invocationCallOrder[0]),
+    );
+  });
+
+  it('never records the service as a memory author', async () => {
+    const task = newTask();
+
+    await task.linkServiceRequest(CHANNEL, ROOT_TS, SERVICE, 'hello');
+
+    expect(task.metadata.memory_authors).toEqual({});
+    expect(task.metadata.memory_message_authors).toEqual({});
+  });
+
+  it.each(['D07ADA0001', 'U07ADA0001'])('refuses a thread outside a channel, in %s', async (id) => {
+    await expect(
+      newTask().linkServiceRequest({ id, name: 'x' }, ROOT_TS, SERVICE, 'hello'),
+    ).rejects.toThrow(/channel thread/);
+    expect(appendMock).not.toHaveBeenCalled();
+  });
+});

@@ -4,6 +4,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { decodeJwt } from 'jose';
 import { verifyAccessAssertion } from '../../src/connectors/mcp/access-assertion.js';
 import { startAccessIssuer, type AccessIssuer } from './access-issuer.js';
 
@@ -25,7 +26,7 @@ describe('access test issuer', () => {
 
     await expect(
       verifyAccessAssertion(assertion, { issuer: accessIssuer.issuer, audience: AUDIENCE }),
-    ).resolves.toEqual({ email: 'alice@example.com' });
+    ).resolves.toEqual({ kind: 'member', email: 'alice@example.com' });
   });
 
   it('mints over HTTP for the configured audience only', async () => {
@@ -37,10 +38,28 @@ describe('access test issuer', () => {
     expect(res.status).toBe(200);
     await expect(
       verifyAccessAssertion(assertion, { issuer: accessIssuer.issuer, audience: AUDIENCE }),
-    ).resolves.toEqual({ email: 'alice@example.com' });
+    ).resolves.toEqual({ kind: 'member', email: 'alice@example.com' });
     await expect(
       verifyAccessAssertion(assertion, { issuer: accessIssuer.issuer, audience: 'another-app' }),
     ).rejects.toThrow();
+  });
+
+  it('mints a service token assertion over HTTP that Archie verifies as a service', async () => {
+    const res = await fetch(
+      `${accessIssuer.issuer}/mint?common_name=e367826f93b8d71185e03fe518aff3b4.access&aud=${AUDIENCE}`,
+    );
+    const assertion = await res.text();
+
+    expect(res.status).toBe(200);
+    expect(decodeJwt(assertion)).toMatchObject({
+      type: 'app',
+      sub: '',
+      common_name: 'e367826f93b8d71185e03fe518aff3b4.access',
+    });
+    expect(decodeJwt(assertion)).not.toHaveProperty('email');
+    await expect(
+      verifyAccessAssertion(assertion, { issuer: accessIssuer.issuer, audience: AUDIENCE }),
+    ).resolves.toEqual({ kind: 'service', clientId: 'e367826f93b8d71185e03fe518aff3b4.access' });
   });
 
   it('refuses to mint without an email and audience', async () => {

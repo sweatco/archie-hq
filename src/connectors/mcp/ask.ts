@@ -1,9 +1,9 @@
 import { AGENT_PROMPTS } from '../../agents/prompts.js';
 import { logger } from '../../system/logger.js';
 import { plain } from '../../system/routine-review.js';
-import { Task } from '../../tasks/task.js';
+import { serviceRequestAuthor, Task } from '../../tasks/task.js';
 import { generateTitleAndSync } from '../../tasks/title-generator.js';
-import type { SlackThread } from '../../types/task.js';
+import type { SlackAuthor, SlackThread } from '../../types/task.js';
 import { getChannelInfo, postSlackMessage } from '../slack/client.js';
 import type { Caller } from './caller.js';
 
@@ -22,32 +22,36 @@ function renderRequestRoot(message: string): string {
   return plain(copy);
 }
 
-/** Posts the request as a new thread of the member's DM and starts a task in it. */
+/** Posts the request as a new thread (a member's DM, a service's channel) and starts a task in it. */
 export async function startAsk(caller: Caller, message: string): Promise<{ taskId: string }> {
-  const channel = await getChannelInfo(caller.dmChannelId);
+  const channelId = caller.kind === 'member' ? caller.dmChannelId : caller.channelId;
+  const channel = await getChannelInfo(channelId);
   const rootTs = await postSlackMessage({
-    channel: caller.dmChannelId,
+    channel: channelId,
     text: renderRequestRoot(message),
-    footer: 'Asked through MCP',
+    footer: caller.kind === 'member' ? 'Asked through MCP' : `Asked through MCP by ${caller.name}`,
   });
   if (!rootTs) throw new Error('Slack returned no timestamp for the request post');
 
   const task = await Task.create();
-  const dmChannel = { id: channel.id, name: channel.name };
-  const member = { id: caller.slackUserId, displayName: caller.displayName };
-  const entries = await task.linkRelayedRequest(dmChannel, rootTs, member, message);
+  const threadChannel = { id: channel.id, name: channel.name };
+  let entries: string[];
+  let author: SlackAuthor;
+  if (caller.kind === 'member') {
+    const member = { id: caller.slackUserId, displayName: caller.displayName };
+    entries = await task.linkRelayedRequest(threadChannel, rootTs, member, message);
+    author = { id: member.id, username: member.displayName, realName: member.displayName };
+  } else {
+    const service = { clientId: caller.clientId, name: caller.name };
+    entries = await task.linkServiceRequest(threadChannel, rootTs, service, message);
+    author = serviceRequestAuthor(service);
+  }
 
   const thread: SlackThread = {
     threadId: rootTs,
-    channel: dmChannel,
+    channel: threadChannel,
     shared: false,
-    messages: [
-      {
-        user: { id: member.id, username: member.displayName, realName: member.displayName },
-        ownText: message,
-        ts: rootTs,
-      },
-    ],
+    messages: [{ user: author, ownText: message, ts: rootTs }],
     currentMessageTs: rootTs,
     rootAuthorWasBot: true,
   };

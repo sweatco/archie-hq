@@ -403,6 +403,8 @@ export interface TaskMetadata {
     phase: 'prepared' | 'ready';
     brief: string;
   };
+  /** Set on a Task that an MCP service caller started; only that service may read its status. */
+  mcp_service?: { client_id: string; name: string };
   pending_trigger_id?: string; // Trigger ID proposed by this task, awaiting approve/deny (read by handleTriggerApproval/Denial)
   created_at: string;
   updated_at: string;
