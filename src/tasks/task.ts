@@ -6,6 +6,7 @@
  */
 
 import { mkdir, rm, writeFile } from 'fs/promises';
+import { isDeepStrictEqual } from 'util';
 import type {
   SlackAuthor,
   SlackChannel,
@@ -18,10 +19,17 @@ import { CLI_CHANNEL_KEY } from '../types/task.js';
 import type { AgentDef } from '../types/agent.js';
 import type { SlackMessageRef, Trigger, TriggerBinding } from '../types/trigger.js';
 import type { InputActor } from '../incoming/types.js';
-import type { RoutineApproval } from '../system/routine-approval.js';
+import type { RoutineApproval, RoutineInputs, RoutineRefusal } from '../system/routine-approval.js';
 import { modelDisplayLabel, resolveAgentModel } from '../agents/model-label.js';
 import { prCardFingerprint, prCardTitlePlain } from '../system/pr-card-format.js';
-import { APPROVAL_TTL_MS, PENDING_APPROVAL_TTL_MS } from '../agents/tool-approval-gate.js';
+import {
+  APPROVAL_TTL_MS,
+  PENDING_APPROVAL_TTL_MS,
+  callDigest,
+  isPendingApprovalExpired,
+} from '../agents/tool-approval-gate.js';
+import { describeEdits } from '../agents/tool-call-edit.js';
+import { applyTriggerEdit, triggerEditChanges, type TriggerEdit } from '../system/trigger-edit.js';
 import { getGitHubClient } from '../connectors/github/client.js';
 import { createKeyedLock } from '../system/keyed-lock.js';
 import { inputRefusal } from '../incoming/access.js';
@@ -2323,7 +2331,14 @@ export class Task {
    */
   async requestToolApproval(
     agentId: string,
-    request: { digest: string; server: string; tool: string; summary: string; heading: string },
+    request: {
+      digest: string;
+      server: string;
+      tool: string;
+      summary: string;
+      heading: string;
+      input?: Record<string, unknown>;
+    },
   ): Promise<'posted' | 'already-pending'> {
     // A pending request goes stale: nobody clicked, and a prompt raised against
     // state that is now hours old should not keep blocking every other call for
@@ -2361,6 +2376,7 @@ export class Task {
       heading: request.heading,
       requested_by: agentId,
       requested_at: new Date().toISOString(),
+      ...(request.input ? { input: request.input } : {}),
     };
 
     // Audit prose, fire-and-forget like the spent-finding: an awaited write here
@@ -2470,7 +2486,7 @@ export class Task {
     // The Slack message never expires on its own, so a prompt found days later
     // would otherwise resolve and mint a fresh spendable grant against state the
     // approver never saw. Bound the render→click interval, not just grant→spend.
-    if (Date.parse(pending.requested_at) <= Date.now() - PENDING_APPROVAL_TTL_MS) {
+    if (isPendingApprovalExpired(pending)) {
       logger.warn(
         'task',
         `Expired tool-call approval for ${expectedDigest} on task ${this.taskId} — requested ${pending.requested_at}`,
@@ -2486,21 +2502,7 @@ export class Task {
       return 'stale';
     }
     this.metadata.pending_tool_approval = undefined;
-
-    // Dedupe on digest so two prompts for the same call cannot become two
-    // grants: "cannot be spent twice" has to hold per *call*, not per grant.
-    const now = new Date();
-    this.metadata.approved_tool_calls = [
-      ...(this.metadata.approved_tool_calls ?? []).filter((a) => a.digest !== pending.digest),
-      {
-        digest: pending.digest,
-        server: pending.server,
-        tool: pending.tool,
-        approved_by: approver?.id,
-        approved_at: now.toISOString(),
-        expires_at: new Date(now.getTime() + APPROVAL_TTL_MS).toISOString(),
-      },
-    ];
+    grantToolCall(this.metadata, pending.digest, pending, approver);
 
     // Cancel the park armed by the gate hook on the requesting agent —
     // approval means "continue", so the deferred stop must not fire and tear
@@ -2520,6 +2522,58 @@ export class Task {
     // from both places produced two events per resolution.
     await this.sendMessage(AGENT_PROMPTS.systemNotice(notice));
     return 'resolved';
+  }
+
+  /**
+   * Resolve a pending tool-call approval with the approver's edited arguments.
+   * Grants only the edited call's digest, never the original.
+   */
+  async handleToolCallEdit(
+    approver: { id: string; name: string } | undefined,
+    expectedDigest: string,
+    editedInput: Record<string, unknown>,
+  ): Promise<'edited' | 'approved' | 'stale'> {
+    const pending = this.metadata.pending_tool_approval;
+    if (
+      !pending?.input ||
+      pending.digest !== expectedDigest ||
+      !isDeepStrictEqual(Object.keys(pending.input), Object.keys(editedInput))
+    ) {
+      logger.warn(
+        'task',
+        `Stale tool-call edit for ${expectedDigest} on task ${this.taskId} — ` +
+          `slot ${pending ? `holds ${pending.digest}` : 'is empty'}`,
+      );
+      return 'stale';
+    }
+    const editedDigest = callDigest(pending.server, pending.tool, editedInput);
+    // An unchanged call is a plain approval; the approve path also owns expiry.
+    if (editedDigest === pending.digest || isPendingApprovalExpired(pending)) {
+      const outcome = await this.handleToolCallApproval(approver, expectedDigest);
+      return outcome === 'resolved' ? 'approved' : 'stale';
+    }
+    this.metadata.pending_tool_approval = undefined;
+    grantToolCall(this.metadata, editedDigest, pending, approver);
+
+    this.agent?.clearPendingTeardown();
+    await this.save(true);
+
+    const changes = describeEdits(pending.input, editedInput);
+    const bySuffix = approver?.name ? ` by ${approver.name}` : '';
+    const notice =
+      `Tool call approved with edits${bySuffix}: ${pending.server}:${pending.tool} — ${pending.heading} ` +
+      `(${changes.map((c) => `${c.key}: ${c.change}`).join('; ')})`;
+    await appendAgentFinding(this.taskId, 'system', notice, 'decision');
+    // No `approval:resolved` here either — see handleToolCallApproval.
+    const changed = changes.map((c) => `\`${c.key}\``).join(', ');
+    await this.sendMessage(
+      AGENT_PROMPTS.systemNotice(
+        `${notice}\nThe approver changed ${changed}. Retry the call with exactly the arguments between the ` +
+          `<edited_arguments> tags below, a JSON object, verbatim. Any other arguments need a new approval.\n` +
+          `<edited_arguments>${JSON.stringify(editedInput)}</edited_arguments>`,
+      ),
+    );
+    return 'edited';
   }
 
   /**
@@ -2640,6 +2694,7 @@ export class Task {
     approver: InputActor,
     triggerId: string,
     shown: string,
+    edit?: TriggerEdit,
   ): Promise<RoutineApproval> {
     const { loadTrigger, enableProposedTrigger } = await import('../system/trigger-store.js');
     const { bindNewInputs, isEventRoutine, routineDigest } =
@@ -2667,6 +2722,7 @@ export class Task {
           if (routineDigest(stored) !== digest || !bindNewInputs(stored, prepared.created))
             return false;
           stored.review_card = undefined;
+          if (edit) applyTriggerEdit(stored, edit);
           return true;
         },
       );
@@ -2679,6 +2735,60 @@ export class Task {
     if (!trigger) return { status: 'not_pending' };
     const { linked, awaitingOperator, created } = prepared;
     return { status: 'approved', trigger, linked, awaitingOperator, created };
+  }
+
+  /**
+   * Approve a proposed trigger with the approver's edit to its summary and instructions, from the card whose
+   * digest is `shown`. The edit and the approval are one write, so neither lands without the other.
+   */
+  async approveTriggerWithEdit(
+    approver: InputActor,
+    triggerId: string,
+    shown: string,
+    edit: TriggerEdit,
+  ): Promise<EditedApproval> {
+    const { loadTrigger, enableProposedTrigger } = await import('../system/trigger-store.js');
+    const { isEventRoutine, routineDigest } = await import('../system/routine-review.js');
+
+    const pending = await loadTrigger(triggerId);
+    if (!pending || pending.status !== 'pending') return { status: 'not_pending' };
+    if (routineDigest(pending) !== shown) return { status: 'refused', reason: 'stale_card' };
+    const changes = triggerEditChanges(pending, edit);
+
+    let approval: RoutineApproval;
+    if (isEventRoutine(pending)) {
+      approval = await this.approveEventRoutine(approver, triggerId, shown, edit);
+    } else {
+      const blocked = await refusedBeforeEnabling(this, triggerId, pending);
+      if (blocked) return { status: 'refused', reason: blocked };
+      // Checked again inside the store's lock: an edit that landed since the click must not be approved unseen.
+      const enabled = await enableProposedTrigger(
+        triggerId,
+        approver.kind === 'operator' ? 'cli' : approver.userId,
+        (stored) => {
+          if (isEventRoutine(stored) || routineDigest(stored) !== shown) return false;
+          applyTriggerEdit(stored, edit);
+          return true;
+        },
+      );
+      if (!enabled && (await loadTrigger(triggerId))?.status === 'pending')
+        return { status: 'refused', reason: 'stale_card' };
+      const trigger = await finishTriggerApproval(this, triggerId, enabled);
+      approval = trigger
+        ? { status: 'approved', trigger, ...noInputs() }
+        : { status: 'not_pending' };
+    }
+    if (approval.status !== 'approved') return approval;
+    if (changes.length > 0) {
+      const by = approver.kind === 'operator' ? 'the operator' : `<@${approver.userId}>`;
+      await appendAgentFinding(
+        this.taskId,
+        'system',
+        `Trigger ${triggerId} edited by ${by} before approval (${changes.join('; ')})`,
+        'decision',
+      );
+    }
+    return { ...approval, edited: changes.length > 0 };
   }
 
   /**
@@ -2897,6 +3007,28 @@ export class Task {
   }
 }
 
+function grantToolCall(
+  metadata: TaskMetadata,
+  digest: string,
+  call: { server: string; tool: string },
+  approver: { id: string } | undefined,
+): void {
+  // Dedupe on digest so two prompts for the same call cannot become two
+  // grants: "cannot be spent twice" has to hold per *call*, not per grant.
+  const now = new Date();
+  metadata.approved_tool_calls = [
+    ...(metadata.approved_tool_calls ?? []).filter((a) => a.digest !== digest),
+    {
+      digest,
+      server: call.server,
+      tool: call.tool,
+      approved_by: approver?.id,
+      approved_at: now.toISOString(),
+      expires_at: new Date(now.getTime() + APPROVAL_TTL_MS).toISOString(),
+    },
+  ];
+}
+
 // ---- Module-level accessor functions (backward compat) ----
 
 export function isTaskActive(taskId: string): boolean {
@@ -3023,6 +3155,14 @@ function flattenRepositories(repos: unknown): {
   }
 
   return { flat, dropped, changed: true };
+}
+
+/** An approval from the approval window; `edited` is false when the submission changed nothing. */
+export type EditedApproval =
+  RoutineRefusal | (Extract<RoutineApproval, { status: 'approved' }> & { edited: boolean });
+
+function noInputs(): RoutineInputs {
+  return { linked: [], awaitingOperator: [], created: [] };
 }
 
 // Plain functions, not methods: tests call the approval handlers on stand-in tasks that carry only the fields these use.

@@ -19,6 +19,7 @@ const bolt = vi.hoisted(() => {
   >();
   class FakeApp {
     constructor(_opts: unknown) {}
+    view(_id: string, _handler: unknown) {}
     event(
       name: string,
       handler: (arg: { event: unknown; body?: { event_id?: string } }) => unknown,

@@ -12,7 +12,8 @@ const { App, ExpressReceiver, SocketModeReceiver } =
 
 import type { Application } from 'express';
 import { z } from 'zod';
-import type { App as AppType, BlockAction, ButtonAction } from '@slack/bolt';
+import type { App as AppType, BlockAction, ButtonAction, ViewSubmitAction } from '@slack/bolt';
+import type { KnownBlock, ModalView } from '@slack/web-api';
 
 import {
   initSlackClient,
@@ -23,6 +24,8 @@ import {
   setSlackDryRun,
   getUserInfo,
   isExternalUser,
+  isInternalMemoryUser,
+  getSlackClient,
   isChannelShared,
   postEphemeral,
   invalidateMemoryMemberTrust,
@@ -36,19 +39,39 @@ import { inputServices, routineMayUseInput } from '../../incoming/access.js';
 import { registerInputControlHandlers } from '../../system/input-controls.js';
 import { inputControlBlocks } from '../../system/input-panels.js';
 import { AGENT_PROMPTS } from '../../agents/prompts.js';
+import { editableToolApproval } from '../../agents/tool-approval-gate.js';
+import {
+  MAX_FIELD_LENGTH,
+  argumentBlockId,
+  describeEdits,
+  editFields,
+  parseEditSubmission,
+  type EditField,
+} from '../../agents/tool-call-edit.js';
 import { logger } from '../../system/logger.js';
 import { getIsShuttingDown } from '../../system/shutdown.js';
-import { findTaskByThread } from '../../tasks/persistence.js';
+import { findTaskByThread, loadMetadata } from '../../tasks/persistence.js';
 import { rawMessageBody } from './message-body.js';
 import {
   getChannelMessageTriggers,
   fireTrigger,
   triggerWhat,
+  triggerWhen,
+  triggerWhere,
   buildTriggerApprovalBlocks,
 } from '../../system/trigger-scheduler.js';
 import { messageMatchesTrigger } from '../../system/trigger-match.js';
 import { routineRefusalText, type RoutineInputs } from '../../system/routine-approval.js';
-import { isEventRoutine, parseApprovalReference } from '../../system/routine-review.js';
+import {
+  isEventRoutine,
+  parseApprovalReference,
+  routineDigest,
+} from '../../system/routine-review.js';
+import {
+  MAX_EDITABLE_PROMPT,
+  triggerEditChanges,
+  type TriggerEdit,
+} from '../../system/trigger-edit.js';
 import type { Trigger } from '../../types/trigger.js';
 import { generateTaskTitle } from '../../tasks/title-generator.js';
 import {
@@ -523,11 +546,12 @@ export async function mountSlackApp(
 
   registerMergeActionHandlers(app);
   registerToolApprovalHandlers(app);
+  registerTriggerApprovalWindow(app);
   registerMemoryPreferenceHandlers(app);
   registerInputControlHandlers(app);
 
   // Handle trigger approval button
-  boltApp.action<BlockAction<ButtonAction>>('approve_trigger', async ({ action, ack, body }) => {
+  boltApp.action<BlockAction<ButtonAction>>(APPROVE_TRIGGER, async ({ action, ack, body }) => {
     await ack();
 
     if (!action.value) return;
@@ -538,25 +562,35 @@ export async function mountSlackApp(
     // pending_trigger_id. Find it by the message thread so the same task-level
     // handler (shared with the CLI /approve path) runs.
     const parentTs: unknown = body.message?.thread_ts;
-    const threadId = typeof parentTs === 'string' ? parentTs : body.message?.ts;
+    const threadTs = typeof parentTs === 'string' ? parentTs : undefined;
+    const threadId = threadTs ?? body.message?.ts;
     const tellApprover = async (text: string) => {
-      if (body.channel?.id)
-        await postEphemeral(
-          body.channel.id,
-          userId,
-          text,
-          typeof parentTs === 'string' ? parentTs : undefined,
-        );
+      if (body.channel?.id) await postEphemeral(body.channel.id, userId, text, threadTs);
     };
 
-    logger.server(`Trigger ${triggerId} approved by ${userId}`);
+    logger.server(`Approve clicked on trigger ${triggerId} by ${userId}`);
 
     try {
+      const { loadTrigger } = await import('../../system/trigger-store.js');
+      // Only what is on this host is read before the window opens: Slack gives a click three seconds.
+      const proposal = await loadTrigger(triggerId);
+      if (proposal && cardShowsProposal(proposal, shown)) {
+        await openApprovalWindow(
+          body.trigger_id,
+          approveTriggerView(proposal, {
+            trigger_id: triggerId,
+            digest: routineDigest(proposal),
+            channel: body.channel?.id,
+            ts: body.message?.ts,
+            thread_ts: threadTs,
+          }),
+          tellApprover,
+        );
+        return;
+      }
       const taskId = threadId ? await findTaskByThread(threadId) : null;
       let trigger: Trigger | null = null;
-      let routineNote = '';
-      // The input an approved event routine is linked to, whose owner gets the next step as a button.
-      let linkedInput: string | undefined;
+      let inputs: RoutineInputs | undefined;
       if (taskId && shown !== undefined) {
         const task = await Task.get(taskId);
         const approval = await task.approveEventRoutine(
@@ -576,8 +610,7 @@ export async function mountSlackApp(
         }
         if (approval.status === 'approved') {
           trigger = approval.trigger;
-          routineNote = routineApprovalNote(approval, userId);
-          [linkedInput] = approval.linked;
+          inputs = approval;
         }
       } else if (taskId) {
         const task = await Task.get(taskId);
@@ -592,10 +625,8 @@ export async function mountSlackApp(
       let text: string;
       let blocks: unknown[] = [];
       if (trigger) {
-        text = `✅ Approved by <@${userId}> — *${triggerWhat(trigger)}* is now on.${routineNote}`;
-        if (linkedInput) blocks = inputControlBlocks(text, linkedInput);
+        ({ text, blocks } = approvedTriggerCard(trigger, 'Approved', userId, inputs));
       } else {
-        const { loadTrigger } = await import('../../system/trigger-store.js');
         const existing = await loadTrigger(triggerId);
         if (existing?.status === 'enabled') {
           text = `✅ *${triggerWhat(existing)}* is already on — this was an earlier prompt for the same automation, so nothing changed.`;
@@ -700,6 +731,19 @@ export async function mountSlackApp(
       }
     },
   };
+}
+
+/** The card of an approved trigger, with the input controls when an event routine was linked to an owned input. */
+function approvedTriggerCard(
+  trigger: Trigger,
+  verb: string,
+  userId: string,
+  inputs?: RoutineInputs,
+): { text: string; blocks: unknown[] } {
+  const note = inputs ? routineApprovalNote(inputs, userId) : '';
+  const text = `✅ ${verb} by <@${userId}> — *${triggerWhat(trigger)}* is now on.${note}`;
+  const [linkedInput] = inputs?.linked ?? [];
+  return { text, blocks: linkedInput ? inputControlBlocks(text, linkedInput) : [] };
 }
 
 /** What the approval line adds for an event routine: who owns a new input, and what still waits for the operator. */
@@ -847,23 +891,26 @@ function parseToolApprovalButtonValue(value: string): { taskId: string; digest: 
   return { taskId: value.slice(0, pipe), digest: value.slice(pipe + 1) };
 }
 
+const toolCallApprovedText = (userId: string) => `✅ *Tool call approved* by <@${userId}>`;
+
 const STALE_TOOL_APPROVAL_TEXT =
   '⚠️ This approval prompt is stale — the pending request changed, expired, or was already resolved. ' +
   'Nothing ran, and the task was not resumed — ping the thread if it is still needed.';
 
 /**
- * Register the MCP tool-call approve/deny button handlers.
+ * Register the MCP tool-call approve/deny button handlers and the approval window's submission.
  *
  * Same shape and same trust model as the merge pair: any workspace member who
  * can see the prompt may resolve it — identity is resolved for the audit
  * finding only, and an external/guest clicker still resolves with their
- * identity omitted, mirroring edit mode and merge. The Task method's atomic
+ * identity omitted, mirroring edit mode and merge. Only changing a value in the
+ * window needs a confirmed member. The Task method's atomic
  * read-compare-clear on the digest is the single verification point.
  *
- * Exported for tests, which pass a fake Bolt app recording `.action`
+ * Exported for tests, which pass a fake Bolt app recording `.action` and `.view`
  * registrations; production registration happens in mountSlackApp.
  */
-export function registerToolApprovalHandlers(boltApp: Pick<AppType, 'action'>): void {
+export function registerToolApprovalHandlers(boltApp: Pick<AppType, 'action' | 'view'>): void {
   /** Resolve the clicker for attribution; never blocks resolution. */
   const resolveApprover = async (
     userId: string | undefined,
@@ -883,24 +930,49 @@ export function registerToolApprovalHandlers(boltApp: Pick<AppType, 'action'>): 
       return { id: userId, name: userId };
     }
   };
-  boltApp.action<BlockAction<ButtonAction>>('approve_tool_call', async ({ action, ack, body }) => {
+  boltApp.action<BlockAction<ButtonAction>>(APPROVE_TOOL_CALL, async ({ action, ack, body }) => {
     await ack();
 
     const { taskId, digest } = parseToolApprovalButtonValue(String(action.value ?? ''));
     const userId = body.user?.id || 'unknown';
-    logger.server(`Tool call approved by ${userId} for task ${taskId} (${digest})`);
+    const channel = body.channel?.id;
+    const ts = body.message?.ts;
 
     try {
+      // Only what is on this host is read before the window opens: Slack gives a click three seconds.
+      const metadata = await loadMetadata(taskId);
+      const editable = editableToolApproval(metadata?.pending_tool_approval, digest);
+      if (editable) {
+        const parentTs: unknown = body.message?.thread_ts;
+        const threadTs = typeof parentTs === 'string' ? parentTs : undefined;
+        logger.server(
+          `Approve clicked by ${userId} on an editable tool call for task ${taskId} (${digest})`,
+        );
+        await openApprovalWindow(
+          body.trigger_id,
+          approveToolCallView(editable, {
+            task_id: taskId,
+            digest,
+            requested_at: editable.requestedAt,
+            channel,
+            ts,
+            thread_ts: threadTs,
+          }),
+          async (text) => {
+            if (channel) await postEphemeral(channel, userId, text, threadTs);
+          },
+        );
+        return;
+      }
+      logger.server(`Tool call approved by ${userId} for task ${taskId} (${digest})`);
       const approver = await resolveApprover(userId !== 'unknown' ? userId : undefined);
       const task = await Task.get(taskId);
       const disposition = await task.handleToolCallApproval(approver, digest);
 
-      if (body.channel?.id && body.message?.ts) {
+      if (channel && ts) {
         const text =
-          disposition === 'resolved'
-            ? `✅ *Tool call approved* by <@${userId}>`
-            : STALE_TOOL_APPROVAL_TEXT;
-        await task.updateSlackMessageSafely(body.channel.id, body.message.ts, text, []);
+          disposition === 'resolved' ? toolCallApprovedText(userId) : STALE_TOOL_APPROVAL_TEXT;
+        await task.updateSlackMessageSafely(channel, ts, text, []);
       }
     } catch (error) {
       logger.error('Server', 'Error handling tool-call approval', error);
@@ -928,6 +1000,409 @@ export function registerToolApprovalHandlers(boltApp: Pick<AppType, 'action'>): 
       logger.error('Server', 'Error handling tool-call denial', error);
     }
   });
+  boltApp.view<ViewSubmitAction>(APPROVE_TOOL_CALL, async ({ ack, body, view }) => {
+    const origin = toolCallWindowOrigin(view.private_metadata);
+    // Field errors can only be answered in the ack, so the submission is checked first, from disk alone.
+    let editable: ReturnType<typeof editableToolApproval>;
+    if (origin) {
+      try {
+        const metadata = await loadMetadata(origin.task_id);
+        const current = editableToolApproval(metadata?.pending_tool_approval, origin.digest);
+        // A window opened for an earlier request of the same call must not approve a later one.
+        editable = current?.requestedAt === origin.requested_at ? current : undefined;
+      } catch (error) {
+        logger.error('Server', 'Error reading the task for a tool-call approval window', error);
+      }
+    }
+    const submission = editable && parseEditSubmission(editable.input, view.state.values);
+    if (submission?.status === 'invalid') {
+      await ack({ response_action: 'errors', errors: submission.errors });
+      return;
+    }
+    await ack();
+
+    if (!origin) {
+      logger.warn('Slack', 'Ignoring a tool-call approval submission without its task');
+      return;
+    }
+    const userId = body.user.id;
+    const tellSubmitter = async (text: string) => {
+      if (origin.channel) await postEphemeral(origin.channel, userId, text, origin.thread_ts);
+    };
+    if (!editable || submission?.status !== 'valid') {
+      await tellSubmitter(TOOL_CALL_NOT_APPROVED_TEXT);
+      return;
+    }
+    logger.server(
+      `Tool-call approval submitted by ${userId} for task ${origin.task_id} (${origin.digest})`,
+    );
+
+    try {
+      const changed = describeEdits(editable.input, submission.input).length > 0;
+      if (changed && !(await isInternalEditor(userId))) {
+        await tellSubmitter(CHANGE_NEEDS_MEMBER_TEXT);
+        return;
+      }
+      const approver = await resolveApprover(userId);
+      const task = await Task.get(origin.task_id);
+      // An unchanged submission takes the Approve button's own path, so it can grant only the call as requested.
+      const outcome = changed
+        ? await task.handleToolCallEdit(approver, origin.digest, submission.input)
+        : await task.handleToolCallApproval(approver, origin.digest);
+
+      // The window outlives the card's buttons: a stale submission must not overwrite another resolution.
+      if (outcome === 'stale') {
+        await tellSubmitter(TOOL_CALL_NOT_APPROVED_TEXT);
+        return;
+      }
+      if (origin.channel && origin.ts) {
+        const text =
+          outcome === 'edited'
+            ? `✅ *Tool call approved with edits* by <@${userId}>`
+            : toolCallApprovedText(userId);
+        await task.updateSlackMessageSafely(origin.channel, origin.ts, text, []);
+      }
+    } catch (error) {
+      logger.error('Server', 'Error handling a tool-call approval submission', error);
+    }
+  });
+}
+
+/** The Approve button's action id, and the callback id of the window it opens. */
+const APPROVE_TOOL_CALL = 'approve_tool_call';
+const TOOL_CALL_NOT_APPROVED_TEXT =
+  '⚠️ Nothing was approved — the approval request changed, expired, or was already resolved.';
+
+const CHANGE_NEEDS_MEMBER_TEXT =
+  'Only a member of this workspace can change the values, so nothing was approved. ' +
+  'Click Approve again and leave them as they are.';
+
+const WINDOW_NOT_OPENED_TEXT =
+  '⚠️ The approval window could not open, so nothing was approved. Click Approve again.';
+
+/** Opens the window of an Approve click. A failure is told to the clicker alone; nothing is approved either way. */
+async function openApprovalWindow(
+  interactionTriggerId: string,
+  view: ModalView,
+  tellClicker: (text: string) => Promise<void>,
+): Promise<void> {
+  try {
+    await getSlackClient().views.open({ trigger_id: interactionTriggerId, view });
+  } catch (error) {
+    logger.error('Server', 'Error opening an approval window', error);
+    await tellClicker(WINDOW_NOT_OPENED_TEXT);
+  }
+}
+
+/** Editing is limited to confirmed members of this workspace; a user who cannot be looked up, or an unknown home team, refuses. */
+async function isInternalEditor(userId: string): Promise<boolean> {
+  try {
+    return isInternalMemoryUser(await getUserInfo(userId));
+  } catch (error) {
+    logger.warn('Slack', `Failed to resolve editor ${userId}`, error);
+    return false;
+  }
+}
+
+const toolCallWindowOriginSchema = z.object({
+  task_id: z.string(),
+  digest: z.string(),
+  requested_at: z.string(),
+  channel: z.string().optional(),
+  ts: z.string().optional(),
+  thread_ts: z.string().optional(),
+});
+type ToolCallWindowOrigin = z.infer<typeof toolCallWindowOriginSchema>;
+
+function toolCallWindowOrigin(privateMetadata: string): ToolCallWindowOrigin | undefined {
+  try {
+    return toolCallWindowOriginSchema.parse(JSON.parse(privateMetadata));
+  } catch {
+    return undefined;
+  }
+}
+
+function approveToolCallView(
+  editable: { heading: string; input: Record<string, unknown> },
+  origin: ToolCallWindowOrigin,
+): ModalView {
+  return {
+    type: 'modal',
+    callback_id: APPROVE_TOOL_CALL,
+    title: { type: 'plain_text', text: 'Approve tool call' },
+    submit: { type: 'plain_text', text: 'Approve' },
+    close: { type: 'plain_text', text: 'Cancel' },
+    private_metadata: JSON.stringify(origin),
+    blocks: [
+      { type: 'section', text: { type: 'mrkdwn', text: editable.heading } },
+      {
+        type: 'context',
+        elements: [
+          {
+            type: 'mrkdwn',
+            text: 'Runs once with these values. Change any of them before approving.',
+          },
+        ],
+      },
+      ...editFields(editable.input).map(argumentBlock),
+    ],
+  };
+}
+
+function clip(text: string, cap: number): string {
+  return text.length > cap ? `${text.slice(0, cap - 1)}…` : text;
+}
+
+function argumentBlock(field: EditField, index: number): KnownBlock {
+  const blockId = argumentBlockId(index);
+  const label = { type: 'plain_text' as const, text: clip(field.key, 2000) || '""' };
+  switch (field.kind) {
+    case 'text':
+      return {
+        type: 'input',
+        block_id: blockId,
+        optional: true,
+        label,
+        element: {
+          type: 'plain_text_input',
+          action_id: blockId,
+          multiline: true,
+          max_length: MAX_FIELD_LENGTH,
+          ...(field.value ? { initial_value: field.value } : {}),
+        },
+      };
+    case 'number':
+      return {
+        type: 'input',
+        block_id: blockId,
+        label,
+        element: {
+          type: 'number_input',
+          action_id: blockId,
+          is_decimal_allowed: true,
+          initial_value: String(field.value),
+        },
+      };
+    case 'boolean': {
+      const option = { text: { type: 'plain_text' as const, text: 'true' }, value: 'true' };
+      return {
+        type: 'input',
+        block_id: blockId,
+        optional: true,
+        label,
+        element: {
+          type: 'checkboxes',
+          action_id: blockId,
+          options: [option],
+          ...(field.value ? { initial_options: [option] } : {}),
+        },
+      };
+    }
+    case 'json':
+      return {
+        type: 'input',
+        block_id: blockId,
+        label,
+        hint: {
+          type: 'plain_text',
+          text: Array.isArray(field.value) ? 'JSON array' : 'JSON object',
+        },
+        element: {
+          type: 'plain_text_input',
+          action_id: blockId,
+          multiline: true,
+          max_length: MAX_FIELD_LENGTH,
+          initial_value: field.json,
+        },
+      };
+    case 'fixed':
+      return {
+        type: 'section',
+        block_id: blockId,
+        text: {
+          type: 'plain_text',
+          text: `${clip(field.key, 200)} (not editable): ${clip(JSON.stringify(field.value) ?? String(field.value), 500)}`,
+        },
+      };
+  }
+}
+
+/** The Approve button's action id, and the callback id of the window it opens. */
+const APPROVE_TRIGGER = 'approve_trigger';
+const TRIGGER_WHAT_BLOCK = 'what';
+const TRIGGER_PROMPT_BLOCK = 'instructions';
+const TRIGGER_NOT_APPROVED_TEXT =
+  '⚠️ Nothing was approved — this proposal was already approved, declined or replaced.';
+
+/** Whether a card still shows a pending proposal. A card without a digest shows no event routine. */
+function cardShowsProposal(trigger: Trigger, shown: string | undefined): boolean {
+  if (trigger.status !== 'pending') return false;
+  return shown === undefined ? !isEventRoutine(trigger) : routineDigest(trigger) === shown;
+}
+
+const triggerWindowOriginSchema = z.object({
+  trigger_id: z.string(),
+  digest: z.string(),
+  channel: z.string().optional(),
+  ts: z.string().optional(),
+  thread_ts: z.string().optional(),
+});
+type TriggerWindowOrigin = z.infer<typeof triggerWindowOriginSchema>;
+
+function triggerWindowOrigin(privateMetadata: string): TriggerWindowOrigin | undefined {
+  try {
+    return triggerWindowOriginSchema.parse(JSON.parse(privateMetadata));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Register the submission of a proposed trigger's approval window. Approving rules are the Approve button's. */
+export function registerTriggerApprovalWindow(boltApp: Pick<AppType, 'view'>): void {
+  boltApp.view<ViewSubmitAction>(APPROVE_TRIGGER, async ({ ack, body, view }) => {
+    const values = view.state.values;
+    const prompt = values[TRIGGER_PROMPT_BLOCK]?.[TRIGGER_PROMPT_BLOCK]?.value;
+    if (typeof prompt === 'string' && !prompt.trim()) {
+      await ack({
+        response_action: 'errors',
+        errors: { [TRIGGER_PROMPT_BLOCK]: 'Instructions cannot be empty.' },
+      });
+      return;
+    }
+    await ack();
+
+    const origin = triggerWindowOrigin(view.private_metadata);
+    if (!origin) {
+      logger.warn('Slack', 'Ignoring a trigger approval submission without its trigger');
+      return;
+    }
+    const userId = body.user.id;
+    const edit: TriggerEdit = {
+      summary: values[TRIGGER_WHAT_BLOCK]?.[TRIGGER_WHAT_BLOCK]?.value ?? '',
+      ...(typeof prompt === 'string' ? { prompt } : {}),
+    };
+    const tellSubmitter = async (text: string) => {
+      if (origin.channel) await postEphemeral(origin.channel, userId, text, origin.thread_ts);
+    };
+    logger.server(`Trigger ${origin.trigger_id} approval submitted by ${userId}`);
+
+    let approved: { taskId: string; card: ReturnType<typeof approvedTriggerCard> };
+    try {
+      const { loadTrigger } = await import('../../system/trigger-store.js');
+      const stored = await loadTrigger(origin.trigger_id);
+      const changed = stored !== null && triggerEditChanges(stored, edit).length > 0;
+      if (changed && !(await isInternalEditor(userId))) {
+        await tellSubmitter(CHANGE_NEEDS_MEMBER_TEXT);
+        return;
+      }
+      const threadId = origin.thread_ts ?? origin.ts;
+      const taskId = threadId ? await findTaskByThread(threadId) : null;
+      if (!taskId) {
+        await tellSubmitter(TRIGGER_NOT_APPROVED_TEXT);
+        return;
+      }
+      const task = await Task.get(taskId);
+      const approval = await task.approveTriggerWithEdit(
+        { kind: 'slack_user', userId },
+        origin.trigger_id,
+        origin.digest,
+        edit,
+      );
+      if (approval.status === 'refused') {
+        await tellSubmitter(routineRefusalText(approval));
+        return;
+      }
+      if (approval.status === 'not_pending') {
+        await tellSubmitter(TRIGGER_NOT_APPROVED_TEXT);
+        return;
+      }
+      const verb = approval.edited ? 'Approved with edits' : 'Approved';
+      approved = { taskId, card: approvedTriggerCard(approval.trigger, verb, userId, approval) };
+    } catch (error) {
+      logger.error('Server', 'Error handling a trigger approval submission', error);
+      await tellSubmitter('The approval could not be processed. Please try again.').catch(
+        (failure: unknown) =>
+          logger.warn('Slack', 'Could not report a failed trigger approval', failure),
+      );
+      return;
+    }
+    // The routine is enabled by now, so a failed card update must not read as a failed approval.
+    try {
+      await updateTaskApprovalMessage(
+        approved.taskId,
+        { channel: { id: origin.channel }, message: { ts: origin.ts } },
+        approved.card.text,
+        approved.card.blocks,
+      );
+    } catch (error) {
+      logger.error('Server', 'Error updating the card of an approved trigger', error);
+      await tellSubmitter(approved.card.text).catch((failure: unknown) =>
+        logger.warn('Slack', 'Could not report an approved trigger', failure),
+      );
+    }
+  });
+}
+
+function approveTriggerView(trigger: Trigger, origin: TriggerWindowOrigin): ModalView {
+  const prompt = trigger.action.prompt;
+  const instructions: KnownBlock =
+    prompt.length <= MAX_EDITABLE_PROMPT
+      ? {
+          type: 'input',
+          block_id: TRIGGER_PROMPT_BLOCK,
+          label: { type: 'plain_text', text: 'Instructions' },
+          element: {
+            type: 'plain_text_input',
+            action_id: TRIGGER_PROMPT_BLOCK,
+            multiline: true,
+            max_length: MAX_EDITABLE_PROMPT,
+            initial_value: prompt,
+          },
+        }
+      : {
+          type: 'section',
+          text: {
+            type: 'plain_text',
+            text: `Instructions (too long to edit here): ${clip(prompt, 2900)}`,
+          },
+        };
+  const summary = trigger.summary?.trim();
+  return {
+    type: 'modal',
+    callback_id: APPROVE_TRIGGER,
+    title: { type: 'plain_text', text: 'Approve automation' },
+    submit: { type: 'plain_text', text: 'Approve' },
+    close: { type: 'plain_text', text: 'Cancel' },
+    private_metadata: JSON.stringify(origin),
+    blocks: [
+      {
+        type: 'input',
+        block_id: TRIGGER_WHAT_BLOCK,
+        optional: true,
+        label: { type: 'plain_text', text: 'What' },
+        element: {
+          type: 'plain_text_input',
+          action_id: TRIGGER_WHAT_BLOCK,
+          max_length: 150,
+          ...(summary ? { initial_value: summary } : {}),
+        },
+      },
+      instructions,
+      {
+        type: 'section',
+        fields: [
+          { type: 'mrkdwn', text: `*When*\n${clip(triggerWhen(trigger), 1900)}` },
+          { type: 'mrkdwn', text: `*Where*\n${clip(triggerWhere(trigger), 1900)}` },
+        ],
+      },
+      {
+        type: 'context',
+        elements: [
+          { type: 'mrkdwn', text: 'To change when or where it runs, ask Archie in the thread.' },
+        ],
+      },
+    ],
+  };
 }
 
 // ============================================================================
