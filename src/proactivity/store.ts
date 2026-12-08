@@ -653,11 +653,17 @@ export class InitiativeStore {
           ]),
         )
         .digest('hex');
+      if (old && (old.deleted === 1 || Number(old.version) > Number(message.version))) return null;
+      // Event, history and replies payloads can render one version differently, so a rendering
+      // may repeat an older revision rather than the current one.
       if (
-        old &&
-        (old.deleted === 1 ||
-          Number(old.version) > Number(message.version) ||
-          (old.hash === hash && old.version === message.version))
+        this.row(
+          'SELECT 1 FROM revisions WHERE channel=? AND ts=? AND version=? AND hash=?',
+          message.channel,
+          message.ts,
+          message.version,
+          hash,
+        )
       )
         return null;
       const result = this.run(
