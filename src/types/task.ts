@@ -373,6 +373,8 @@ export interface TaskMetadata {
     heading: string; // one-line heading (the tool's description, or server:tool)
     requested_by: string; // agent id (always the PM) — woken on approval; park cleared on resolution
     requested_at: string; // ISO 8601
+    /** The call's raw input, stored only when the approver may edit it. */
+    input?: Record<string, unknown>;
   };
   /**
    * Grants approved but not yet spent. Each is one-shot and bound to a digest
