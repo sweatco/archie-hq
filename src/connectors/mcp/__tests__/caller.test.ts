@@ -6,7 +6,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const slackApi = {
   auth: { test: vi.fn() },
-  users: { lookupByEmail: vi.fn() },
+  users: { lookupByEmail: vi.fn(), info: vi.fn() },
   conversations: { open: vi.fn() },
 };
 
@@ -55,7 +55,8 @@ async function initClient(homeTeamId: string | undefined): Promise<void> {
 beforeEach(async () => {
   vi.clearAllMocks();
   vi.resetModules();
-  slackApi.users.lookupByEmail.mockResolvedValue({ ok: true, user: slackUser() });
+  slackApi.users.lookupByEmail.mockResolvedValue({ ok: true, user: { id: 'UADA' } });
+  slackApi.users.info.mockResolvedValue({ ok: true, user: slackUser() });
   slackApi.conversations.open.mockResolvedValue({ ok: true, channel: { id: 'DADA' } });
   await initClient('THOME');
   ({ resolveCaller } = await import('../caller.js'));
@@ -69,6 +70,7 @@ describe('resolveCaller', () => {
       dmChannelId: 'DADA',
     });
     expect(slackApi.users.lookupByEmail).toHaveBeenCalledWith({ email: 'ada@acme.com' });
+    expect(slackApi.users.info).toHaveBeenCalledWith({ user: 'UADA' });
     expect(slackApi.conversations.open).toHaveBeenCalledWith({ users: 'UADA' });
   });
 
@@ -80,7 +82,7 @@ describe('resolveCaller', () => {
     ['an app user', { is_app_user: true }],
     ['a user without eligibility flags', { is_restricted: undefined }],
   ])('refuses %s without opening a DM', async (_label, over) => {
-    slackApi.users.lookupByEmail.mockResolvedValue({ ok: true, user: slackUser(over) });
+    slackApi.users.info.mockResolvedValue({ ok: true, user: slackUser(over) });
 
     await expect(resolveCaller('ada@acme.com')).resolves.toBeNull();
     expect(slackApi.conversations.open).not.toHaveBeenCalled();
@@ -95,6 +97,13 @@ describe('resolveCaller', () => {
 
   it('refuses when the lookup fails', async () => {
     slackApi.users.lookupByEmail.mockRejectedValue(slackApiError('ratelimited'));
+
+    await expect(resolveCaller('ada@acme.com')).resolves.toBeNull();
+    expect(slackApi.conversations.open).not.toHaveBeenCalled();
+  });
+
+  it('refuses when the member details cannot be read', async () => {
+    slackApi.users.info.mockRejectedValue(slackApiError('ratelimited'));
 
     await expect(resolveCaller('ada@acme.com')).resolves.toBeNull();
     expect(slackApi.conversations.open).not.toHaveBeenCalled();
@@ -127,6 +136,7 @@ describe('resolveCaller reuse', () => {
 
     expect(second).toEqual(first);
     expect(slackApi.users.lookupByEmail).toHaveBeenCalledTimes(1);
+    expect(slackApi.users.info).toHaveBeenCalledTimes(1);
     expect(slackApi.conversations.open).toHaveBeenCalledTimes(1);
   });
 
@@ -135,6 +145,7 @@ describe('resolveCaller reuse', () => {
     await resolveCaller(' Ada@ACME.com ');
 
     expect(slackApi.users.lookupByEmail).toHaveBeenCalledTimes(1);
+    expect(slackApi.users.info).toHaveBeenCalledTimes(1);
   });
 
   it('asks Slack again once the window has passed', async () => {
@@ -144,11 +155,12 @@ describe('resolveCaller reuse', () => {
     await resolveCaller('ada@acme.com');
 
     expect(slackApi.users.lookupByEmail).toHaveBeenCalledTimes(2);
+    expect(slackApi.users.info).toHaveBeenCalledTimes(2);
     expect(slackApi.conversations.open).toHaveBeenCalledTimes(2);
   });
 
   it('does not remember a refusal', async () => {
-    slackApi.users.lookupByEmail.mockResolvedValueOnce({
+    slackApi.users.info.mockResolvedValueOnce({
       ok: true,
       user: slackUser({ is_restricted: true }),
     });
