@@ -349,6 +349,23 @@ describe('a body-less DM cannot seed a task, whatever its subtype', () => {
   });
 });
 
+describe('a DM from Slack itself is a notice, not a request', () => {
+  for (const user of ['USLACK', 'USLACKBOT']) {
+    it(`creates no task for a DM from ${user}`, async () => {
+      await deliver({
+        type: 'message',
+        channel: DM,
+        channel_type: 'im',
+        user,
+        text: 'You have been removed from #sweep by <@U_DEV>',
+        ts: '1700000000.000902',
+      });
+      expect(vi.mocked(Task.create)).not.toHaveBeenCalled();
+      expect(vi.mocked(fetchSlackThread)).not.toHaveBeenCalled();
+    });
+  }
+});
+
 describe('the denied subtypes are dropped before any thread fetch', () => {
   for (const subtype of DENIED_SUBTYPES) {
     it(`drops ${subtype} without fetching a thread`, async () => {
