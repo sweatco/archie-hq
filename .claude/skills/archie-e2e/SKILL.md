@@ -126,7 +126,7 @@ Memory and proactivity authorize from live Slack metadata, and a task created th
 - **Serial, fresh markers.** One scenario at a time. The memory store persists between runs, so every run uses a new marker.
 - An instance behind an access proxy needs that credential injected into both MCP servers; see the guide.
 
-**Status of the three recipes below:** each has passed against a local instance on the HTTP receiver, connected to a test workspace. They rely on a new top-level DM message starting its own task (`src/connectors/slack/events.ts`) and on extraction finishing within about a minute of completion.
+**Status of the three recipes below:** each has passed against a local instance and against a deployed staging instance, both on the HTTP receiver and connected to a test workspace. They rely on a new top-level DM message starting its own task (`src/connectors/slack/events.ts`) and on extraction finishing within about a minute of completion.
 
 **Prerequisite for all three:** the instance is connected to the test workspace with `ARCHIE_MEMORY`, `ARCHIE_MEMORY_INJECT` and `ARCHIE_MEMORY_TOOLS` enabled; personas `alice` and `bob` are configured; one public channel contains both and Archie. If any part is missing, report the scenario as `BLOCKED` with what is missing and the remedy, and write no evidence file.
 
@@ -166,7 +166,7 @@ In a DM, a preference is saved across conversations only after its author approv
 3. `click_as(bob, <alice's DM>, ts, thread_ts, "approve_memory_preference", value)`. This is the case the Slack UI never offers.
 4. `read_as(alice, ...)` again. Assert the card still shows its buttons and no "Preference saved" text. The instance logs a failed ephemeral message (`user_not_in_channel`): it tried to tell Bob, who is not in that DM. That is expected.
 5. `click_as(alice, <alice's DM>, ts, thread_ts, "approve_memory_preference", value)`.
-6. `read_as(alice, ...)`. Assert the card now reads "Preference saved across conversations".
+6. `read_as(alice, ...)`. Assert the card now reads "Preference saved across conversations". The handler changes the card after it acknowledges the click, so read again after a few seconds if the buttons are still there.
 7. Post a new top-level question as Alice in the public channel, as in step 2 of `memory-public-preference`. Assert Archie's reply begins with the marker.
 8. In the evidence, mark steps 3 and 5 as synthetic clicks.
 

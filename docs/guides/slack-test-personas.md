@@ -136,3 +136,38 @@ A reset deletes what the instance has learned. Get explicit approval each time, 
 4. Check that `WORKDIR/memory/.scoped-v1.json` names the test workspace's team ID.
 
 This is the reset from [the memory architecture](../architecture/memory.md#reset-rollout-and-rollback). Proactivity keeps its own database at `WORKDIR/initiative/state.sqlite`, which this does not touch.
+
+## Against a deployed instance
+
+The same personas can drive a deployed test instance, such as staging. Members, the persona app and its tokens stay as they are. Four things differ from the local setup.
+
+1. **Its own Archie app.** One Slack app delivers its events to one place, so an instance cannot share an app with another one. Create a second app in the test workspace from [`slack-manifest.yaml`](../../slack-manifest.yaml) under another name, with both `request_url` fields set to the instance's own `/webhooks/slack`. Add this block under `features` if the manifest has none, or nobody can message the bot:
+
+   ```yaml
+   app_home:
+     home_tab_enabled: false
+     messages_tab_enabled: true
+     messages_tab_read_only_enabled: false
+   ```
+
+   Install the app and invite its bot to the shared channel. Slack creates the app even though the URL does not answer yet.
+
+2. **Secrets through the deployment.** The instance needs the app's bot token and signing secret, and no app token, which gives it the HTTP receiver. They go wherever that deployment keeps its secrets and take effect at the next deploy. For Archie's own staging that is the vaulted staging variables and the staging deploy job described in the [deployment guide](deployment.md#cicd-pipeline). Store the signing secret a second time where the persona config can reference it.
+
+3. **No tunnel.** Slack delivers straight to the instance, so `/webhooks/slack` must be reachable without the access proxy's sign-in. Signed synthetic requests use the same public path. After the deploy, open the app's **Event Subscriptions** page, press **Retry** and save.
+
+4. **A second persona config.** Copy the local one to another file and change `archieBotUserId`, `archieApiUrl`, `slackWebhookUrl` and the `signingSecret` reference. Select it per command, and inject the access proxy's credential for everything that reads the task API:
+
+   ```bash
+   ARCHIE_PERSONAS_CONFIG=~/.config/archie-personas/staging.json npx tsx tools/persona-mcp/probe.ts --tokens --signed
+   ```
+
+   The probe should report the task API `open`, the receiver present, a signed request accepted and a wrong signature refused. Both MCP servers need the same two settings.
+
+Things to know:
+
+- **Memory binds at the first start with Slack.** A memory directory without a workspace marker that is not empty is reset in place. Look at `WORKDIR/memory/` before the deploy if the instance may hold memory worth keeping.
+- **One slot.** A deploy replaces whatever branch the instance ran, and a changed secret or setting reaches it only through a deploy.
+- **Who can reach it.** Every member of the test workspace can message the new bot, and a deployed instance may hold credentials a local test instance lacks, such as repository access.
+- **Two bots in one channel.** A mention reaches only the bot it names, so the config's `archieBotUserId` decides which instance a persona talks to.
+- **Host checks.** Recipe steps that look into `WORKDIR/memory/` need read access to the instance's host.
