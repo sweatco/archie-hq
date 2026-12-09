@@ -61,8 +61,7 @@ import {
   type ResolvedCard,
   type TriggerWindowOrigin,
 } from './approval-views.js';
-import { makePrivacyResolver } from './channel-privacy.js';
-import { fetchMessage, updateMessage } from './client.js';
+import { fetchChannelIsPrivate, fetchMessage, updateMessage } from './client.js';
 
 type WindowSubmission = Pick<SlackViewMiddlewareArgs<ViewSubmitAction>, 'ack' | 'body' | 'view'>;
 
@@ -72,7 +71,8 @@ function editPlace(channelId: string | undefined, userId: string): EditPlace {
     origin: channelId?.startsWith('D')
       ? { kind: 'dm', userId, channelId }
       : { kind: 'channel', channelId },
-    resolvePrivacy: makePrivacyResolver(),
+    // One channel, not the workspace list: refreshing that can outlast the three seconds Slack gives a click.
+    resolvePrivacy: (id) => fetchChannelIsPrivate(id).catch(() => true),
   };
 }
 
