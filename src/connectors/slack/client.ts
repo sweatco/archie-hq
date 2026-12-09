@@ -193,12 +193,12 @@ export function getSlackClient(): WebClient {
   return slackClient;
 }
 
-/** Keep brief feedback off the shared queue and bound failures without retries. */
-function createBoundedSlackClient(): WebClient {
+/** Use when a late answer is useless; every other call waits out a rate limit. */
+export function createFailFastSlackClient(timeoutMs: number): WebClient {
   const client = getSlackClient();
   return new WebClient(client.token, {
     slackApiUrl: client.slackApiUrl,
-    timeout: 5000,
+    timeout: timeoutMs,
     retryConfig: { retries: 0 },
     rejectRateLimitedCalls: true,
   });
@@ -240,19 +240,13 @@ export async function postSlackMessage(
   }
   const renderedText = restoreMentions(text);
   assertSlackMarkdownLength(renderedText);
-  const client = notice ? createBoundedSlackClient() : getSlackClient();
+  const client = notice ? createFailFastSlackClient(5000) : getSlackClient();
   const blocks: Array<Block & Record<string, unknown>> = markdownBlock(renderedText);
   if (footer) {
     blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: footer }] });
   }
   if (args.actions?.length) blocks.push({ type: 'actions', elements: args.actions });
-  const sender = args.correlationId
-    ? new WebClient(client.token, {
-        retryConfig: { retries: 0 },
-        rejectRateLimitedCalls: true,
-        timeout: 15_000,
-      })
-    : client;
+  const sender = args.correlationId ? createFailFastSlackClient(15_000) : client;
   const result = await sender.chat.postMessage({
     channel,
     ...(threadTs ? { thread_ts: threadTs } : {}),
@@ -386,7 +380,7 @@ export async function addReaction(
 ): Promise<void> {
   if (dryRun) return;
   try {
-    const client = createBoundedSlackClient();
+    const client = createFailFastSlackClient(5000);
     await client.reactions.add({ channel, timestamp, name: emoji });
   } catch (error) {
     if (slackErrorCode(error) !== 'already_reacted') throw error;
@@ -404,7 +398,7 @@ export async function removeReaction(
 ): Promise<void> {
   if (dryRun) return;
   try {
-    const client = createBoundedSlackClient();
+    const client = createFailFastSlackClient(5000);
     await client.reactions.remove({ channel, timestamp, name: emoji });
   } catch (error) {
     if (slackErrorCode(error) !== 'no_reaction') throw error;

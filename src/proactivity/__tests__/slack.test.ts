@@ -16,13 +16,8 @@ const f = vi.hoisted(() => ({
   extract: vi.fn(async (raw: Record<string, unknown>) => ({ text: raw.text as string })),
   post: vi.fn<typeof import('../../connectors/slack/client.js').postSlackMessage>(),
 }));
-vi.mock('@slack/web-api', () => ({
-  WebClient: vi.fn(function () {
-    return f.api;
-  }),
-}));
 vi.mock('../../connectors/slack/client.js', () => ({
-  getSlackClient: () => ({ token: 'test-token' }),
+  createFailFastSlackClient: () => f.api,
   getHomeTeamId: () => 'T1',
   getBotId: () => 'B_ARCHIE',
   getBotUserId: () => 'U_ARCHIE',
