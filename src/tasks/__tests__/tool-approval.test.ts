@@ -48,6 +48,7 @@ import {
   callDigest,
   editableToolApproval,
 } from '../../agents/tool-approval-gate.js';
+import { parseEditedInput } from '../../agents/tool-call-edit.js';
 import type { TaskMetadata } from '../../types/task.js';
 import { expectDefined } from '../../test-support/assertions.js';
 
@@ -364,7 +365,7 @@ describe('editing a tool call', () => {
 
     const line =
       'Tool call approved with edits by Misha: tramline:send_note — Re-run this failed CI build ' +
-      '(body: changed 4 of 17 characters, now 18; count: 2 → 3)';
+      '(body: edited; count: 2 → 3)';
     expect(vi.mocked(appendAgentFinding)).toHaveBeenCalledWith(
       'task-123',
       'system',
@@ -394,6 +395,25 @@ describe('editing a tool call', () => {
       expect.stringMatching(/^Tool call approved by Misha:/),
       'decision',
     );
+  });
+
+  it('treats a text stored with CR line breaks and entered with LF as the plain approval', async () => {
+    const input = { channel: 'C1', body: 'Ship it\r\non Monday' };
+    const digest = callDigest('tramline', 'send_note', input);
+    const stored = { ...EDITABLE_REQUEST, digest, input };
+    const task = makeFakeTask();
+    await request(task, stored);
+    const entered = new Map([
+      ['channel', 'C1'],
+      ['body', 'Ship it\non Monday'],
+    ]);
+    const parsed = parseEditedInput(input, entered);
+    if (parsed.status !== 'valid') throw new Error('expected a valid input');
+
+    const outcome = await approveEdited(task, digest, parsed.input, { mayChange: false });
+
+    expect(outcome).toBe('resolved');
+    expect(task.metadata.approved_tool_calls?.map((grant) => grant.digest)).toEqual([digest]);
   });
 
   it('refuses changed arguments from an approver who may not change them, and keeps the request', async () => {

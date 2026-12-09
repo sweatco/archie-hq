@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /** Editing a trigger from its window, before approval or while it runs: its summary and, when short enough, its instructions. */
-import { MAX_FIELD_LENGTH, levenshtein } from '../agents/tool-call-edit.js';
+import { MAX_FIELD_LENGTH, shownText } from '../agents/tool-call-edit.js';
 import type { Trigger } from '../types/trigger.js';
 import { routineDigest } from './routine-review.js';
 import { deindexTrigger, indexTrigger } from './trigger-scheduler.js';
@@ -19,25 +19,38 @@ function editedSummary(edit: TriggerEdit): string | undefined {
   return edit.summary.trim() || undefined;
 }
 
+/** The summary as the window's single-line field shows it: line breaks, and the whitespace around them, as one space. */
+export function shownSummary(trigger: Trigger): string {
+  const lines = (trigger.summary ?? '').split(/[\r\n]+/);
+  return lines
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(' ');
+}
+
+/** The edit's instructions, unless they are what the window showed. */
+function editedPrompt(trigger: Trigger, edit: TriggerEdit): string | undefined {
+  if (edit.prompt === undefined) return undefined;
+  const unchanged = shownText(edit.prompt) === shownText(trigger.action.prompt);
+  return unchanged ? undefined : edit.prompt;
+}
+
 /** One entry per field the edit changes, for the audit finding. Empty when nothing changed. */
 export function triggerEditChanges(trigger: Trigger, edit: TriggerEdit): string[] {
   const changes: string[] = [];
-  const before = trigger.summary?.trim() ?? '';
+  const before = shownSummary(trigger);
   const after = editedSummary(edit) ?? '';
   if (before !== after) changes.push(`summary: "${before}" → "${after}"`);
-  const prompt = trigger.action.prompt;
-  if (edit.prompt !== undefined && edit.prompt !== prompt) {
-    changes.push(
-      `instructions: changed ${levenshtein(prompt, edit.prompt)} of ${prompt.length} characters, now ${edit.prompt.length}`,
-    );
-  }
+  if (editedPrompt(trigger, edit) !== undefined) changes.push('instructions: edited');
   return changes;
 }
 
+/** A field entered as the window showed it keeps its stored value byte for byte. */
 export function applyTriggerEdit(trigger: Trigger, edit: TriggerEdit): void {
   const summary = editedSummary(edit);
-  if ((trigger.summary?.trim() ?? '') !== (summary ?? '')) trigger.summary = summary;
-  if (edit.prompt !== undefined) trigger.action.prompt = edit.prompt;
+  if (shownSummary(trigger) !== (summary ?? '')) trigger.summary = summary;
+  const prompt = editedPrompt(trigger, edit);
+  if (prompt !== undefined) trigger.action.prompt = prompt;
 }
 
 /** A window may not blank the instructions it lets its approver edit. */

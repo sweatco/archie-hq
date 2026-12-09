@@ -26,10 +26,12 @@ vi.mock('../trigger-scheduler.js', () => scheduler);
 import type { Trigger } from '../../types/trigger.js';
 import { routineDigest } from '../routine-review.js';
 import {
+  applyTriggerEdit,
   blanksInstructions,
   editLiveTrigger,
   editOpening,
   noticeLandsIn,
+  triggerEditChanges,
   type EditPlace,
 } from '../trigger-edit.js';
 import { loadTrigger, saveTrigger, updateLiveTrigger } from '../trigger-store.js';
@@ -99,10 +101,7 @@ describe('saving an edit to a running trigger', () => {
     expect(result).toEqual({
       status: 'changed',
       trigger: stored,
-      changes: [
-        'summary: "Meeting notes" → "Meeting digest"',
-        'instructions: changed 17 of 22 characters, now 39',
-      ],
+      changes: ['summary: "Meeting notes" → "Meeting digest"', 'instructions: edited'],
     });
     expect(scheduler.indexTrigger).toHaveBeenCalledExactlyOnceWith(stored);
     expect(scheduler.deindexTrigger).not.toHaveBeenCalled();
@@ -336,6 +335,37 @@ describe('whether the notice of a change is posted in a conversation', () => {
     ["a DM's trigger, which posts none", trigger('enabled', DANA_DM), 'D0DANA'],
   ])('is not, for %s', (_case, stored, channelId) => {
     expect(noticeLandsIn(stored, channelId)).toBe(false);
+  });
+});
+
+describe('an edit to a trigger stored with other line breaks than the window shows', () => {
+  const stored = (): Trigger => ({
+    ...trigger(),
+    summary: 'Daily\nsummary',
+    action: { prompt: 'Summarize the day.\r\nKeep it short.' },
+  });
+  const AS_SHOWN = { summary: 'Daily summary', prompt: 'Summarize the day.\nKeep it short.' };
+
+  it('changes nothing when entered as shown, and keeps the stored bytes', () => {
+    const edited = stored();
+
+    expect(triggerEditChanges(edited, AS_SHOWN)).toEqual([]);
+    applyTriggerEdit(edited, AS_SHOWN);
+
+    expect(edited).toMatchObject({
+      summary: 'Daily\nsummary',
+      action: { prompt: 'Summarize the day.\r\nKeep it short.' },
+    });
+  });
+
+  it('still reports and applies a real edit, field by field', () => {
+    const edited = stored();
+    const edit = { ...AS_SHOWN, prompt: 'Summarize the day.\nKeep it brief.' };
+
+    expect(triggerEditChanges(edited, edit)).toEqual(['instructions: edited']);
+    applyTriggerEdit(edited, edit);
+
+    expect(edited).toMatchObject({ summary: 'Daily\nsummary', action: { prompt: edit.prompt } });
   });
 });
 
