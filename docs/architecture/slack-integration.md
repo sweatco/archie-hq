@@ -18,6 +18,8 @@ settings:
     bot_events:
       - agent_session_stopped
       - app_mention
+      - channel_left
+      - member_joined_channel
       - message.channels
       - message.groups
       - message.im

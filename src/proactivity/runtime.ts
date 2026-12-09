@@ -174,6 +174,7 @@ export async function startInitiative(
 
     async function admitPublic(event: Record<string, unknown>, channel: string): Promise<boolean> {
       if (
+        event.type === 'channel_left' ||
         event.subtype === 'channel_convert_to_private' ||
         event.subtype === 'channel_archive' ||
         (typeof event.channel_type === 'string' && event.channel_type !== 'channel')

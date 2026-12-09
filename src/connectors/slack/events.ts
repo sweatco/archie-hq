@@ -345,6 +345,14 @@ export async function mountSlackApp(
     );
   });
 
+  boltApp.event('channel_left', async ({ event, body }) => {
+    if (getIsShuttingDown()) return;
+    await observeSlack({ ...event, event_id: body?.event_id } as unknown as Record<
+      string,
+      unknown
+    >);
+  });
+
   for (const eventName of ['user_change', 'team_join'] as const) {
     boltApp.event(eventName, async ({ event }) => {
       const userId = event.user?.id;
