@@ -27,29 +27,22 @@ import {
   postEphemeral,
   invalidateMemoryMemberTrust,
 } from './client.js';
+import { updateTaskApprovalMessage } from './approval-interaction.js';
+import { registerToolApprovalHandlers } from './tool-approval-handlers.js';
+import { registerTriggerApprovalHandlers } from './trigger-approval-handlers.js';
 import { ensureChannelCanvas } from './channel-canvas.js';
 import { ensureChannelPins } from './channel-pins.js';
 import { shouldCreateNewTask, shouldForwardMessageEvent, isAckableEvent } from './task-routing.js';
 import { Task, activeTasks } from '../../tasks/task.js';
 import { registerMemoryPreferenceHandlers } from '../../memory/slack-approval.js';
-import { inputServices, routineMayUseInput } from '../../incoming/access.js';
 import { registerInputControlHandlers } from '../../system/input-controls.js';
-import { inputControlBlocks } from '../../system/input-panels.js';
 import { AGENT_PROMPTS } from '../../agents/prompts.js';
 import { logger } from '../../system/logger.js';
 import { getIsShuttingDown } from '../../system/shutdown.js';
 import { findTaskByThread } from '../../tasks/persistence.js';
 import { rawMessageBody } from './message-body.js';
-import {
-  getChannelMessageTriggers,
-  fireTrigger,
-  triggerWhat,
-  buildTriggerApprovalBlocks,
-} from '../../system/trigger-scheduler.js';
+import { getChannelMessageTriggers, fireTrigger } from '../../system/trigger-scheduler.js';
 import { messageMatchesTrigger } from '../../system/trigger-match.js';
-import { routineRefusalText, type RoutineInputs } from '../../system/routine-approval.js';
-import { isEventRoutine, parseApprovalReference } from '../../system/routine-review.js';
-import type { Trigger } from '../../types/trigger.js';
 import { generateTaskTitle } from '../../tasks/title-generator.js';
 import {
   observeSlack,
@@ -125,24 +118,6 @@ const agentSessionStoppedSchema = z
   .passthrough();
 
 let app: AppType | null = null;
-
-/** The input whose Settings button the card of an event routine carries: one a person owns and the routine is linked to. */
-function controlledInput(routine: Trigger): string | undefined {
-  const condition = routine.conditions.find((c) => c.type === 'incoming_event');
-  const input = condition ? inputServices()?.store.input(condition.input_id) : null;
-  return input?.owner && routineMayUseInput(input, routine.id) ? input.id : undefined;
-}
-
-async function updateTaskApprovalMessage(
-  taskId: string | null,
-  body: { channel?: { id?: string }; message?: { ts?: string } },
-  text: string,
-  blocks: unknown[] = [],
-): Promise<void> {
-  if (!taskId || !body.channel?.id || !body.message?.ts) return;
-  const task = await Task.get(taskId);
-  await task.updateSlackMessageSafely(body.channel.id, body.message.ts, text, blocks);
-}
 
 /**
  * Mount Slack Bolt app on an existing Express app
@@ -523,166 +498,9 @@ export async function mountSlackApp(
 
   registerMergeActionHandlers(app);
   registerToolApprovalHandlers(app);
+  registerTriggerApprovalHandlers(app);
   registerMemoryPreferenceHandlers(app);
   registerInputControlHandlers(app);
-
-  // Handle trigger approval button
-  boltApp.action<BlockAction<ButtonAction>>('approve_trigger', async ({ action, ack, body }) => {
-    await ack();
-
-    if (!action.value) return;
-    // An event routine's card also carries the digest of what it shows.
-    const { triggerId, shown } = parseApprovalReference(action.value);
-    const userId = body.user?.id || 'unknown';
-    // The approval prompt was posted into a task thread; that task carries the
-    // pending_trigger_id. Find it by the message thread so the same task-level
-    // handler (shared with the CLI /approve path) runs.
-    const parentTs: unknown = body.message?.thread_ts;
-    const threadId = typeof parentTs === 'string' ? parentTs : body.message?.ts;
-    const tellApprover = async (text: string) => {
-      if (body.channel?.id)
-        await postEphemeral(
-          body.channel.id,
-          userId,
-          text,
-          typeof parentTs === 'string' ? parentTs : undefined,
-        );
-    };
-
-    logger.server(`Trigger ${triggerId} approved by ${userId}`);
-
-    try {
-      const taskId = threadId ? await findTaskByThread(threadId) : null;
-      let trigger: Trigger | null = null;
-      let routineNote = '';
-      // The input an approved event routine is linked to, whose owner gets the next step as a button.
-      let linkedInput: string | undefined;
-      if (taskId && shown !== undefined) {
-        const task = await Task.get(taskId);
-        const approval = await task.approveEventRoutine(
-          { kind: 'slack_user', userId },
-          triggerId,
-          shown,
-        );
-        if (approval.status === 'refused' && approval.reason === 'stale_card') {
-          // An outdated card can never approve anything again, so it says so where it stands and loses its buttons.
-          await updateTaskApprovalMessage(taskId, body, `ℹ️ ${routineRefusalText(approval)}`);
-          return;
-        }
-        if (approval.status === 'refused') {
-          // The card stays: the proposal is still pending, and the right person may yet approve it.
-          await tellApprover(routineRefusalText(approval));
-          return;
-        }
-        if (approval.status === 'approved') {
-          trigger = approval.trigger;
-          routineNote = routineApprovalNote(approval, userId);
-          [linkedInput] = approval.linked;
-        }
-      } else if (taskId) {
-        const task = await Task.get(taskId);
-        trigger = await task.handleTriggerApproval(userId, triggerId);
-      } else {
-        logger.warn(
-          'Server',
-          `approve_trigger: no task found for thread ${threadId}; approval refused`,
-        );
-      }
-      // Cards are never retracted, so a stale click is routine: read the real state.
-      let text: string;
-      let blocks: unknown[] = [];
-      if (trigger) {
-        text = `✅ Approved by <@${userId}> — *${triggerWhat(trigger)}* is now on.${routineNote}`;
-        if (linkedInput) blocks = inputControlBlocks(text, linkedInput);
-      } else {
-        const { loadTrigger } = await import('../../system/trigger-store.js');
-        const existing = await loadTrigger(triggerId);
-        if (existing?.status === 'enabled') {
-          text = `✅ *${triggerWhat(existing)}* is already on — this was an earlier prompt for the same automation, so nothing changed.`;
-          const inputId = controlledInput(existing);
-          if (inputId) blocks = inputControlBlocks(text, inputId);
-        } else if (existing?.status === 'paused') {
-          text = `ℹ️ *${triggerWhat(existing)}* was already approved and is currently paused — this was an earlier prompt for it, so nothing changed. Ask me to resume it if you want it running.`;
-        } else if (!existing) {
-          text = `ℹ️ This proposal is no longer around — it was withdrawn or replaced, so nothing was set up.`;
-        } else if (isEventRoutine(existing)) {
-          // A card from before reviews carried a digest cannot say what it showed.
-          text = `ℹ️ This card is out of date, so nothing was set up. Ask me to post the review again.`;
-        } else if (shown !== undefined) {
-          // A review card of a proposal that was edited into another kind of trigger.
-          text = `ℹ️ ${routineRefusalText({ status: 'refused', reason: 'stale_card' })}`;
-        } else {
-          // Still pending: keep the buttons so it can be approved later.
-          text = `⚠️ Approved by <@${userId}>, but the automation couldn't be enabled — Archie could not confirm it can deliver to its conversation. Click Approve again, or ask me to propose it again.`;
-          blocks = buildTriggerApprovalBlocks(existing, text);
-        }
-      }
-      try {
-        await updateTaskApprovalMessage(taskId, body, text, blocks);
-      } catch (failure) {
-        // The decision stands; only its card could not be rewritten.
-        logger.warn(
-          'Slack',
-          `Could not rewrite the approval card of trigger ${triggerId}`,
-          failure,
-        );
-        await tellApprover(text);
-      }
-    } catch (error) {
-      logger.error('Server', 'Error handling trigger approval', error);
-      if (shown !== undefined)
-        await tellApprover('The approval could not be processed. Please try again.').catch(
-          (failure: unknown) => logger.warn('Slack', 'Could not report a failed approval', failure),
-        );
-    }
-  });
-
-  // Handle trigger denial button
-  boltApp.action<BlockAction<ButtonAction>>('deny_trigger', async ({ action, ack, body }) => {
-    await ack();
-
-    const triggerId = action.value;
-    if (!triggerId) return;
-    const userId = body.user?.id || 'unknown';
-    const parentTs: unknown = body.message?.thread_ts;
-    const threadId = typeof parentTs === 'string' ? parentTs : body.message?.ts;
-
-    logger.server(`Deny clicked on trigger ${triggerId} by ${userId}`);
-
-    try {
-      // Resolve before rendering: a stale card may hit an already-approved trigger.
-      const taskId = threadId ? await findTaskByThread(threadId) : null;
-      let result: Awaited<ReturnType<Task['handleTriggerDenial']>>;
-      if (taskId) {
-        const task = await Task.get(taskId);
-        result = await task.handleTriggerDenial(triggerId);
-      } else {
-        const { withdrawPendingTrigger } = await import('../../system/trigger-store.js');
-        const w = await withdrawPendingTrigger(triggerId);
-        result =
-          w.outcome === 'gone'
-            ? { outcome: 'not_found' }
-            : w.outcome === 'resolved'
-              ? { outcome: 'already_live', status: w.status }
-              : { outcome: 'withdrawn' };
-      }
-      let text: string;
-      if (result.outcome === 'withdrawn') {
-        text = `❌ Declined by <@${userId}> — no automation was set up.`;
-      } else if (result.outcome === 'already_live') {
-        text =
-          result.status === 'paused'
-            ? `ℹ️ This proposal was already approved and is currently paused, so nothing was declined. Ask me to remove it if you want it gone.`
-            : `ℹ️ This proposal was already approved and is running, so nothing was declined. Ask me to pause or remove it instead.`;
-      } else {
-        text = `ℹ️ This proposal is no longer around — nothing to decline.`;
-      }
-      await updateTaskApprovalMessage(taskId, body, text);
-      logger.server(`Trigger ${triggerId} deny resolved: ${result.outcome}`);
-    } catch (error) {
-      logger.error('Server', 'Error handling trigger denial', error);
-    }
-  });
 
   // Return a lifecycle handle. start()/stop() are no-ops in HTTP mode —
   // the shared HTTP server in src/index.ts drives the ExpressReceiver.
@@ -700,16 +518,6 @@ export async function mountSlackApp(
       }
     },
   };
-}
-
-/** What the approval line adds for an event routine: who owns a new input, and what still waits for the operator. */
-function routineApprovalNote(inputs: RoutineInputs, approverId: string): string {
-  const owner = inputs.created.length > 0 ? ` <@${approverId}> owns its new input.` : '';
-  const operator =
-    inputs.awaitingOperator.length > 0
-      ? ' It receives events once an operator links it to its input.'
-      : '';
-  return owner + operator;
 }
 
 /** Parse a merge-button value (`<taskId>|<github>#<pr_number>`) into the task id + expected PR identity. */
@@ -838,96 +646,6 @@ async function generateTitleAndSync(task: Task, thread: SlackThread): Promise<vo
   if (thread.channel.id.startsWith('D')) {
     await task.sendSlackTitle(thread.channel.id, thread.threadId);
   }
-}
-
-/** Parse a tool-approval button value (`<taskId>|<digest>`). */
-function parseToolApprovalButtonValue(value: string): { taskId: string; digest: string } {
-  const pipe = value.indexOf('|');
-  if (pipe === -1) return { taskId: value, digest: '' };
-  return { taskId: value.slice(0, pipe), digest: value.slice(pipe + 1) };
-}
-
-const STALE_TOOL_APPROVAL_TEXT =
-  '⚠️ This approval prompt is stale — the pending request changed, expired, or was already resolved. ' +
-  'Nothing ran, and the task was not resumed — ping the thread if it is still needed.';
-
-/**
- * Register the MCP tool-call approve/deny button handlers.
- *
- * Same shape and same trust model as the merge pair: any workspace member who
- * can see the prompt may resolve it — identity is resolved for the audit
- * finding only, and an external/guest clicker still resolves with their
- * identity omitted, mirroring edit mode and merge. The Task method's atomic
- * read-compare-clear on the digest is the single verification point.
- *
- * Exported for tests, which pass a fake Bolt app recording `.action`
- * registrations; production registration happens in mountSlackApp.
- */
-export function registerToolApprovalHandlers(boltApp: Pick<AppType, 'action'>): void {
-  /** Resolve the clicker for attribution; never blocks resolution. */
-  const resolveApprover = async (
-    userId: string | undefined,
-  ): Promise<{ id: string; name: string } | undefined> => {
-    if (!userId) return undefined;
-    try {
-      const info = await getUserInfo(userId);
-      if (isExternalUser(info)) {
-        logger.system(
-          `Tool-call approver ${userId} is external/guest — identity omitted from the finding`,
-        );
-        return undefined;
-      }
-      return { id: userId, name: info.realName };
-    } catch (error) {
-      logger.warn('Slack', `Failed to resolve tool-call approver ${userId}`, error);
-      return { id: userId, name: userId };
-    }
-  };
-  boltApp.action<BlockAction<ButtonAction>>('approve_tool_call', async ({ action, ack, body }) => {
-    await ack();
-
-    const { taskId, digest } = parseToolApprovalButtonValue(String(action.value ?? ''));
-    const userId = body.user?.id || 'unknown';
-    logger.server(`Tool call approved by ${userId} for task ${taskId} (${digest})`);
-
-    try {
-      const approver = await resolveApprover(userId !== 'unknown' ? userId : undefined);
-      const task = await Task.get(taskId);
-      const disposition = await task.handleToolCallApproval(approver, digest);
-
-      if (body.channel?.id && body.message?.ts) {
-        const text =
-          disposition === 'resolved'
-            ? `✅ *Tool call approved* by <@${userId}>`
-            : STALE_TOOL_APPROVAL_TEXT;
-        await task.updateSlackMessageSafely(body.channel.id, body.message.ts, text, []);
-      }
-    } catch (error) {
-      logger.error('Server', 'Error handling tool-call approval', error);
-    }
-  });
-  boltApp.action<BlockAction<ButtonAction>>('deny_tool_call', async ({ action, ack, body }) => {
-    await ack();
-
-    const { taskId, digest } = parseToolApprovalButtonValue(String(action.value ?? ''));
-    const userId = body.user?.id || 'unknown';
-    logger.server(`Tool call denied by ${userId} for task ${taskId} (${digest})`);
-
-    try {
-      const task = await Task.get(taskId);
-      const disposition = await task.handleToolCallDenial(digest);
-
-      if (body.channel?.id && body.message?.ts) {
-        const text =
-          disposition === 'resolved'
-            ? `❌ *Tool call denied* by <@${userId}>`
-            : STALE_TOOL_APPROVAL_TEXT;
-        await task.updateSlackMessageSafely(body.channel.id, body.message.ts, text, []);
-      }
-    } catch (error) {
-      logger.error('Server', 'Error handling tool-call denial', error);
-    }
-  });
 }
 
 // ============================================================================

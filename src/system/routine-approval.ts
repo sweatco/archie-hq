@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-/** Approving an event routine: who may approve it, and the inputs it gets created and linked before it is enabled. */
+/** Approving an event routine: who may approve it, and the inputs it gets created and linked before it is enabled. Declining a proposal of any kind. */
 import {
   fetchChannelIsPrivate,
   getUserInfo,
@@ -10,14 +10,14 @@ import { formatConversationLabel } from '../connectors/slack/channel-ids.js';
 import { inputServices } from '../incoming/access.js';
 import { createInput, discardInput, goneRoutines, linkRoutine } from '../incoming/inputs.js';
 import type { Input, InputActor } from '../incoming/types.js';
-import type { Trigger, TriggerBinding, TriggerCondition } from '../types/trigger.js';
+import type { Trigger, TriggerBinding, TriggerCondition, TriggerStatus } from '../types/trigger.js';
 import {
   buildRoutineReviewBlocks,
   isEventCondition,
   type RoutineSource,
 } from './routine-review.js';
 import { logger } from './logger.js';
-import { triggerExists } from './trigger-store.js';
+import { triggerExists, withdrawPendingTrigger } from './trigger-store.js';
 
 export type RoutineRefusalReason =
   /** The card that was clicked no longer shows what the proposal says. */
@@ -36,6 +36,13 @@ export type RoutineRefusal =
 
 export type RoutineApproval =
   ({ status: 'approved'; trigger: Trigger } & RoutineInputs) | RoutineRefusal;
+
+/** An approval from the approval window; `edited` is false when the submission changed nothing. */
+export type EditedApproval =
+  | RoutineRefusal
+  /** The submission changed the proposal, and its approver may not change it. */
+  | { status: 'refused'; reason: 'may_not_change' }
+  | (Extract<RoutineApproval, { status: 'approved' }> & { edited: boolean });
 
 export interface RoutineInputs {
   /** Inputs the routine now receives events from. */
@@ -185,6 +192,18 @@ async function reviewAudience(binding: TriggerBinding): Promise<string> {
   // A channel Slack cannot be asked about is called private, the narrower claim.
   const isPrivate = await fetchChannelIsPrivate(binding.channel_id).catch(() => true);
   return `${label}, a ${isPrivate ? 'private' : 'public'} channel`;
+}
+
+export type TriggerDenial =
+  { outcome: 'withdrawn' | 'not_found' } | { outcome: 'already_live'; status: TriggerStatus };
+
+/** Declines a proposal. Only one that is still pending is withdrawn, so a stale card can't tear down a live trigger. */
+export async function denyPendingTrigger(id: string): Promise<TriggerDenial> {
+  const withdrawal = await withdrawPendingTrigger(id);
+  if (withdrawal.outcome === 'gone') return { outcome: 'not_found' };
+  if (withdrawal.outcome === 'resolved')
+    return { outcome: 'already_live', status: withdrawal.status };
+  return { outcome: 'withdrawn' };
 }
 
 /** What to tell the person whose approval was refused. */

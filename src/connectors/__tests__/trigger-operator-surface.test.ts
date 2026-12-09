@@ -367,6 +367,27 @@ describe('POST /tasks/:id/approve — trigger resolutions report the truth', () 
     expect(res.json.mock.calls[0][0]).not.toHaveProperty('error', expect.stringMatching(/Pause/));
   });
 
+  it('approves a pending proposal with the plain approval, never an edit', async () => {
+    const task = {
+      handleTriggerApproval: vi.fn().mockResolvedValue(pending({ status: 'enabled' })),
+      approveTriggerWithEdit: vi.fn(),
+    };
+    vi.mocked(Task.get).mockResolvedValue(task as unknown as Task);
+    const res = makeRes();
+
+    await captureRoute('/tasks/:id/approve', 'post')(
+      {
+        params: { id: 'task-1' },
+        body: { type: 'trigger', approve: true, ref: TRIGGER_ID },
+      } as unknown as Request,
+      res,
+    );
+
+    expect(task.handleTriggerApproval).toHaveBeenCalledExactlyOnceWith('cli', TRIGGER_ID);
+    expect(task.approveTriggerWithEdit).not.toHaveBeenCalled();
+    expect(res.json).toHaveBeenCalledWith({ ok: true });
+  });
+
   it('answers 409 when an approval enabled nothing', async () => {
     const task = { handleTriggerApproval: vi.fn().mockResolvedValue(null) };
     vi.mocked(Task.get).mockResolvedValue(task as unknown as Task);

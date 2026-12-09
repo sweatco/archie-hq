@@ -1,12 +1,12 @@
 /**
- * The Slack approval buttons for edit mode, max mode, research budget and MCP
- * tool calls. A click is the human gate on a consequential action, so these
- * cases pin which Task resolution each button reaches, whose identity is
- * carried into it, and that a stale tool-call card says nothing ran.
+ * The Slack approval buttons for edit mode, max mode and research budget. A
+ * click is the human gate on a consequential action, so these cases pin which
+ * Task resolution each button reaches and whose identity is carried into it.
  *
  * The handlers are registered inline in `mountSlackApp`, so the app is mounted
- * on a fake Bolt that keeps `app.action` registrations, as
- * `trigger-card-resolution.test.ts` does.
+ * on a fake Bolt that keeps `app.action` registrations. The buttons of a tool
+ * call and of a trigger are registered from their own modules and pinned in
+ * `tool-approval-handlers.test.ts` and `trigger-card-resolution.test.ts`.
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -15,18 +15,26 @@ import type { Application } from 'express';
 type Click = {
   ack: () => Promise<void>;
   action: { value?: string };
-  body: { user?: { id: string }; channel?: { id: string }; message?: { ts: string } };
+  body: {
+    user?: { id: string };
+    channel?: { id: string };
+    message?: { ts: string; thread_ts?: string };
+  };
 };
 
 // events.ts loads Bolt through `createRequire`, which bypasses vitest's module
 // registry, so `module` is mocked and its `createRequire` hands back a fake Bolt.
 const bolt = vi.hoisted(() => {
   const actions = new Map<string, (click: Click) => Promise<unknown>>();
+  const views = new Set<string>();
   class FakeApp {
     constructor(_options: unknown) {}
     event(_name: string, _handler: unknown) {}
     action(name: string | RegExp, handler: (click: Click) => Promise<unknown>) {
       actions.set(String(name), handler);
+    }
+    view(callbackId: string, _handler: unknown) {
+      views.add(callbackId);
     }
   }
   class FakeReceiver {
@@ -34,6 +42,7 @@ const bolt = vi.hoisted(() => {
   }
   return {
     actions,
+    views,
     exports: { App: FakeApp, ExpressReceiver: FakeReceiver, SocketModeReceiver: FakeReceiver },
   };
 });
@@ -57,7 +66,6 @@ vi.mock('../client.js', () => ({
   setSlackDryRun: vi.fn(),
   getUserInfo: vi.fn(),
   isExternalUser: vi.fn(),
-  getSlackClient: vi.fn(),
 }));
 vi.mock('../../../system/trigger-scheduler.js', () => ({
   getChannelMessageTriggers: vi.fn().mockReturnValue([]),
@@ -106,8 +114,6 @@ function makeTask() {
     handleMaxModeDenial: vi.fn().mockResolvedValue(undefined),
     handleResearchBudgetApproval: vi.fn().mockResolvedValue(undefined),
     handleResearchBudgetDenial: vi.fn().mockResolvedValue(undefined),
-    handleToolCallApproval: vi.fn().mockResolvedValue('resolved'),
-    handleToolCallDenial: vi.fn().mockResolvedValue('resolved'),
   };
 }
 
@@ -130,6 +136,7 @@ function cardText(): string {
 beforeEach(async () => {
   vi.clearAllMocks();
   bolt.actions.clear();
+  bolt.views.clear();
   task = makeTask();
   vi.mocked(Task.get).mockResolvedValue(task as never);
   vi.mocked(getUserInfo).mockResolvedValue({
@@ -218,40 +225,21 @@ describe('max mode and research budget buttons', () => {
   });
 });
 
-describe('tool call buttons', () => {
-  const VALUE = `${TASK_ID}|digest-1`;
-
-  it('approves the exact call named by the button digest', async () => {
-    await click('approve_tool_call', VALUE);
-    expect(Task.get).toHaveBeenCalledWith(TASK_ID);
-    expect(task.handleToolCallApproval).toHaveBeenCalledExactlyOnceWith(
-      { id: 'U_CLICKER', name: 'Ada Lovelace' },
-      'digest-1',
+describe('mountSlackApp', () => {
+  it('registers the buttons and windows of a tool call and of a trigger', () => {
+    expect([...bolt.actions.keys()]).toEqual(
+      expect.arrayContaining([
+        'approve_tool_call',
+        'deny_tool_call',
+        'approve_trigger',
+        'deny_trigger',
+        'edit_trigger',
+      ]),
     );
-    expect(cardText()).toBe('✅ *Tool call approved* by <@U_CLICKER>');
+    expect([...bolt.views]).toEqual(
+      expect.arrayContaining(['approve_tool_call', 'approve_trigger', 'edit_trigger']),
+    );
   });
-
-  it('omits an external clicker from the audit finding but still resolves', async () => {
-    vi.mocked(isExternalUser).mockReturnValue(true);
-    await click('approve_tool_call', VALUE);
-    expect(task.handleToolCallApproval).toHaveBeenCalledExactlyOnceWith(undefined, 'digest-1');
-  });
-
-  it('denies the call named by the digest', async () => {
-    await click('deny_tool_call', VALUE);
-    expect(task.handleToolCallDenial).toHaveBeenCalledExactlyOnceWith('digest-1');
-    expect(cardText()).toBe('❌ *Tool call denied* by <@U_CLICKER>');
-  });
-
-  it.each(['approve_tool_call', 'deny_tool_call'])(
-    '%s on a stale card says nothing ran',
-    async (actionId) => {
-      task.handleToolCallApproval.mockResolvedValue('stale');
-      task.handleToolCallDenial.mockResolvedValue('stale');
-      await click(actionId, VALUE);
-      expect(cardText()).toContain('This approval prompt is stale');
-    },
-  );
 });
 
 describe('mountSlackApp configuration', () => {

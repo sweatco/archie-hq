@@ -81,8 +81,14 @@ import { vaultInputSecrets, type InputSecrets } from '../../incoming/secrets.js'
 import { IncomingStore } from '../../incoming/store.js';
 import type { InputActor } from '../../incoming/types.js';
 import { Task } from '../../tasks/task.js';
+import { appendAgentFinding } from '../../tasks/persistence.js';
 import type { Trigger, TriggerCondition } from '../../types/trigger.js';
-import { routineInputRefusal, type RoutineApproval } from '../routine-approval.js';
+import {
+  denyPendingTrigger,
+  routineInputRefusal,
+  type EditedApproval,
+  type RoutineApproval,
+} from '../routine-approval.js';
 import { routineDigest } from '../routine-review.js';
 import {
   getTriggerPath,
@@ -156,7 +162,7 @@ const stored = async (trigger: Trigger) => {
   if (!record) throw new Error(`Trigger ${trigger.id} has no record`);
   return record;
 };
-function refusal(approval: RoutineApproval) {
+function refusal(approval: RoutineApproval | EditedApproval) {
   if (approval.status !== 'refused') throw new Error(`Expected a refusal, got ${approval.status}`);
   return approval;
 }
@@ -501,5 +507,252 @@ describe('what stops an approval', () => {
     expect(inputs()).toEqual([]);
     expect((await stored(trigger)).status).toBe('pending');
     expect(task.metadata.pending_trigger_id).toBe(trigger.id);
+  });
+});
+
+describe('approving with an edit from the card', () => {
+  const SCHEDULE: TriggerCondition = {
+    type: 'schedule',
+    tz: 'UTC',
+    cron: '0 9 * * 1',
+    next_run_at: '2026-11-30T09:00:00.000Z',
+  };
+  const EDIT = { summary: 'Meeting digest', prompt: 'Summarize the meeting in three bullets.' };
+
+  function editTask(triggerId: string) {
+    return {
+      ...fakeTask(triggerId),
+      approveEventRoutine: Task.prototype.approveEventRoutine,
+      handleTriggerApproval: Task.prototype.handleTriggerApproval,
+    };
+  }
+
+  function approveEdited(
+    trigger: Trigger,
+    edit: { summary: string; prompt?: string },
+    card: Trigger = trigger,
+    task = editTask(trigger.id),
+    mayChange = true,
+  ) {
+    return Task.prototype.approveTriggerWithEdit.call(
+      task as unknown as Task,
+      DANA,
+      trigger.id,
+      routineDigest(card),
+      edit,
+      mayChange,
+    );
+  }
+
+  const mayNotChange = (
+    trigger: Trigger,
+    edit: { summary: string; prompt?: string },
+    card = trigger,
+  ) => approveEdited(trigger, edit, card, editTask(trigger.id), false);
+
+  const findings = () => vi.mocked(appendAgentFinding).mock.calls.map((call) => call[2]);
+
+  it('enables an event routine with its new input and the edit, in one write', async () => {
+    const trigger = await proposed([NEW_INPUT]);
+
+    const approval = await approveEdited(trigger, EDIT);
+
+    const [input] = inputs();
+    expect(approval).toMatchObject({ status: 'approved', created: [input?.id] });
+    expect(await stored(trigger)).toMatchObject({
+      status: 'enabled',
+      summary: 'Meeting digest',
+      action: { prompt: 'Summarize the meeting in three bullets.' },
+      conditions: [{ type: 'incoming_event', input_id: input?.id }],
+    });
+    expect(findings()).toContain(
+      `Trigger ${trigger.id} edited by <@U0DANA> before approval ` +
+        '(summary: "Meeting notes" → "Meeting digest"; instructions: edited)',
+    );
+  });
+
+  it('enables a scheduled trigger with the edit', async () => {
+    const trigger = await proposed([SCHEDULE]);
+
+    expect(await approveEdited(trigger, EDIT)).toMatchObject({ status: 'approved', edited: true });
+    expect(await stored(trigger)).toMatchObject({
+      status: 'enabled',
+      summary: 'Meeting digest',
+      action: { prompt: EDIT.prompt },
+    });
+    expect(scheduler.indexTrigger).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the instructions when only the summary was editable', async () => {
+    const trigger = await proposed([SCHEDULE]);
+
+    await approveEdited(trigger, { summary: 'Meeting digest' });
+
+    expect(await stored(trigger)).toMatchObject({
+      summary: 'Meeting digest',
+      action: { prompt: 'Summarize the meeting.' },
+    });
+  });
+
+  it('leaves a proposal without a summary without one when What is left empty', async () => {
+    const trigger = await proposed([SCHEDULE], { summary: undefined });
+
+    await approveEdited(trigger, { summary: '', prompt: EDIT.prompt });
+
+    const record = await stored(trigger);
+    expect(record.status).toBe('enabled');
+    expect(record.summary).toBeUndefined();
+  });
+
+  const UNCHANGED = { summary: 'Meeting notes', prompt: 'Summarize the meeting.' };
+
+  it('is a plain approval when nothing changed', async () => {
+    const trigger = await proposed([SCHEDULE]);
+
+    const approval = await approveEdited(trigger, UNCHANGED);
+
+    expect(approval).toMatchObject({ status: 'approved', edited: false });
+    expect((await stored(trigger)).status).toBe('enabled');
+    expect(findings().some((finding) => finding.includes('edited by'))).toBe(false);
+  });
+
+  it('is the same plain approval from an approver who may not change it', async () => {
+    const trigger = await proposed([SCHEDULE]);
+
+    expect(await mayNotChange(trigger, UNCHANGED)).toMatchObject({
+      status: 'approved',
+      edited: false,
+    });
+    expect((await stored(trigger)).status).toBe('enabled');
+  });
+
+  it('refuses an edit from an approver who may not change it, leaving the proposal pending and unedited', async () => {
+    const trigger = await proposed([SCHEDULE]);
+
+    expect(refusal(await mayNotChange(trigger, EDIT)).reason).toBe('may_not_change');
+    expect(await stored(trigger)).toMatchObject({
+      status: 'pending',
+      summary: 'Meeting notes',
+      action: { prompt: 'Summarize the meeting.' },
+    });
+    expect(scheduler.indexTrigger).not.toHaveBeenCalled();
+  });
+
+  // Out of date comes first: an approver who may not change it is told what is true of the card, whatever they entered.
+  it.each([
+    ['unchanged', UNCHANGED],
+    ['changed', EDIT],
+  ])(
+    'calls a card that no longer shows the proposal out of date for a %s submission from such an approver',
+    async (_case, edit) => {
+      const card = await proposed([SCHEDULE]);
+      await updatePendingTrigger(card.id, (pending) => {
+        pending.action.prompt = 'Archie changed this.';
+      });
+
+      expect(refusal(await mayNotChange(await stored(card), edit, card)).reason).toBe('stale_card');
+    },
+  );
+
+  it('reports a proposal that is no longer pending to such an approver, too', async () => {
+    const trigger = await proposed([SCHEDULE]);
+    await withdrawPendingTrigger(trigger.id);
+
+    expect(await mayNotChange(trigger, EDIT)).toEqual({ status: 'not_pending' });
+  });
+
+  it('refuses an unchanged submission when Archie edits the proposal before the write', async () => {
+    const trigger = await proposed([SCHEDULE]);
+    beforeEnabling.run = async () => {
+      await updatePendingTrigger(trigger.id, (pending) => {
+        pending.action.prompt = 'Archie changed this.';
+      });
+    };
+
+    expect(refusal(await approveEdited(trigger, UNCHANGED)).reason).toBe('stale_card');
+    expect(await stored(trigger)).toMatchObject({
+      status: 'pending',
+      action: { prompt: 'Archie changed this.' },
+    });
+    expect(scheduler.indexTrigger).not.toHaveBeenCalled();
+  });
+
+  it('refuses a card that no longer shows the proposal, leaving it pending and unedited', async () => {
+    const card = await proposed([SCHEDULE]);
+    await updatePendingTrigger(card.id, (pending) => {
+      pending.action.prompt = 'Archie changed this.';
+    });
+
+    expect(refusal(await approveEdited(await stored(card), EDIT, card)).reason).toBe('stale_card');
+    expect(await stored(card)).toMatchObject({
+      status: 'pending',
+      summary: 'Meeting notes',
+      action: { prompt: 'Archie changed this.' },
+    });
+  });
+
+  it('refuses when Archie edits the proposal between the click and the write', async () => {
+    const trigger = await proposed([SCHEDULE]);
+    beforeEnabling.run = async () => {
+      await updatePendingTrigger(trigger.id, (pending) => {
+        pending.action.prompt = 'Archie changed this.';
+      });
+    };
+
+    expect(refusal(await approveEdited(trigger, EDIT)).reason).toBe('stale_card');
+    expect(await stored(trigger)).toMatchObject({
+      status: 'pending',
+      summary: 'Meeting notes',
+      action: { prompt: 'Archie changed this.' },
+    });
+    expect(scheduler.indexTrigger).not.toHaveBeenCalled();
+  });
+
+  it('leaves a proposal that can no longer deliver pending and unedited', async () => {
+    const trigger = await proposed([SCHEDULE]);
+    const task = editTask(trigger.id);
+    task.prepareTriggerDelivery.mockRejectedValue(new Error('delivery blocked'));
+
+    expect(refusal(await approveEdited(trigger, EDIT, trigger, task)).reason).toBe('destination');
+    expect(await stored(trigger)).toMatchObject({
+      status: 'pending',
+      summary: 'Meeting notes',
+      action: { prompt: 'Summarize the meeting.' },
+    });
+  });
+
+  it('reports a proposal that is no longer pending', async () => {
+    const trigger = await proposed([SCHEDULE]);
+    await withdrawPendingTrigger(trigger.id);
+
+    expect(await approveEdited(trigger, EDIT)).toEqual({ status: 'not_pending' });
+  });
+});
+
+describe('declining a proposal', () => {
+  it('withdraws one that is still pending', async () => {
+    const trigger = await proposed([NEW_INPUT]);
+
+    await expect(denyPendingTrigger(trigger.id)).resolves.toEqual({ outcome: 'withdrawn' });
+
+    expect(await loadTrigger(trigger.id)).toBeNull();
+  });
+
+  it.each(['enabled', 'paused'] as const)('leaves a trigger that is %s alone', async (status) => {
+    const trigger = await proposed([NEW_INPUT], { status });
+
+    await expect(denyPendingTrigger(trigger.id)).resolves.toEqual({
+      outcome: 'already_live',
+      status,
+    });
+
+    expect((await stored(trigger)).status).toBe(status);
+  });
+
+  it('finds nothing once the proposal is gone', async () => {
+    const trigger = await proposed([NEW_INPUT]);
+    await withdrawPendingTrigger(trigger.id);
+
+    await expect(denyPendingTrigger(trigger.id)).resolves.toEqual({ outcome: 'not_found' });
   });
 });
