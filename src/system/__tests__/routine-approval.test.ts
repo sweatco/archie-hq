@@ -566,7 +566,7 @@ describe('approving with an edit from the card', () => {
     });
     expect(findings()).toContain(
       `Trigger ${trigger.id} edited by <@U0DANA> before approval ` +
-        '(summary: "Meeting notes" → "Meeting digest"; instructions: changed 17 of 22 characters, now 39)',
+        '(summary: "Meeting notes" → "Meeting digest"; instructions: edited)',
     );
   });
 

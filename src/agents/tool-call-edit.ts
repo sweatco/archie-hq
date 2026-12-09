@@ -57,6 +57,11 @@ export function editableInput(toolInput: unknown): Record<string, unknown> | und
   return toolInput;
 }
 
+/** A text value as a text field holds it: every line break is LF. */
+export function shownText(text: string): string {
+  return text.replace(/\r\n?/g, '\n');
+}
+
 /** What the approver entered for one argument: a checkbox for a boolean, text for every other kind. */
 export type EnteredValue = string | boolean;
 
@@ -73,7 +78,8 @@ type TextEntryField = Extract<EditField, { kind: 'text' | 'number' | 'json' }>;
 function parseText(field: TextEntryField, text: string): ParsedField {
   switch (field.kind) {
     case 'text':
-      return { value: text };
+      // Text entered as it was shown is unchanged, so the stored value is kept byte for byte.
+      return { value: shownText(text) === shownText(field.value) ? field.value : text };
     case 'number': {
       const raw = text.trim();
       const number = Number(raw);
@@ -134,30 +140,11 @@ export function describeEdits(
   for (const field of editFields(original)) {
     const next = edited[field.key];
     if (isDeepStrictEqual(field.value, next)) continue;
-    if (field.kind === 'text' && typeof next === 'string') {
-      const distance = levenshtein(field.value, next);
-      changes.push({
-        key: field.key,
-        change: `changed ${distance} of ${field.value.length} characters, now ${next.length}`,
-      });
-    } else if (field.kind === 'number' || field.kind === 'boolean') {
+    if (field.kind === 'number' || field.kind === 'boolean') {
       changes.push({ key: field.key, change: `${String(field.value)} → ${String(next)}` });
     } else {
       changes.push({ key: field.key, change: 'edited' });
     }
   }
   return changes;
-}
-
-export function levenshtein(a: string, b: string): number {
-  let previous = Array.from({ length: b.length + 1 }, (_, j) => j);
-  for (let i = 1; i <= a.length; i++) {
-    const current = [i];
-    for (let j = 1; j <= b.length; j++) {
-      const substitution = previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1);
-      current[j] = Math.min(current[j - 1] + 1, previous[j] + 1, substitution);
-    }
-    previous = current;
-  }
-  return previous[b.length];
 }

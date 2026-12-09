@@ -9,6 +9,7 @@ import { z } from 'zod';
 import {
   MAX_FIELD_LENGTH,
   editFields,
+  shownText,
   type EditField,
   type EnteredValue,
 } from '../../agents/tool-call-edit.js';
@@ -21,6 +22,7 @@ import {
 import { routineDigest, type NothingApproved } from '../../system/routine-review.js';
 import {
   MAX_EDITABLE_PROMPT,
+  shownSummary,
   type EditOpening,
   type LiveTriggerEdit,
   type TriggerEdit,
@@ -156,7 +158,7 @@ function argumentBlock(field: EditField, index: number): KnownBlock {
           action_id: blockId,
           multiline: true,
           max_length: MAX_FIELD_LENGTH,
-          ...(field.value ? { initial_value: field.value } : {}),
+          ...(field.value ? { initial_value: shownText(field.value) } : {}),
         },
       };
     case 'number':
@@ -325,7 +327,7 @@ export function triggerWindowView(
     digest: routineDigest(trigger),
     ...place,
   };
-  const prompt = trigger.action.prompt;
+  const prompt = shownText(trigger.action.prompt);
   const instructions: KnownBlock =
     prompt.length <= MAX_EDITABLE_PROMPT
       ? {
@@ -347,7 +349,7 @@ export function triggerWindowView(
             text: `Instructions (too long to edit here): ${clip(prompt, 2900)}`,
           },
         };
-  const summary = trigger.summary?.trim();
+  const summary = shownSummary(trigger);
   return {
     type: 'modal',
     callback_id: callbackId,
@@ -364,7 +366,6 @@ export function triggerWindowView(
         element: {
           type: 'plain_text_input',
           action_id: TRIGGER_WHAT_BLOCK,
-          max_length: 150,
           ...(summary ? { initial_value: summary } : {}),
         },
       },

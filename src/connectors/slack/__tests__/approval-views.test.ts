@@ -107,6 +107,15 @@ describe('the tool-call window', () => {
     expect(blocks[2]).not.toHaveProperty('element.initial_value');
   });
 
+  it('starts a text stored with CR line breaks with LF only', () => {
+    const { blocks } = toolCallWindowView(
+      { taskId: 'task-1', digest: 'digest-1' },
+      { heading: 'Send a note', input: { body: 'a\r\nb\rc' }, requestedAt: REQUESTED_AT },
+      PLACE,
+    );
+    expect(blocks[2]).toMatchObject({ element: { initial_value: 'a\nb\nc' } });
+  });
+
   it('remembers the call, its request and the card, and reads them back', () => {
     expect(toolCallWindowOrigin(expectDefined(view.private_metadata))).toEqual({
       task_id: 'task-1',
@@ -244,7 +253,7 @@ describe('the automation window', () => {
         block_id: 'what',
         optional: true,
         label: { text: 'What' },
-        element: { action_id: 'what', initial_value: 'Meeting notes', max_length: 150 },
+        element: { action_id: 'what', initial_value: 'Meeting notes' },
       },
       {
         type: 'input',
@@ -277,6 +286,25 @@ describe('the automation window', () => {
       },
     });
     expect(blocks[1]).not.toHaveProperty('block_id');
+  });
+
+  it('sets no length limit of its own on the summary', () => {
+    const summary = 'x'.repeat(180);
+    const { blocks } = triggerWindowView('edit', makeTrigger({ summary }), PLACE);
+    expect(blocks[0]).toMatchObject({ element: { initial_value: summary } });
+    expect(blocks[0]).not.toHaveProperty('element.max_length');
+  });
+
+  it('starts the summary as one line and the instructions with LF only', () => {
+    const stored = makeTrigger({
+      summary: 'Daily\nsummary',
+      action: { prompt: 'Summarize the day.\r\nKeep it short.' },
+    });
+    const { blocks } = triggerWindowView('edit', stored, PLACE);
+    expect(blocks.slice(0, 2)).toMatchObject([
+      { element: { initial_value: 'Daily summary' } },
+      { element: { initial_value: 'Summarize the day.\nKeep it short.' } },
+    ]);
   });
 
   it('leaves What empty for a trigger without a summary', () => {

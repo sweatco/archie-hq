@@ -110,6 +110,18 @@ describe('parseEditedInput', () => {
     });
   });
 
+  it('keeps a text stored with CR line breaks when it is entered as the field showed it', () => {
+    const input = { body: 'a\r\nb\rc' };
+    expect(parseEditedInput(input, entered({ body: 'a\nb\nc' }))).toEqual({
+      status: 'valid',
+      input,
+    });
+    expect(parseEditedInput(input, entered({ body: 'a\nb\nX' }))).toEqual({
+      status: 'valid',
+      input: { body: 'a\nb\nX' },
+    });
+  });
+
   it('answers errors by argument name', () => {
     const result = parseEditedInput(
       INPUT,
@@ -176,7 +188,7 @@ describe('describeEdits', () => {
     const original = { body: 'Ship it on Monday', count: 3, force: false, tags: ['a'], id: 'x' };
     const edited = { body: 'Ship it on Tuesday', count: 4, force: true, tags: ['b'], id: 'x' };
     expect(describeEdits(original, edited)).toEqual([
-      { key: 'body', change: 'changed 4 of 17 characters, now 18' },
+      { key: 'body', change: 'edited' },
       { key: 'count', change: '3 → 4' },
       { key: 'force', change: 'false → true' },
       { key: 'tags', change: 'edited' },
