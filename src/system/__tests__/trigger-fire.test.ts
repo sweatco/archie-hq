@@ -325,7 +325,7 @@ describe('a message fire ingests its thread', () => {
     expect(createdTasks).toHaveLength(2);
     expect(createdTasks[0]).not.toBe(createdTasks[1]);
     for (const task of createdTasks) {
-      expect(expectDefined(task).metadata.home_channel).toEqual({
+      expect(expectDefined(task).metadata.home_channel).toMatchObject({
         channel_id: CHANNEL,
         channel_name: CHANNEL_NAME,
       });
@@ -435,12 +435,14 @@ describe('the ingestion floor fires only for the shape the fetch filter drops', 
 });
 
 describe('a schedule fire homes its task in the bound channel', () => {
-  it('records the bound channel as the task home', async () => {
+  it('records the bound channel as the task home, for the trigger’s creator', async () => {
     await fireTrigger(makeTrigger(), { kind: 'schedule' }, () => Task.create());
 
     expect(expectDefined(createdTasks[0]).metadata.home_channel).toEqual({
       channel_id: CHANNEL,
       channel_name: CHANNEL_NAME,
+      initiator_user_id: 'U_DEV',
+      thread_title: 'watch the deploy bot',
     });
     expect(expectDefined(createdTasks[0]).metadata.memory_destination).toEqual({
       channel_id: CHANNEL,
@@ -541,6 +543,48 @@ describe('a schedule fire homes its task in the bound channel', () => {
   });
 });
 
+describe('the person a channel schedule fire records for its thread', () => {
+  async function recordedPerson(over: Partial<Trigger>): Promise<string | undefined> {
+    await fireTrigger(makeTrigger(over), { kind: 'schedule' }, () => Task.create());
+    const home = expectDefined(createdTasks[0]).metadata
+      .home_channel as TaskMetadata['home_channel'];
+    return expectDefined(home).initiator_user_id;
+  }
+
+  it('is the approver when the creator is unknown', async () => {
+    expect(await recordedPerson({ created_by: 'unknown', approved_by: 'U_APPROVER' })).toBe(
+      'U_APPROVER',
+    );
+  });
+
+  it('is left out when neither creator nor approver is known', async () => {
+    expect(await recordedPerson({ created_by: 'unknown' })).toBeUndefined();
+  });
+});
+
+describe('the title a schedule fire records for its thread', () => {
+  async function recordedTitle(summary: string): Promise<string | undefined> {
+    await fireTrigger(makeTrigger({ summary }), { kind: 'schedule' }, () => Task.create());
+    const home = expectDefined(createdTasks[0]).metadata
+      .home_channel as TaskMetadata['home_channel'];
+    return expectDefined(home).thread_title;
+  }
+
+  it('keeps only the characters Slack accepts', async () => {
+    expect(await recordedTitle('Daily summary of #bot-test: PRs/issues')).toBe(
+      'Daily summary of bot-test PRs issues',
+    );
+  });
+
+  it('is capped at 200 characters', async () => {
+    expect(await recordedTitle('a'.repeat(300))).toBe('a'.repeat(200));
+  });
+
+  it('is left out when only symbols remain', async () => {
+    expect(await recordedTitle('#@: / *$')).toBeUndefined();
+  });
+});
+
 describe('the daily run cap', () => {
   afterEach(() => vi.unstubAllEnvs());
 
@@ -582,12 +626,14 @@ describe('a schedule fire on a DM-bound trigger homes its task in the DM', () =>
       ],
     });
 
-  it('records the bound DM as the task home', async () => {
+  it('records the bound DM as the task home, for the bound user', async () => {
     await fireTrigger(dmTrigger(), { kind: 'schedule' }, () => Task.create());
 
     expect(expectDefined(createdTasks[0]).metadata.home_channel).toEqual({
       channel_id: DM_CHANNEL,
       channel_name: DM_NAME,
+      initiator_user_id: DM_USER,
+      thread_title: 'watch the deploy bot',
     });
   });
 
@@ -597,7 +643,7 @@ describe('a schedule fire on a DM-bound trigger homes its task in the DM', () =>
     await fireTrigger(dmTrigger(), { kind: 'schedule' }, () => Task.create());
 
     expect(isChannelReachableMock).not.toHaveBeenCalled();
-    expect(expectDefined(createdTasks[0]).metadata.home_channel).toEqual({
+    expect(expectDefined(createdTasks[0]).metadata.home_channel).toMatchObject({
       channel_id: DM_CHANNEL,
       channel_name: DM_NAME,
     });

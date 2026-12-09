@@ -270,6 +270,19 @@ describe('a handoff for a linked routine', () => {
     expect((await loadTrigger(ROUTINE_ID))?.last_fired_at).toEqual(expect.any(String));
   });
 
+  it('records the person and the cleaned title for its thread', async () => {
+    await routine({ summary: 'Notes from #standup: owners/dates' });
+    deliver();
+    await dispatch();
+
+    expect((await onlyTask()).home_channel).toEqual({
+      channel_id: 'C0NOTES',
+      channel_name: 'notes',
+      initiator_user_id: 'U0DANA',
+      thread_title: 'Notes from standup owners dates',
+    });
+  });
+
   it('keeps the event body in its file only', async () => {
     await routine();
     deliver();

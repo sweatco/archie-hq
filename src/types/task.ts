@@ -285,7 +285,14 @@ export interface TaskMetadata {
    *
    * It answers two questions for a task that has no thread yet: where the task opens its own thread (its first user-facing agent message becomes that thread's root), and whose standing context applies before that thread exists.
    */
-  home_channel?: { channel_id: string; channel_name: string };
+  home_channel?: {
+    channel_id: string;
+    channel_name: string;
+    /** The person the routine's thread is for; Slack lists its agent session under them. */
+    initiator_user_id?: string;
+    /** Already cleaned to what Slack accepts in a session title. */
+    thread_title?: string;
+  };
   /** Immutable Slack destination. Live memory authorization is never persisted. */
   memory_destination?: TaskMemoryDestination;
   memory_authors?: Record<string, string>;

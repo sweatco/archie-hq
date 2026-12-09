@@ -65,7 +65,9 @@ describe('the Slack working indicator', () => {
     const task = newTask('D1');
     const status = statusOf(task);
     status.clear();
-    await vi.waitFor(() => expect(setSlackThreadStatus).toHaveBeenLastCalledWith('D1', THREAD, ''));
+    await vi.waitFor(() =>
+      expect(setSlackThreadStatus).toHaveBeenLastCalledWith('D1', THREAD, '', undefined),
+    );
 
     status.setActive();
     status.note('running some checks');
@@ -82,6 +84,41 @@ describe('the Slack working indicator', () => {
     await vi.advanceTimersByTimeAsync(5_000);
     expect(setSlackThreadStatus).not.toHaveBeenCalled();
     status.dispose();
+  });
+
+  describe('agent session details', () => {
+    async function pushedSession(meta: Partial<TaskMetadata>): Promise<unknown> {
+      const task = newTask('D1');
+      Object.assign(task.metadata, meta);
+      task.isActive = true;
+      statusOf(task).note('running some checks');
+      await vi.advanceTimersByTimeAsync(1_000);
+      statusOf(task).dispose();
+      return vi.mocked(setSlackThreadStatus).mock.lastCall?.[3];
+    }
+
+    it('names the person and title on the routine’s thread in its home channel', async () => {
+      const session = await pushedSession({
+        home_channel: {
+          channel_id: 'D1',
+          channel_name: 'DM with Dana',
+          initiator_user_id: 'U0DANA',
+          thread_title: 'Daily summary',
+        },
+      });
+      expect(session).toEqual({ initiatorUserId: 'U0DANA', title: 'Daily summary' });
+    });
+
+    it('are not sent for a task with no home channel', async () => {
+      expect(await pushedSession({})).toBeUndefined();
+    });
+
+    it('are empty for a home channel recorded before they existed', async () => {
+      const session = await pushedSession({
+        home_channel: { channel_id: 'D1', channel_name: 'DM with Dana' },
+      });
+      expect(session).toEqual({});
+    });
   });
 
   describe('DM title', () => {
