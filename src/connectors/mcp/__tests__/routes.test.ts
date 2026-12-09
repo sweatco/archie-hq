@@ -187,17 +187,43 @@ describe('authentication', () => {
     expect(res.status).toBe(500);
     expectNothingStarted();
   });
+});
 
-  it('answers 429 once the per-minute limit is used, before checking the assertion', async () => {
+describe('rate limit', () => {
+  const IDENTITIES: Record<string, { email: string }> = {
+    alice: { email: 'alice@example.com' },
+    bob: { email: 'bob@example.com' },
+  };
+
+  beforeEach(async () => {
+    vi.mocked(verifyAccessAssertion).mockImplementation(async (assertion) => {
+      const identity = IDENTITIES[assertion];
+      if (!identity) throw new Error('signature verification failed');
+      return identity;
+    });
+    await startServer();
+  });
+
+  async function sendLimit(headers: Record<string, string>): Promise<number[]> {
+    const statuses: number[] = [];
     const BATCH = 50;
     for (let sent = 0; sent < MCP_REQUESTS_PER_MINUTE; sent += BATCH) {
       const batch = Array.from({ length: Math.min(BATCH, MCP_REQUESTS_PER_MINUTE - sent) }, () =>
-        postInitialize(),
+        postInitialize(headers),
       );
-      await Promise.all(batch);
+      statuses.push(...(await Promise.all(batch)).map((res) => res.status));
     }
+    return statuses;
+  }
 
-    const res = await postInitialize({ 'Cf-Access-Jwt-Assertion': ASSERTION });
+  function as(assertion: string): Promise<globalThis.Response> {
+    return postInitialize({ 'Cf-Access-Jwt-Assertion': assertion });
+  }
+
+  it('answers 429 to a caller who used the limit while others are still served', async () => {
+    await sendLimit({ 'Cf-Access-Jwt-Assertion': 'alice' });
+
+    const res = await as('alice');
 
     expect(res.status).toBe(429);
     expect(await res.json()).toEqual({
@@ -205,8 +231,15 @@ describe('authentication', () => {
       error: { code: -32000, message: 'Too many requests' },
       id: null,
     });
-    expect(verifyAccessAssertion).not.toHaveBeenCalled();
-    expectNothingStarted();
+    expect((await as('bob')).status).toBe(200);
+  });
+
+  it('refuses requests without a valid assertion with 401 and counts them for no one', async () => {
+    const missing = await sendLimit({});
+    const invalid = await sendLimit({ 'Cf-Access-Jwt-Assertion': 'forged' });
+
+    expect(new Set([...missing, ...invalid])).toEqual(new Set([401]));
+    expect((await as('alice')).status).toBe(200);
   });
 });
 

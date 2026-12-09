@@ -1,6 +1,6 @@
 /** `/mcp`: lets a full workspace member ask Archie from an MCP client. */
 
-import type { Application, Request, Response } from 'express';
+import type { Application, NextFunction, Request, Response } from 'express';
 import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 const express = require('express') as typeof import('express');
@@ -24,7 +24,7 @@ import {
 
 const ACCESS_ASSERTION_HEADER = 'Cf-Access-Jwt-Assertion';
 
-// Counted per connecting address: behind a proxy that is every caller, so sized for the workspace.
+// Counted per verified caller.
 export const MCP_REQUESTS_PER_MINUTE = 300;
 
 // Slack's own limit for one message.
@@ -104,22 +104,54 @@ function sendRpcError(res: Response, status: number, message: string): void {
   res.status(status).json({ jsonrpc: '2.0', error: { code: -32000, message }, id: null });
 }
 
-type Authentication = { caller: Caller } | { refusal: 401 | 403 };
+const REFUSALS = {
+  401: 'Sign in through Cloudflare Access',
+  403: 'Only full members of the workspace can ask Archie',
+} as const;
 
-/** Identity comes only from the verified Access assertion. A Slack failure propagates. */
-async function authenticate(req: Request, config: AccessConfig): Promise<Authentication> {
+type Authentication = { caller: Caller } | { refusal: keyof typeof REFUSALS };
+
+function refuse(res: Response, refusal: keyof typeof REFUSALS): void {
+  sendRpcError(res, refusal, REFUSALS[refusal]);
+}
+
+const verifiedIdentities = new WeakMap<Request, { email: string }>();
+
+function verifiedIdentity(req: Request): { email: string } {
+  const identity = verifiedIdentities.get(req);
+  if (!identity) throw new Error('MCP request has no verified identity');
+  return identity;
+}
+
+/** Identity comes only from the verified Access assertion. */
+async function verifyIdentity(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+  config: AccessConfig,
+): Promise<void> {
   const assertion = req.get(ACCESS_ASSERTION_HEADER);
-  if (!assertion) return { refusal: 401 };
-
-  let email: string;
+  if (!assertion) {
+    refuse(res, 401);
+    return;
+  }
   try {
-    ({ email } = await verifyAccessAssertion(assertion, config));
+    verifiedIdentities.set(req, await verifyAccessAssertion(assertion, config));
   } catch (error) {
     logger.warn('MCP', `Refused an Access assertion: ${String(error)}`);
-    return { refusal: 401 };
+    refuse(res, 401);
+    return;
   }
+  next();
+}
 
-  const caller = await resolveCaller(email);
+function rateLimitKey(identity: { email: string }): string {
+  return `member:${identity.email.trim().toLowerCase()}`;
+}
+
+/** A Slack failure propagates. */
+async function resolveIdentity(identity: { email: string }): Promise<Authentication> {
+  const caller = await resolveCaller(identity.email);
   if (!caller) {
     logger.warn('MCP', 'Refused a caller who is not a full member of the workspace');
     return { refusal: 403 };
@@ -127,19 +159,14 @@ async function authenticate(req: Request, config: AccessConfig): Promise<Authent
   return { caller };
 }
 
-const REFUSALS = {
-  401: 'Sign in through Cloudflare Access',
-  403: 'Only full members of the workspace can ask Archie',
-} as const;
-
-async function handleMcpRequest(req: Request, res: Response, config: AccessConfig): Promise<void> {
-  const authentication = await authenticate(req, config);
-  if ('refusal' in authentication) {
-    sendRpcError(res, authentication.refusal, REFUSALS[authentication.refusal]);
+async function handleMcpRequest(req: Request, res: Response): Promise<void> {
+  const resolution = await resolveIdentity(verifiedIdentity(req));
+  if ('refusal' in resolution) {
+    refuse(res, resolution.refusal);
     return;
   }
 
-  const server = createMcpServer(authentication.caller);
+  const server = createMcpServer(resolution.caller);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   res.on('close', () => {
     server.close().catch((error: unknown) => logger.error('MCP', 'Server close failed', error));
@@ -155,19 +182,24 @@ export function mountMcpRoutes(app: Application): void {
   const limiter = rateLimit({
     windowMs: 60_000,
     limit: MCP_REQUESTS_PER_MINUTE,
+    keyGenerator: (req) => rateLimitKey(verifiedIdentity(req)),
     handler: (_req, res) => sendRpcError(res, 429, 'Too many requests'),
-    // `trust proxy` is off, so the library would log an error on the first proxied request.
-    validate: { xForwardedForHeader: false },
   });
 
-  app.post('/mcp', limiter, express.json({ limit: '1mb' }), async (req: Request, res: Response) => {
-    try {
-      await handleMcpRequest(req, res, config);
-    } catch (error) {
-      logger.error('MCP', 'Request failed', error);
-      if (!res.headersSent) sendRpcError(res, 500, 'Internal error');
-    }
-  });
+  app.post(
+    '/mcp',
+    (req: Request, res: Response, next: NextFunction) => verifyIdentity(req, res, next, config),
+    limiter,
+    express.json({ limit: '1mb' }),
+    async (req: Request, res: Response) => {
+      try {
+        await handleMcpRequest(req, res);
+      } catch (error) {
+        logger.error('MCP', 'Request failed', error);
+        if (!res.headersSent) sendRpcError(res, 500, 'Internal error');
+      }
+    },
+  );
   app.all('/mcp', (_req: Request, res: Response) => {
     res.set('Allow', 'POST');
     sendRpcError(res, 405, 'Method not allowed');
