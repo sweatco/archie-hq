@@ -8,7 +8,7 @@ const express = require('express') as typeof import('express');
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import { z } from 'zod';
 import { logger } from '../../system/logger.js';
 import { readAccessConfig, verifyAccessAssertion, type AccessConfig } from './access-assertion.js';
@@ -24,7 +24,7 @@ import {
 
 const ACCESS_ASSERTION_HEADER = 'Cf-Access-Jwt-Assertion';
 
-// Counted per verified caller.
+// Counted per verified caller; requests that fail verification share their address's count.
 export const MCP_REQUESTS_PER_MINUTE = 300;
 
 // Slack's own limit for one message.
@@ -126,19 +126,20 @@ function verifiedIdentity(req: Request): { email: string } {
 /** Identity comes only from the verified Access assertion. */
 async function verifyIdentity(
   req: Request,
-  res: Response,
-  next: NextFunction,
   config: AccessConfig,
-): Promise<void> {
+): Promise<{ email: string } | undefined> {
   const assertion = req.get(ACCESS_ASSERTION_HEADER);
-  if (!assertion) {
-    refuse(res, 401);
-    return;
-  }
+  if (!assertion) return undefined;
   try {
-    verifiedIdentities.set(req, await verifyAccessAssertion(assertion, config));
+    return await verifyAccessAssertion(assertion, config);
   } catch (error) {
     logger.warn('MCP', `Refused an Access assertion: ${String(error)}`);
+    return undefined;
+  }
+}
+
+function requireIdentity(req: Request, res: Response, next: NextFunction): void {
+  if (!verifiedIdentities.has(req)) {
     refuse(res, 401);
     return;
   }
@@ -182,14 +183,20 @@ export function mountMcpRoutes(app: Application): void {
   const limiter = rateLimit({
     windowMs: 60_000,
     limit: MCP_REQUESTS_PER_MINUTE,
-    keyGenerator: (req) => rateLimitKey(verifiedIdentity(req)),
+    // Code scanning wants the limiter ahead of anything that authenticates, so it verifies here.
+    keyGenerator: async (req) => {
+      const identity = await verifyIdentity(req, config);
+      if (!identity) return ipKeyGenerator(req.ip ?? 'unknown');
+      verifiedIdentities.set(req, identity);
+      return rateLimitKey(identity);
+    },
     handler: (_req, res) => sendRpcError(res, 429, 'Too many requests'),
   });
 
   app.post(
     '/mcp',
-    (req: Request, res: Response, next: NextFunction) => verifyIdentity(req, res, next, config),
     limiter,
+    requireIdentity,
     express.json({ limit: '1mb' }),
     async (req: Request, res: Response) => {
       try {

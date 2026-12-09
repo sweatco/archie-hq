@@ -204,11 +204,14 @@ describe('rate limit', () => {
     await startServer();
   });
 
-  async function sendLimit(headers: Record<string, string>): Promise<number[]> {
+  async function sendLimit(
+    headers: Record<string, string>,
+    count = MCP_REQUESTS_PER_MINUTE,
+  ): Promise<number[]> {
     const statuses: number[] = [];
     const BATCH = 50;
-    for (let sent = 0; sent < MCP_REQUESTS_PER_MINUTE; sent += BATCH) {
-      const batch = Array.from({ length: Math.min(BATCH, MCP_REQUESTS_PER_MINUTE - sent) }, () =>
+    for (let sent = 0; sent < count; sent += BATCH) {
+      const batch = Array.from({ length: Math.min(BATCH, count - sent) }, () =>
         postInitialize(headers),
       );
       statuses.push(...(await Promise.all(batch)).map((res) => res.status));
@@ -234,11 +237,14 @@ describe('rate limit', () => {
     expect((await as('bob')).status).toBe(200);
   });
 
-  it('refuses requests without a valid assertion with 401 and counts them for no one', async () => {
-    const missing = await sendLimit({});
-    const invalid = await sendLimit({ 'Cf-Access-Jwt-Assertion': 'forged' });
+  it('counts requests without a valid assertion per address, apart from every caller', async () => {
+    const half = MCP_REQUESTS_PER_MINUTE / 2;
+    const missing = await sendLimit({}, half);
+    const invalid = await sendLimit({ 'Cf-Access-Jwt-Assertion': 'forged' }, half);
 
     expect(new Set([...missing, ...invalid])).toEqual(new Set([401]));
+    expect((await postInitialize()).status).toBe(429);
+    expect((await as('forged')).status).toBe(429);
     expect((await as('alice')).status).toBe(200);
   });
 });
