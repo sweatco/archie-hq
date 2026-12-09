@@ -44,13 +44,14 @@ import {
   updateMessage,
 } from '../client.js';
 import { logger } from '../../../system/logger.js';
+import type { EditedApproval } from '../../../system/routine-approval.js';
 import { routineDigest } from '../../../system/routine-review.js';
 import { editLiveTrigger, editOpening } from '../../../system/trigger-edit.js';
 import { triggersPanelBlocks } from '../../../system/trigger-panels.js';
 import { announceTriggerChange } from '../../../system/trigger-scheduler.js';
 import { loadTrigger } from '../../../system/trigger-store.js';
 import { findTaskByThread } from '../../../tasks/persistence.js';
-import { Task, type EditedApproval } from '../../../tasks/task.js';
+import { Task } from '../../../tasks/task.js';
 import { expectDefined } from '../../../test-support/assertions.js';
 import type { Trigger } from '../../../types/trigger.js';
 
