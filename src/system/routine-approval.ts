@@ -37,6 +37,13 @@ export type RoutineRefusal =
 export type RoutineApproval =
   ({ status: 'approved'; trigger: Trigger } & RoutineInputs) | RoutineRefusal;
 
+/** An approval from the approval window; `edited` is false when the submission changed nothing. */
+export type EditedApproval =
+  | RoutineRefusal
+  /** The submission changed the proposal, and its approver may not change it. */
+  | { status: 'refused'; reason: 'may_not_change' }
+  | (Extract<RoutineApproval, { status: 'approved' }> & { edited: boolean });
+
 export interface RoutineInputs {
   /** Inputs the routine now receives events from. */
   linked: string[];

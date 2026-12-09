@@ -80,12 +80,13 @@ import { createInput } from '../../incoming/inputs.js';
 import { vaultInputSecrets, type InputSecrets } from '../../incoming/secrets.js';
 import { IncomingStore } from '../../incoming/store.js';
 import type { InputActor } from '../../incoming/types.js';
-import { Task, type EditedApproval } from '../../tasks/task.js';
+import { Task } from '../../tasks/task.js';
 import { appendAgentFinding } from '../../tasks/persistence.js';
 import type { Trigger, TriggerCondition } from '../../types/trigger.js';
 import {
   denyPendingTrigger,
   routineInputRefusal,
+  type EditedApproval,
   type RoutineApproval,
 } from '../routine-approval.js';
 import { routineDigest } from '../routine-review.js';
