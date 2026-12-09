@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /**
  * The handlers of a trigger's windows, as glue: what each reads, which decision it calls with what, and how
- * it shows each outcome. The decisions are stubbed; their rules are pinned where they live.
+ * it shows each outcome. The decisions are stubbed outside one describe; their rules are pinned where they live.
  * The Approve and Deny buttons of a proposal's card are in trigger-card-resolution.test.ts.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ModalView } from '@slack/web-api';
 
 vi.mock('../client.js', () => ({
+  fetchChannelIsPrivate: vi.fn(),
   fetchMessage: vi.fn(),
   getSlackClient: vi.fn(),
   getUserInfo: vi.fn(),
@@ -15,8 +16,6 @@ vi.mock('../client.js', () => ({
   postEphemeral: vi.fn(),
   updateMessage: vi.fn(),
 }));
-const resolvePrivacy = vi.hoisted(() => vi.fn());
-vi.mock('../channel-privacy.js', () => ({ makePrivacyResolver: () => resolvePrivacy }));
 vi.mock('../../../tasks/persistence.js', () => ({ findTaskByThread: vi.fn() }));
 vi.mock('../../../tasks/task.js', () => ({ Task: { get: vi.fn() } }));
 vi.mock('../../../system/trigger-store.js', () => ({ loadTrigger: vi.fn() }));
@@ -36,6 +35,7 @@ vi.mock('../../../system/logger.js', () => ({
 import { registerTriggerApprovalHandlers } from '../trigger-approval-handlers.js';
 import { NOT_CHANGED_TEXT } from '../approval-views.js';
 import {
+  fetchChannelIsPrivate,
   fetchMessage,
   getSlackClient,
   getUserInfo,
@@ -48,6 +48,7 @@ import { routineDigest } from '../../../system/routine-review.js';
 import { editLiveTrigger, editOpening } from '../../../system/trigger-edit.js';
 import { triggersPanelBlocks } from '../../../system/trigger-panels.js';
 import { announceTriggerChange } from '../../../system/trigger-scheduler.js';
+import { loadTrigger } from '../../../system/trigger-store.js';
 import { findTaskByThread } from '../../../tasks/persistence.js';
 import { Task, type EditedApproval } from '../../../tasks/task.js';
 import { expectDefined } from '../../../test-support/assertions.js';
@@ -318,6 +319,7 @@ describe('a running automation', () => {
     channel: 'C_STANDUP',
     ts: PLACE.ts,
   };
+  const resolvePrivacy: unknown = expect.any(Function);
   const FROM_STANDUP = { origin: { kind: 'channel', channelId: 'C_STANDUP' }, resolvePrivacy };
   const FROM_DM = {
     origin: { kind: 'dm', userId: 'U_CLICKER', channelId: 'D_CLICKER' },
@@ -399,6 +401,42 @@ describe('a running automation', () => {
       expect(toldTexts()).toEqual([
         '⚠️ The window could not open, so nothing was changed. Click Edit again.',
       ]);
+    });
+
+    describe('decided for real, over what the handler asks Slack', () => {
+      beforeEach(async () => {
+        const decisions = await vi.importActual<typeof import('../../../system/trigger-edit.js')>(
+          '../../../system/trigger-edit.js',
+        );
+        vi.mocked(editOpening).mockImplementation(decisions.editOpening);
+        vi.mocked(loadTrigger).mockResolvedValue(running);
+        vi.mocked(fetchChannelIsPrivate).mockResolvedValue(false);
+      });
+
+      it('asks nothing in the conversation the automation runs in', async () => {
+        await clickEdit();
+
+        expect(fetchChannelIsPrivate).not.toHaveBeenCalled();
+        expect(openView).toHaveBeenCalledTimes(1);
+      });
+
+      it('opens from another conversation after asking about the one channel it runs in, a public one', async () => {
+        await clickEdit(CARD);
+
+        expect(fetchChannelIsPrivate).toHaveBeenCalledExactlyOnceWith('C_STANDUP');
+        expect(openView).toHaveBeenCalledTimes(1);
+        expect(postEphemeral).not.toHaveBeenCalled();
+      });
+
+      it('does not open from another conversation when that lookup fails, and tells only the clicker', async () => {
+        vi.mocked(fetchChannelIsPrivate).mockRejectedValueOnce(new Error('ratelimited'));
+
+        await clickEdit(CARD);
+
+        expect(fetchChannelIsPrivate).toHaveBeenCalledExactlyOnceWith('C_STANDUP');
+        expect(openView).not.toHaveBeenCalled();
+        expect(toldTexts()).toEqual(["This automation can't be edited from this conversation."]);
+      });
     });
   });
 
