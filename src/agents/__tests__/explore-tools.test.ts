@@ -128,6 +128,7 @@ function makeTask(originChannelId?: string, opts: { muted?: boolean } = {}): Tas
     touch: vi.fn(),
     debouncedSave: vi.fn(),
     save: vi.fn().mockResolvedValue(undefined),
+    slackSessionFor: () => undefined,
     prepareMemoryDelivery: vi.fn(async (channelId: string) => {
       audience ??= channelId;
       if (audience !== channelId)
@@ -391,7 +392,7 @@ describe('mute blocks outbound posts, not just inbound routing', () => {
 
   it("mute_channel ends the thread's working indicator", async () => {
     await getHandler('mute_channel', makeTask('C123'))({});
-    expect(setSlackThreadStatus).toHaveBeenCalledWith('C123', '1.0', '');
+    expect(setSlackThreadStatus).toHaveBeenCalledWith('C123', '1.0', '', undefined);
   });
 
   it('post_to_user still works when the channel is not muted', async () => {

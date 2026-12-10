@@ -111,7 +111,7 @@ import { AGENT_PROMPTS, buildMigrationNotice } from '../agents/prompts.js';
 import { logger } from '../system/logger.js';
 import { emitEvent } from '../system/event-bus.js';
 import { TaskStatusController, isStatusEnabled } from './status.js';
-import { setSlackThreadStatus } from '../connectors/slack/status.js';
+import { setSlackThreadStatus, type SlackSessionDetails } from '../connectors/slack/status.js';
 import { setAssistantThreadTitle } from '../connectors/slack/title.js';
 import { deriveActivityFromEvent } from '../agents/activity.js';
 import {
@@ -379,6 +379,7 @@ export class Task {
     /** Receives the path of the event file and returns the first instruction. */
     brief: (eventPath: string) => string;
     event: Uint8Array;
+    homeSession?: { initiator_user_id?: string; thread_title?: string };
   }): Promise<Task> {
     return activationLock(input.taskId, async () => {
       const existing = await loadMetadata(input.taskId);
@@ -396,6 +397,7 @@ export class Task {
           home_channel: {
             channel_id: input.binding.channel_id,
             channel_name: input.binding.channel_name,
+            ...input.homeSession,
           },
           memory_destination: { channel_id: input.binding.channel_id },
           triggered_by: input.triggerId,
@@ -1600,7 +1602,8 @@ export class Task {
                 ch.type === 'slack' && !ch.muted && ch.channel_id === destination.channel_id,
             )
             .map(async (ch) => {
-              if (await setSlackThreadStatus(ch.channel_id, ch.thread_id, status))
+              const session = this.slackSessionFor(ch.channel_id);
+              if (await setSlackThreadStatus(ch.channel_id, ch.thread_id, status, session))
                 await this.noteSlackSession(ch.channel_id, ch.thread_id);
             }),
         ),
@@ -1608,6 +1611,12 @@ export class Task {
       .catch((error) =>
         logger.warn('task', `Slack status suppressed for ${this.taskId}: ${error}`),
       );
+  }
+
+  slackSessionFor(channelId: string): SlackSessionDetails | undefined {
+    const home = this.metadata.home_channel;
+    if (home?.channel_id !== channelId) return undefined;
+    return { initiatorUserId: home.initiator_user_id, title: home.thread_title };
   }
 
   /**

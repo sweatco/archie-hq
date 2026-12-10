@@ -30,6 +30,7 @@ import {
 import { ensureChannelCanvas } from '../connectors/slack/channel-canvas.js';
 import { ensureChannelPins } from '../connectors/slack/channel-pins.js';
 import { formatConversationLabel } from '../connectors/slack/channel-ids.js';
+import { RENAME_UNSAFE } from '../tasks/title-generator.js';
 
 // ---- Limits / config ----
 
@@ -495,6 +496,7 @@ export async function fireTrigger(
     task.metadata.home_channel = {
       channel_id: trigger.binding.channel_id,
       channel_name: trigger.binding.channel_name,
+      ...homeThreadSession(trigger),
     };
     delivery = homedDelivery(trigger.binding);
   }
@@ -554,6 +556,27 @@ async function boundChannelReachable(
     `⚠️ A trigger you set up was paused — its channel (#${trigger.binding.channel_name}) is gone or archived. Recreate it elsewhere if you still need it.`,
   );
   return false;
+}
+
+const SLACK_SESSION_TITLE_MAX = 200;
+
+function homeThreadSession(trigger: Trigger): {
+  initiator_user_id?: string;
+  thread_title?: string;
+} {
+  const creator = trigger.created_by !== 'unknown' ? trigger.created_by : undefined;
+  const initiator =
+    trigger.binding.type === 'user' ? trigger.binding.user_id : creator || trigger.approved_by;
+  const title = triggerWhat(trigger)
+    .replace(RENAME_UNSAFE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, SLACK_SESSION_TITLE_MAX)
+    .trim();
+  return {
+    ...(initiator && { initiator_user_id: initiator }),
+    ...(title && { thread_title: title }),
+  };
 }
 
 function homedDelivery(binding: TriggerBinding): string {
@@ -643,6 +666,7 @@ export async function fireEvent(routine: Trigger, fire: EventFire): Promise<Fire
     inputId: fire.inputId,
     binding: routine.binding,
     event: fire.event,
+    homeSession: homeThreadSession(routine),
     brief: (eventPath) =>
       AGENT_PROMPTS.triggered(
         `${routine.action.prompt}\n\n${AGENT_PROMPTS.incomingEvent(eventPath)}\n\n${homedDelivery(routine.binding)}`,

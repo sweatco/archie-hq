@@ -989,7 +989,12 @@ function createMuteChannelTool(agent: Agent, task: Task) {
       ch.muted = true;
       task.debouncedSave();
       // A post no longer ends Slack's working state, and a muted thread gets no later clear.
-      await setSlackThreadStatus(ch.channel_id, ch.thread_id, '');
+      await setSlackThreadStatus(
+        ch.channel_id,
+        ch.thread_id,
+        '',
+        task.slackSessionFor(ch.channel_id),
+      );
       await appendAgentFinding(
         task.taskId,
         agentName,
