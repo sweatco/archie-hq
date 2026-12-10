@@ -145,6 +145,7 @@ src/
 │   ├── slack/                   # Bolt app, events, client, canvases, pins, status, title sync
 │   ├── github/                  # App auth, webhooks, PR/merge logic, repo-clone, branch state
 │   ├── api/routes.ts            # REST + SSE for the CLI/admin UI
+│   ├── mcp/                     # `/mcp` for MCP clients: Access sign-in, `ask`, `status`
 │   └── oauth/routes.ts          # OAuth provider redirect endpoints
 ├── agents/
 │   ├── agent.ts                 # Agent class: queue, handle, session, background tasks

@@ -38,7 +38,7 @@ The exception is the `<channel_pinned_messages>` block (see [Channel Pinned Mess
 
 `WebSearch` and `WebFetch` are removed from the session's tool list, so `mcp__research-tools__web_research` is the only inbound web channel.
 
-Slack and GitHub events are authenticated at the receiver layer before they reach any agent:
+Slack and GitHub events and MCP requests are authenticated at the receiver layer before they reach any agent:
 
 - **Slack:** Bolt verifies request signatures via the signing secret. On top of that, the event handler classifies the author with `isExternalUser` and bails out for users on a different `team_id` (Slack Connect) or guests. External-authored content is redacted from thread history before the PM sees it. That question is answered in exactly one place — `shouldRedact` in `src/connectors/slack/message-body.ts`, `shared && isExternalUser(author)` — so every ingestion path applies the same rule. Three render paths are deliberately **unredacted**, each safe by a *different* upstream drop: `exploreBody` (`read_channel_history` / `read_thread` — the agent asked to read that channel), `pinBody` (the two-principal pin gate already dropped anything externally authored or pinned), and `rawMessageBody` (the edit handler bails on an external editor; trigger dispatch drops a foreign-workspace app post before rendering).
 
@@ -46,6 +46,7 @@ Slack and GitHub events are authenticated at the receiver layer before they reac
 
   **The author bail-out is `event.user`-gated, so it never classifies an app post** — an app post carries no `user`. Any path an app post can reach therefore gates on the bot's own team itself, mirroring thread ingestion's rule (drop a bot from a foreign team, keep internal bots): `channel-pins.ts` for pins, `dispatchChannelMessageTriggers` for triggers.
 - **GitHub:** Webhook payloads are HMAC-SHA256 verified against `GITHUB_WEBHOOK_SECRET` before any routing or task lookup.
+- **MCP (`/mcp`):** mounted only when `ARCHIE_MCP_ACCESS_ISSUER` and `ARCHIE_MCP_ACCESS_AUDIENCE` are set, and rate-limited per caller. The Cloudflare Access assertion in `Cf-Access-Jwt-Assertion` is the only source of identity: its signature, `iss`, `aud` and expiry are verified. An `email` must belong to a full member of the home workspace (`isInternalMemoryUser`; a resolved member is reused for 60 seconds), who reaches only tasks in their own DM with Archie. An assertion without `email` is a service token: its client ID (`common_name`) must be registered in `ARCHIE_MCP_SERVICE_CALLERS`, which binds the service to one channel. A service reaches only the tasks it started, cannot change or delete triggers and is never a memory author. A refusal creates no task and posts nothing.
 
 ## Host input and persistence
 

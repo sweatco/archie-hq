@@ -50,7 +50,7 @@ import { messageMatchesTrigger } from '../../system/trigger-match.js';
 import { routineRefusalText, type RoutineInputs } from '../../system/routine-approval.js';
 import { isEventRoutine, parseApprovalReference } from '../../system/routine-review.js';
 import type { Trigger } from '../../types/trigger.js';
-import { generateTaskTitle } from '../../tasks/title-generator.js';
+import { generateTitleAndSync } from '../../tasks/title-generator.js';
 import {
   observeSlack,
   initiativeAction,
@@ -812,32 +812,6 @@ export function registerMergeActionHandlers(boltApp: Pick<AppType, 'action'>): v
       logger.error('Server', 'Error handling merge denial', error);
     }
   });
-}
-
-// ============================================================================
-// Task Title Pipeline
-// ============================================================================
-
-/**
- * Fire-and-forget title generation + Slack sync.
- *
- * Generates a Haiku-authored title for the task and persists it on metadata.
- * For DM-originated tasks, also pushes the title to Slack via
- * `agents.sessions.rename` so the bot's DM list shows a meaningful name.
- *
- * Errors are swallowed by the called helpers — title is best-effort.
- */
-async function generateTitleAndSync(task: Task, thread: SlackThread): Promise<void> {
-  const title = await generateTaskTitle(thread);
-  if (!title) return;
-
-  task.metadata.title = title;
-  task.debouncedSave();
-  logger.system(`Task ${task.taskId} title set: "${title}"`);
-
-  if (thread.channel.id.startsWith('D')) {
-    await task.sendSlackTitle(thread.channel.id, thread.threadId);
-  }
 }
 
 /** Parse a tool-approval button value (`<taskId>|<digest>`). */

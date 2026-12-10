@@ -3486,6 +3486,9 @@ function createGetInputHistoryTool(task: Task) {
 // An event's text is in such a Task's context, and an edit to an approved trigger takes effect without a new approval.
 const EVENT_TASK_TRIGGER_REFUSAL =
   'A task started by an incoming event cannot change or delete triggers; a person can ask for that in another thread.';
+// The same holds for a request from an MCP service: no person wrote what is in the context.
+const SERVICE_TASK_TRIGGER_REFUSAL =
+  'A task started by an MCP service cannot change or delete triggers; a person can ask for that in another thread.';
 
 function createUpdateTriggerTool(task: Task) {
   return tool(
@@ -3520,6 +3523,7 @@ function createUpdateTriggerTool(task: Task) {
     },
     async (args) => {
       if (task.metadata.triggered_start) return ok(EVENT_TASK_TRIGGER_REFUSAL);
+      if (task.metadata.mcp_service) return ok(SERVICE_TASK_TRIGGER_REFUSAL);
       const trigger = await loadTrigger(args.id);
       if (!trigger) return ok(`No trigger ${args.id} found.`);
       const origin = await resolveTriggerOrigin(task);
@@ -3703,6 +3707,7 @@ function createDeleteTriggerTool(task: Task) {
     },
     async (args) => {
       if (task.metadata.triggered_start) return ok(EVENT_TASK_TRIGGER_REFUSAL);
+      if (task.metadata.mcp_service) return ok(SERVICE_TASK_TRIGGER_REFUSAL);
       const trigger = await loadTrigger(args.id);
       if (!trigger) return ok(`No trigger ${args.id} found.`);
       const origin = await resolveTriggerOrigin(task);

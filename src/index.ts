@@ -27,6 +27,7 @@ import { mountSlackApp, type SlackLifecycle } from './connectors/slack/events.js
 import { mountGitHubWebhook } from './connectors/github/events.js';
 import { mountApiRoutes } from './connectors/api/routes.js';
 import { mountOAuthRoutes } from './connectors/oauth/routes.js';
+import { mountMcpRoutes } from './connectors/mcp/routes.js';
 import { mountIncomingEvents, validateIncomingEventsConfig } from './incoming/runtime.js';
 import { routineConsumer } from './system/routine-consumer.js';
 import { getIsShuttingDown, setShuttingDown } from './system/shutdown.js';
@@ -174,6 +175,9 @@ async function main(): Promise<void> {
 
     // Mount OAuth callback route (provider redirects land here)
     mountOAuthRoutes(app);
+
+    // Mount the MCP endpoint (if Cloudflare Access is configured)
+    mountMcpRoutes(app);
 
     // Mount GitHub webhook (if configured)
     if (config.githubWebhookSecret) {

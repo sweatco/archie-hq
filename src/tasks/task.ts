@@ -120,7 +120,7 @@ import {
   scopeForSlackChannel,
 } from './memory-scope.js';
 import { approvedReplyConversation } from './destination.js';
-import { isMemoryReady } from '../memory/paths.js';
+import { isMemoryHumanUserId, isMemoryReady } from '../memory/paths.js';
 
 // ---- Global state ----
 
@@ -180,6 +180,17 @@ const homeThreadLock = createKeyedLock();
  */
 export function shouldClearCompletionIntent(active: boolean, wasActive: boolean): boolean {
   return active && !wasActive;
+}
+
+/** Shaped like an app post, with an ID no Slack user can have, so nothing treats a service as a human. */
+export function serviceRequestAuthor(service: { clientId: string; name: string }): SlackAuthor {
+  return {
+    id: `mcp:${service.clientId}`,
+    username: service.name,
+    realName: `${service.name} (automated MCP caller)`,
+    isBot: true,
+    isAppUser: true,
+  };
 }
 
 export class Task {
@@ -815,6 +826,65 @@ export class Task {
     existing.last_processed_ts = thread.currentMessageTs;
     this.debouncedSave();
     return { linkedNewThread: false, entries };
+  }
+
+  /**
+   * Link a DM thread whose root Archie posted for a verified member, and log their request.
+   * The request stays out of `memory_message_authors`: it is not the member's own Slack
+   * message, so it cannot be the source of a profile write.
+   */
+  async linkRelayedRequest(
+    channel: { id: string; name: string },
+    rootTs: string,
+    member: { id: string; displayName: string },
+    request: string,
+  ): Promise<string[]> {
+    if (!channel.id.startsWith('D') || !/^\d+\.\d+$/.test(rootTs))
+      throw new Error('A relayed request requires a DM thread');
+    this.setMemoryDestination(channel.id);
+    if (isMemoryReady() && isMemoryHumanUserId(member.id)) {
+      const memoryScope = scopeForSlackChannel(
+        await classifySlackMemoryScope(channel.id),
+        channel.id,
+      );
+      if (isAuthorizedMemoryScope(this.metadata.memory_destination, memoryScope)) {
+        this.metadata.memory_authors ??= {};
+        this.metadata.memory_authors[member.id] = member.displayName;
+      }
+    }
+    const author: SlackAuthor = {
+      id: member.id,
+      username: member.displayName,
+      realName: member.displayName,
+    };
+    return [await this.linkRequestRoot(channel, rootTs, author, request)];
+  }
+
+  /** Link a channel thread whose root Archie posted for an MCP service; a service is never a memory author. */
+  async linkServiceRequest(
+    channel: { id: string; name: string },
+    rootTs: string,
+    service: { clientId: string; name: string },
+    request: string,
+  ): Promise<string[]> {
+    if (!/^[CG]/.test(channel.id) || !/^\d+\.\d+$/.test(rootTs))
+      throw new Error('A service request requires a channel thread');
+    this.setMemoryDestination(channel.id);
+    this.metadata.mcp_service = { client_id: service.clientId, name: service.name };
+    return [await this.linkRequestRoot(channel, rootTs, serviceRequestAuthor(service), request)];
+  }
+
+  private async linkRequestRoot(
+    channel: { id: string; name: string },
+    rootTs: string,
+    author: SlackAuthor,
+    request: string,
+  ): Promise<string> {
+    // The root is Archie's own post and becomes the watermark; flushing lets a quick Slack reply
+    // find this task on disk instead of starting another, without the root a second time.
+    this.linkSlackThread(channel.id, rootTs, channel.name);
+    await this.save(true);
+    return appendSlackMessage(this.taskId, channel, rootTs, author, request, { ts: rootTs });
   }
 
   /**
@@ -1663,9 +1733,8 @@ export class Task {
    * Link an existing Slack thread to this task and promote it to the default
    * channel. Posts nothing — this is how a task takes ownership of a thread it is
    * about to speak in, so every human reply to that thread routes back here. Its
-   * only caller is `openHomeThread`, which links the thread it just rooted in the
-   * task's home channel. Idempotent; mirrors the channel-registration shape used
-   * by `append`. Returns the channel key.
+   * callers link a thread whose root Archie just posted. Idempotent; mirrors the
+   * channel-registration shape used by `append`. Returns the channel key.
    */
   linkSlackThread(channelId: string, threadTs: string, channelName: string): string {
     const key = `slack:${channelId}:${threadTs}`;

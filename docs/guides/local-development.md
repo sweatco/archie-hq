@@ -127,6 +127,20 @@ curl -X POST http://localhost:3000/api/tasks/<task-id>/message \
 curl http://localhost:3000/api/tasks
 ```
 
+### MCP endpoint
+
+To try `POST /mcp` without Cloudflare, run the test issuer, which stands in for Access ([security](../architecture/security.md#trust-boundary) says how the endpoint authenticates):
+
+```bash
+npx tsx tools/e2e/access-issuer.ts --port 8788
+# .env: ARCHIE_MCP_ACCESS_ISSUER=http://127.0.0.1:8788  ARCHIE_MCP_ACCESS_AUDIENCE=archie-local
+curl -s 'http://127.0.0.1:8788/mint?email=<your-slack-email>&aud=archie-local'
+# or as a service registered in ARCHIE_MCP_SERVICE_CALLERS
+curl -s 'http://127.0.0.1:8788/mint?common_name=<client-id>&aud=archie-local'
+```
+
+Send the assertion in the `Cf-Access-Jwt-Assertion` header, for example `claude mcp add --transport http archie http://localhost:3000/mcp --header "Cf-Access-Jwt-Assertion: <assertion>"`.
+
 ## Working Directory
 
 All runtime state lives under `ARCHIE_WORKDIR` (default: `./workdir`).
@@ -178,6 +192,11 @@ ANTHROPIC_API_KEY=sk-ant-...           # Claude API key
 # ARCHIE_SECRETS_KEY=                  # base64(32 bytes); see .env.example
 # ARCHIE_PUBLIC_URL=                   # public HTTPS URL of this daemon
 # ARCHIE_SECRETS_DIR=                  # override secrets dir (default: /app/secrets in Docker, ./secrets locally)
+
+# Optional - MCP endpoint (mounted only when both are set)
+# ARCHIE_MCP_ACCESS_ISSUER=            # Cloudflare Access team domain, https://<team>.cloudflareaccess.com
+# ARCHIE_MCP_ACCESS_AUDIENCE=          # the Access application's audience tag
+# ARCHIE_MCP_SERVICE_CALLERS=          # JSON by service token client ID: {"<id>": {"name": "data-agent", "channel": "C0123ABCD"}}
 
 # Optional - Paths
 # ARCHIE_WORKDIR=./workdir             # Default: ./workdir

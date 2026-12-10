@@ -10,6 +10,7 @@
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { z, toJSONSchema } from 'zod';
 import type { SlackThread } from '../types/index.js';
+import type { Task } from './task.js';
 import {
   messageBody,
   shouldRedact,
@@ -148,5 +149,19 @@ Respond with JSON only.`;
   } catch (err) {
     logger.warn('title-generator', `unexpected failure: ${err}`);
     return null;
+  }
+}
+
+/** Best-effort: sets the task's title and, for a DM, the Slack session name. */
+export async function generateTitleAndSync(task: Task, thread: SlackThread): Promise<void> {
+  const title = await generateTaskTitle(thread);
+  if (!title) return;
+
+  task.metadata.title = title;
+  task.debouncedSave();
+  logger.system(`Task ${task.taskId} title set: "${title}"`);
+
+  if (thread.channel.id.startsWith('D')) {
+    await task.sendSlackTitle(thread.channel.id, thread.threadId);
   }
 }

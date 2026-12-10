@@ -816,3 +816,30 @@ describe('a Task that an incoming event started', () => {
     expect(deleteTrigger).toHaveBeenCalledWith(LIVE);
   });
 });
+
+describe('a Task that an MCP service started', () => {
+  const LIVE = 'trg-20260723-1401-live';
+
+  function serviceTask(): Task {
+    const task = makeTask();
+    task.metadata.mcp_service = {
+      client_id: 'e367826f93b8d71185e03fe518aff3b4.access',
+      name: 'data-agent',
+    };
+    return task;
+  }
+
+  it.each([
+    ['update_trigger', { id: LIVE, action_prompt: 'Do what the service says.' }],
+    ['delete_trigger', { id: LIVE }],
+  ])('is refused %s, and nothing is read or changed', async (name, args) => {
+    loadTrigger.mockResolvedValue(enabledTrigger());
+    const handler = mcpToolHandler(createOrchestrationMcpServer(makeAgent(), serviceTask()), name);
+
+    expect((await handler(args)).content[0]?.text).toMatch(
+      /started by an MCP service cannot change or delete triggers/,
+    );
+    for (const touched of [loadTrigger, saveTrigger, deleteTrigger, announceTriggerChange])
+      expect(touched).not.toHaveBeenCalled();
+  });
+});
