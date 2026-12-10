@@ -766,7 +766,7 @@ it('requires a new card approval after fresh work evidence changes a pending sug
   expect(store.proposalCurrent(expectDefined(store.proposal(next)), NOW)).toBe(true);
 });
 
-it('revalidates and requeues a never-sent cancelled card after transient access recovery', async () => {
+it('revalidates and requeues a never-sent cancelled card after access recovery', async () => {
   await handoff.present(NOW);
   const first = store.deliveries('pending')[0];
   const service = new InitiativeService(
@@ -777,7 +777,11 @@ it('revalidates and requeues a never-sent cancelled card after transient access 
     () => NOW,
   );
   try {
-    vi.mocked(slack.inspect).mockRejectedValueOnce(new Error('temporary metadata outage'));
+    vi.mocked(slack.inspect).mockRejectedValueOnce(
+      Object.assign(new Error('An API error occurred: not_in_channel'), {
+        data: { ok: false, error: 'not_in_channel' },
+      }),
+    );
     await service.deliver(NOW);
     expect(store.delivery(first.id)?.state).toBe('cancelled');
     store.channel('C1', true, false);

@@ -309,7 +309,10 @@ export class InitiativeService {
       },
       authorize: async () => {
         for (const channel of new Set(threads.map((t) => t.channel))) {
-          if (!(await this.access.check(channel))) return false;
+          const access = await this.access.evaluate(channel);
+          if (access === 'unavailable')
+            throw new AdmissionDeferred(`Access unavailable for ${channel}`);
+          if (access === 'denied') return false;
         }
         return this.store.current(snapshots);
       },
@@ -774,7 +777,8 @@ export class InitiativeService {
           continue;
         }
       }
-      let eligible = true;
+      let cancel = false;
+      let hold = false;
       for (const id of delivery.matters) {
         const matter = this.store.matter(id);
         if (
@@ -789,17 +793,20 @@ export class InitiativeService {
               now,
               { delivery: delivery.id },
             );
-          eligible = false;
+          cancel = true;
           break;
         }
         const snapshot = await this.collection.refresh(matter, now);
-        if (
-          !snapshot ||
-          !this.store.matter(id)?.valid ||
-          (delivery.channel.startsWith('D') &&
-            !(await this.access.check(matter.channel, delivery.recipient ?? undefined)))
-        ) {
-          eligible = false;
+        if (!snapshot || !this.store.matter(id)?.valid) {
+          cancel = true;
+          break;
+        }
+        const access = delivery.channel.startsWith('D')
+          ? await this.access.evaluate(matter.channel, delivery.recipient ?? undefined)
+          : 'allowed';
+        if (access !== 'allowed') {
+          if (access === 'unavailable') hold = true;
+          else cancel = true;
           break;
         }
       }
@@ -814,19 +821,27 @@ export class InitiativeService {
             now,
             undefined,
             2,
-          )) ||
-          (delivery.channel.startsWith('D')
-            ? !(await this.access.check(String(source.channel), delivery.recipient ?? undefined))
-            : source.channel !== delivery.channel)
+          ))
         ) {
-          eligible = false;
+          cancel = true;
+          break;
+        }
+        const access = delivery.channel.startsWith('D')
+          ? await this.access.evaluate(String(source.channel), delivery.recipient ?? undefined)
+          : source.channel === delivery.channel
+            ? 'allowed'
+            : 'denied';
+        if (access !== 'allowed') {
+          if (access === 'unavailable') hold = true;
+          else cancel = true;
           break;
         }
       }
-      if (!eligible) {
+      if (cancel) {
         this.store.attention.cancelDelivery(delivery.id);
         continue;
       }
+      if (hold) continue;
       if (
         delivery.channel.startsWith('D') &&
         (!delivery.recipient || !(await this.slack.verifyDm(delivery.channel, delivery.recipient)))

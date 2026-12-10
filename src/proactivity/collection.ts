@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import type { InitiativeStore } from './store.js';
 import type { ObservationSlack, SlackPage } from './slack.js';
 import { SourceAccess } from './access.js';
+import { AdmissionDeferred } from './model.js';
 import type { SourceMessage, Matter, ThreadSnapshot } from './types.js';
 
 const HOUR = 3_600_000;
@@ -193,7 +194,9 @@ export class SourceCollector {
     } catch (error) {
       failure = error;
     }
-    if (!(await this.access.check(channel))) return null;
+    const access = await this.access.evaluate(channel);
+    if (access === 'denied') return null;
+    if (access === 'unavailable') throw new AdmissionDeferred(`Access unavailable for ${channel}`);
     if (!page) throw failure;
     return page;
   }
