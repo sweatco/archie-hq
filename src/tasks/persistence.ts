@@ -29,6 +29,7 @@ import type {
   SlackFile,
   SlackAuthor,
 } from '../types/index.js';
+import type { RunnerCardState } from '../types/task.js';
 import type { SystemEvent } from '../system/event-bus.js';
 import { activeTasks } from './active-tasks.js';
 import { SESSIONS_DIR } from '../system/workdir.js';
@@ -60,6 +61,37 @@ export function reconcilePersistedMemoryMetadata(
     ...(persisted.memory_message_authors ?? {}),
     ...(pending.memory_message_authors ?? {}),
   };
+}
+
+/** Orchard run cards kept per task, newest last. */
+export const RUNNER_CARD_LIMIT = 10;
+
+/**
+ * Orchard run cards from `base` updated by `newer`, newest last and bounded. A card once final stays final, and a
+ * Slack ref once known is kept, so no writer can make a card post again.
+ */
+export function mergeRunnerCards(
+  base: Record<string, RunnerCardState> | undefined,
+  newer: Record<string, RunnerCardState> | undefined,
+): Record<string, RunnerCardState> | undefined {
+  if (!newer || !Object.keys(newer).length) return base;
+  const cards = { ...(base ?? {}) };
+  for (const [leaseId, card] of Object.entries(newer)) {
+    const known = cards[leaseId];
+    delete cards[leaseId];
+    const slack = card.slack ?? known?.slack;
+    cards[leaseId] = { final: card.final || !!known?.final, ...(slack ? { slack } : {}) };
+  }
+  return Object.fromEntries(Object.entries(cards).slice(-RUNNER_CARD_LIMIT));
+}
+
+/** Keep run cards another `Task` instance recorded on disk; the pending copy wins where both know a card. */
+export function reconcilePersistedRunnerCards(
+  persisted: TaskMetadata,
+  pending: TaskMetadata,
+): void {
+  const cards = mergeRunnerCards(persisted.runner_cards, pending.runner_cards);
+  if (cards) pending.runner_cards = cards;
 }
 
 /**
@@ -290,35 +322,67 @@ export async function loadMetadata(taskId: string): Promise<TaskMetadata | null>
   }
 }
 
-export async function persistTaskMetadata(taskId: string, metadata: TaskMetadata): Promise<void> {
+function metadataFilePath(taskId: string): string {
   if (!isSafeTaskId(taskId)) {
     throw new Error(`invalid task ID: ${taskId}`);
   }
-  await metadataLock(taskId, async () => {
-    const root = resolve(SESSIONS_DIR);
-    const path = resolve(getMetadataPath(taskId));
-    const rel = relative(root, path);
-    if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
-      throw new Error(`task metadata path escapes sessions directory: ${taskId}`);
-    }
-    let persisted: TaskMetadata | undefined;
-    try {
-      persisted = JSON.parse(await readFile(path, 'utf-8')) as TaskMetadata;
-    } catch (error) {
+  const root = resolve(SESSIONS_DIR);
+  const path = resolve(getMetadataPath(taskId));
+  const rel = relative(root, path);
+  if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
+    throw new Error(`task metadata path escapes sessions directory: ${taskId}`);
+  }
+  return path;
+}
+
+async function readPersistedMetadata(path: string): Promise<TaskMetadata | undefined> {
+  try {
+    return JSON.parse(await readFile(path, 'utf-8')) as TaskMetadata;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return undefined;
+  }
+}
+
+async function writeMetadataFile(path: string, metadata: TaskMetadata): Promise<void> {
+  const tempPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tempPath, JSON.stringify(metadata, null, 2));
+    await rename(tempPath, path);
+  } finally {
+    await unlink(tempPath).catch((error) => {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
+    });
+  }
+}
 
-    if (persisted) reconcilePersistedMemoryMetadata(persisted, metadata);
-
-    const tempPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
-    try {
-      await writeFile(tempPath, JSON.stringify(metadata, null, 2));
-      await rename(tempPath, path);
-    } finally {
-      await unlink(tempPath).catch((error) => {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      });
+export async function persistTaskMetadata(taskId: string, metadata: TaskMetadata): Promise<void> {
+  const path = metadataFilePath(taskId);
+  await metadataLock(taskId, async () => {
+    const persisted = await readPersistedMetadata(path);
+    if (persisted) {
+      reconcilePersistedMemoryMetadata(persisted, metadata);
+      reconcilePersistedRunnerCards(persisted, metadata);
     }
+    await writeMetadataFile(path, metadata);
+  });
+}
+
+/**
+ * Record one Orchard run card on disk and change nothing else: for a `Task` instance that has stopped, whose copy of
+ * the metadata may already be older than the file. A task with no metadata on disk is left alone.
+ */
+export async function persistRunnerCard(
+  taskId: string,
+  leaseId: string,
+  card: RunnerCardState,
+): Promise<void> {
+  const path = metadataFilePath(taskId);
+  await metadataLock(taskId, async () => {
+    const persisted = await readPersistedMetadata(path);
+    if (!persisted) return;
+    persisted.runner_cards = mergeRunnerCards(persisted.runner_cards, { [leaseId]: card });
+    await writeMetadataFile(path, persisted);
   });
 }
 

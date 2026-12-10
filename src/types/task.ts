@@ -2,6 +2,8 @@
  * Task-related type definitions
  */
 
+import type { SlackMessageRef } from './trigger.js';
+
 export type TaskStatus = 'preparing' | 'in_progress' | 'stopped' | 'completed';
 
 export type TaskMemoryScope =
@@ -177,6 +179,14 @@ export interface PrCardState {
   slack?: { ts: string; channel_id: string; thread_id: string };
 }
 
+/**
+ * A live Orchard run card, keyed by runner lease in `TaskMetadata.runner_cards`. `slack` is the posted message (absent for a task with no Slack thread); `final` is set once the card shows how the run ended, after which it is never edited again.
+ */
+export interface RunnerCardState {
+  final: boolean;
+  slack?: SlackMessageRef;
+}
+
 /** Per-branch state — tracks PR lifecycle and stash */
 export interface BranchState {
   base_branch?: string; // PR target branch (e.g. 'main', 'master')
@@ -325,6 +335,8 @@ export interface TaskMetadata {
    * Once per task means once per task, restarts included.
    */
   briefed_channels?: string[];
+  /** Live Orchard run cards by runner lease id, oldest first, bounded (see `Task.recordRunnerCard`). */
+  runner_cards?: Record<string, RunnerCardState>;
   status: TaskStatus;
   /**
    * Which engine generation last wrote this metadata. `2` is the flat single-PM runtime; absent means the folder was written by the pre-flattening multi-agent engine. Stamped on first load by `stampRuntimeVersion` (`src/tasks/task.ts`), set directly by `Task.create`.
