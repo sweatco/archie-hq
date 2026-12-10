@@ -76,6 +76,12 @@ function createMcpServer(caller: Caller): McpServer {
           .describe('The request, as you would write it to Archie in Slack'),
       },
       outputSchema: askResultShape,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
     },
     async ({ message }) => {
       let taskId: string;
@@ -95,6 +101,7 @@ function createMcpServer(caller: Caller): McpServer {
       description: `Read where a task started with \`ask\` stands now, without waiting.\n\n${REPLY_STATES}`,
       inputSchema: { task_id: z.string().describe('The `task_id` that `ask` returned') },
       outputSchema: askResultShape,
+      annotations: { readOnlyHint: true, openWorldHint: false },
     },
     async ({ task_id }) => {
       // An unknown task and someone else's task get the same answer, so IDs cannot be probed.

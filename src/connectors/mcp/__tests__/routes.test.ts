@@ -421,6 +421,34 @@ describe('service callers', () => {
     }
   });
 
+  it('declares the same tool annotations to a member and to a service', async () => {
+    registerService();
+    await startServer();
+
+    async function listAnnotations(): Promise<Record<string, unknown>> {
+      const client = await connectClient();
+      try {
+        const { tools } = await client.listTools();
+        return Object.fromEntries(tools.map((tool) => [tool.name, tool.annotations]));
+      } finally {
+        await client.close();
+      }
+    }
+
+    const expected = {
+      ask: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+      status: { readOnlyHint: true, openWorldHint: false },
+    };
+    expect(await listAnnotations()).toEqual(expected);
+    assertService(SERVICE.clientId);
+    expect(await listAnnotations()).toEqual(expected);
+  });
+
   it('keeps members working when the registry is malformed', async () => {
     vi.stubEnv('ARCHIE_MCP_SERVICE_CALLERS', '{not json');
     await startServer();
