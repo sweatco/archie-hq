@@ -4,6 +4,10 @@
 
 <!-- This file is generated automatically — do NOT edit it by hand. The `.github/workflows/daily-changelog.yml` workflow summarizes each day's merged PRs into a dated entry and commits it to `main` on its own. To shape how a change reads here, write a clear PR description — that is the source the automation reads. Quiet days with nothing merged are intentionally skipped (no entry), so gaps between dates are expected. Hand edits drift from the automation and may be overwritten; the only reason to touch this file directly is to repair a mistake the automation made. -->
 
+## 2026-12-09
+
+- **Clicking Settings while a Slack rate limit pauses another call no longer fails** — the window used to error out with `expired_trigger_id` because Slack only gives a click three seconds, and it was waiting behind the paused shared client. _Technical: the Settings window now opens through its own fail-fast client with a 3-second timeout; a new `createFailFastSlackClient(timeoutMs)` helper replaces three separately-built clients for notices/reactions, correlated messages and proactivity, with timeouts unchanged; a rate limit on one method still pauses the other calls on the shared client, left for #498. Verified via `npm run check` and a real-client test; not run live. PR #505.
+
 ## 2026-12-08
 
 - **Proactive Slack monitoring no longer hammers Slack's API on every message in a busy thread, which had been exhausting the rate limit and risking missed replies.** A reply in a thread of N messages used to cost about N + 7 lookups of the thread's channel info; a message in a known thread now costs none, since intake trusts the event's own channel type and Slack's archive/private-conversion notices instead of re-reading the thread each time. _Technical: a thread is now read only when its parent is unknown, before investigation, before delivery, and at task start; message normalization looks up only the channels a message actually mentions; trade-off is that a lost event is repaired at the next thread read rather than immediately. Verified via `npm run check`; implements one criterion of #498, still needs a working day in production. PR #504._
