@@ -7,6 +7,7 @@ import type { CliSystemEvent as SystemEvent } from '../api-contract.js';
 import { MessageInput } from './MessageInput.js';
 import type { PrCardData } from '../../types/task.js';
 import { prCardSubtitle, CLI_PR_CARD_EMOJI } from '../../system/pr-card-format.js';
+import { formatRunnerCard, runnerCardDataSchema } from '../../system/runner-status.js';
 
 /**
  * Render a PR card from a `pr_card` event's data. Two lines: a colored title row
@@ -33,6 +34,25 @@ function renderPrCard(d: Record<string, unknown>): React.ReactNode {
       {title}
       {'\n'}
       <Text dimColor>{subtitle}</Text>
+    </Text>
+  );
+}
+
+/**
+ * Render an Orchard run card from a `runner_card` event's data: the same headline, stage rows and details line Slack shows. Malformed data renders nothing.
+ */
+function renderRunnerCard(d: Record<string, unknown>): React.ReactNode {
+  const parsed = runnerCardDataSchema.safeParse(d);
+  if (!parsed.success) return null;
+  const card = parsed.data;
+  const text = formatRunnerCard(card);
+  const color = { live: 'yellow', succeeded: 'green', failed: 'red', stopped: 'gray' }[text.tone];
+  return (
+    <Text>
+      <Text color={color}>{text.headline}</Text>
+      {text.rows.map((row) => `\n  ${row}`).join('')}
+      {'\n'}
+      <Text dimColor>{text.details}</Text>
     </Text>
   );
 }
@@ -158,6 +178,19 @@ export function TaskDetail({ taskId, onBack, liveEvents, onConnect }: TaskDetail
     }
   });
 
+  // Run cards fold the same way, one per runner lease.
+  const runnerCardAnchor = new Map<string, number>();
+  const runnerCardLatest = new Map<string, Record<string, unknown>>();
+  events.forEach((e, idx) => {
+    if (e.type !== 'runner_card') return;
+    const cardId = e.data.cardId as string | undefined;
+    if (!cardId) return;
+    runnerCardLatest.set(cardId, e.data);
+    if (e.data.action === 'post' || !runnerCardAnchor.has(cardId)) {
+      runnerCardAnchor.set(cardId, idx);
+    }
+  });
+
   events.forEach((event, idx) => {
     switch (event.type) {
       case 'message':
@@ -189,6 +222,13 @@ export function TaskDetail({ taskId, onBack, liveEvents, onConnect }: TaskDetail
         const cardId = event.data.cardId as string | undefined;
         if (!cardId || prCardAnchor.get(cardId) !== idx) break; // render once, at the anchor
         logLines.push({ node: renderPrCard(prCardLatest.get(cardId) ?? event.data) });
+        break;
+      }
+      case 'runner_card': {
+        const cardId = event.data.cardId as string | undefined;
+        if (!cardId || runnerCardAnchor.get(cardId) !== idx) break;
+        const node = renderRunnerCard(runnerCardLatest.get(cardId) ?? event.data);
+        if (node) logLines.push({ node });
         break;
       }
       case 'agent:log':

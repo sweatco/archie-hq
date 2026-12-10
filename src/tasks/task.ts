@@ -13,6 +13,7 @@ import type {
   TaskMetadata,
   BranchState,
   FindingType,
+  RunnerCardState,
 } from '../types/task.js';
 import { CLI_CHANNEL_KEY } from '../types/task.js';
 import type { AgentDef } from '../types/agent.js';
@@ -76,9 +77,12 @@ import {
   getKnowledgeLogPath,
   getTaskClonePath,
   getTaskPath,
+  mergeRunnerCards,
+  persistRunnerCard,
   persistTaskMetadata,
   taskExistsOnDisk,
   reconcilePersistedMemoryMetadata,
+  reconcilePersistedRunnerCards,
 } from './persistence.js';
 import { getIsShuttingDown } from '../system/shutdown.js';
 import { scheduleIdleCheck } from './recovery.js';
@@ -111,6 +115,12 @@ import { AGENT_PROMPTS, buildMigrationNotice } from '../agents/prompts.js';
 import { logger } from '../system/logger.js';
 import { emitEvent } from '../system/event-bus.js';
 import { TaskStatusController, isStatusEnabled } from './status.js';
+import { watchRunnerCards, windDownRunnerCards, type RunnerCardHost } from './runner-cards.js';
+import type { RunnerCardData } from '../system/runner-status.js';
+import {
+  buildRunnerCardBlocks,
+  runnerCardFallbackText,
+} from '../connectors/slack/runner-card-blocks.js';
 import { setSlackThreadStatus } from '../connectors/slack/status.js';
 import { setAssistantThreadTitle } from '../connectors/slack/title.js';
 import { deriveActivityFromEvent } from '../agents/activity.js';
@@ -182,7 +192,7 @@ export function shouldClearCompletionIntent(active: boolean, wasActive: boolean)
   return active && !wasActive;
 }
 
-export class Task {
+export class Task implements RunnerCardHost {
   readonly taskId: string;
   metadata: TaskMetadata;
   /**
@@ -523,6 +533,7 @@ export class Task {
     this.isActive = false;
     activeTasks.delete(this.taskId);
     this.clearTaskTimeout();
+    windDownRunnerCards(this.taskId);
     this.agent?.queue.stop();
     this.metadata.status = 'preparing';
     this.metadata.triggered_start = start;
@@ -619,7 +630,10 @@ export class Task {
       const persisted = await loadMetadata(this.taskId);
       if (persisted?.status === 'preparing')
         throw new Error('Task preparation is not ready for activation');
-      if (persisted) reconcilePersistedMemoryMetadata(persisted, this.metadata);
+      if (persisted) {
+        reconcilePersistedMemoryMetadata(persisted, this.metadata);
+        reconcilePersistedRunnerCards(persisted, this.metadata);
+      }
       await this.deliver(message);
     });
   }
@@ -660,7 +674,10 @@ export class Task {
         return;
       }
       const persisted = await loadMetadata(this.taskId);
-      if (persisted) reconcilePersistedMemoryMetadata(persisted, this.metadata);
+      if (persisted) {
+        reconcilePersistedMemoryMetadata(persisted, this.metadata);
+        reconcilePersistedRunnerCards(persisted, this.metadata);
+      }
       await this.deliver(message);
     });
     return didFire;
@@ -1496,6 +1513,49 @@ export class Task {
     }
   }
 
+  // ---- Orchard run cards -------------------------------------------------
+  //
+  // The watcher in runner-cards.ts decides when a card is posted, edited and
+  // finished; the task owns where it goes and what is remembered about it.
+
+  runnerCard(leaseId: string): RunnerCardState | undefined {
+    return this.metadata.runner_cards?.[leaseId];
+  }
+
+  /**
+   * Remember a run card, newest last. The active instance flushes its metadata,
+   * since a lost write would repost the card after a restart; a stopped instance
+   * writes only this card, because the next activation may already be another
+   * `Task` whose metadata it must not overwrite.
+   */
+  async recordRunnerCard(leaseId: string, card: RunnerCardState): Promise<void> {
+    this.metadata.runner_cards = mergeRunnerCards(this.metadata.runner_cards, { [leaseId]: card });
+    if (this.isActive) await this.save(true);
+    else await persistRunnerCard(this.taskId, leaseId, card);
+  }
+
+  async postRunnerCard(card: RunnerCardData): Promise<SlackMessageRef | undefined> {
+    const slack = this.resolveSlackChannel();
+    if (!slack || slack.muted) return undefined;
+    await this.prepareMemoryDelivery(slack.channel_id);
+    const ts = await postInteractiveToThread(
+      slack.channel_id,
+      slack.thread_id,
+      runnerCardFallbackText(card),
+      buildRunnerCardBlocks(card),
+    );
+    return ts ? { channel_id: slack.channel_id, ts } : undefined;
+  }
+
+  async updateRunnerCard(ref: SlackMessageRef, card: RunnerCardData): Promise<void> {
+    await this.updateSlackMessageSafely(
+      ref.channel_id,
+      ref.ts,
+      runnerCardFallbackText(card),
+      buildRunnerCardBlocks(card),
+    );
+  }
+
   /**
    * Single sink for a rendered status line ('' clears it). Delivers it to every
    * surface so the indicator can be observed without Slack:
@@ -1778,6 +1838,7 @@ export class Task {
 
     this.clearAcks();
     this.statusController.clear();
+    windDownRunnerCards(this.taskId);
 
     this.metadata.status = 'stopped';
     await this.save(true);
@@ -1826,6 +1887,7 @@ export class Task {
 
     this.clearAcks();
     this.statusController.clear();
+    windDownRunnerCards(this.taskId);
 
     this.metadata.status = 'completed';
     await this.save(true);
@@ -2821,6 +2883,7 @@ export class Task {
     this.metadata.status = 'in_progress';
     activeTasks.set(this.taskId, this);
     this.startTaskTimeout();
+    watchRunnerCards(this);
     emitEvent('task:resumed', this.taskId);
     // First activation of a task `Task.get` migrated in memory: this is where
     // the upgrade earns its write. Flushed rather than debounced, and ahead of

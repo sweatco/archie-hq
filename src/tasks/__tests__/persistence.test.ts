@@ -57,6 +57,8 @@ import {
   taskExistsOnDisk,
   findTaskOnDisk,
   getTaskPath,
+  persistRunnerCard,
+  persistTaskMetadata,
 } from '../persistence.js';
 import { renderMessageBody } from '../../connectors/slack/message-body.js';
 import type { SlackFile } from '../../types/index.js';
@@ -177,6 +179,55 @@ describe('metadata round-trip — pending_merge_approval', () => {
 
     const loaded = await loadMetadata(taskId);
     expect(expectDefined(loaded).pending_merge_approval).toBeUndefined();
+  });
+});
+
+describe('Orchard run cards in task metadata', () => {
+  const card = (ts: string, final = false) => ({ final, slack: { channel_id: 'C1', ts } });
+  const base = (taskId: string): TaskMetadata => ({
+    task_id: taskId,
+    channels: {},
+    default_channel: null,
+    agent_sessions: {},
+    repositories: [],
+    status: 'completed',
+    created_at: '2026-11-26T00:00:00.000Z',
+    updated_at: '2026-11-26T00:00:00.000Z',
+  });
+
+  it('records one card from a stopped instance without touching the rest of the file', async () => {
+    const taskId = 'task-20261126-1000-cardone';
+    await mkdir(dirname(getMetadataPath(taskId)), { recursive: true });
+    await persistTaskMetadata(taskId, { ...base(taskId), runner_cards: { a: card('1.0') } });
+
+    await persistRunnerCard(taskId, 'b', card('2.0'));
+    await persistRunnerCard(taskId, 'a', { final: true });
+
+    const loaded = expectDefined(await loadMetadata(taskId));
+    expect(loaded.status).toBe('completed');
+    expect(loaded.runner_cards).toEqual({ b: card('2.0'), a: card('1.0', true) });
+  });
+
+  it('keeps cards another instance stored when a stale copy is saved', async () => {
+    const taskId = 'task-20261126-1000-cardtwo';
+    await mkdir(dirname(getMetadataPath(taskId)), { recursive: true });
+    const stale = base(taskId);
+    await persistTaskMetadata(taskId, stale);
+    await persistRunnerCard(taskId, 'a', card('1.0'));
+
+    stale.status = 'in_progress';
+    await persistTaskMetadata(taskId, stale);
+
+    expect(stale.runner_cards).toEqual({ a: card('1.0') });
+    const loaded = expectDefined(await loadMetadata(taskId));
+    expect(loaded.status).toBe('in_progress');
+    expect(loaded.runner_cards).toEqual({ a: card('1.0') });
+  });
+
+  it('leaves a task with no metadata on disk alone', async () => {
+    const taskId = 'task-20261126-1000-cardnone';
+    await persistRunnerCard(taskId, 'a', card('1.0'));
+    expect(await loadMetadata(taskId)).toBeNull();
   });
 });
 

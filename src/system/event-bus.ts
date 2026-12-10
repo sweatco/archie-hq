@@ -22,6 +22,7 @@ const eventTypes = [
   'approval:requested',
   'approval:resolved',
   'pr_card',
+  'runner_card',
   'reminder:set',
   'reminder:cancelled',
   'reminder:fired',
