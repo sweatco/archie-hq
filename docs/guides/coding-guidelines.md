@@ -97,6 +97,8 @@ Use a self-review for routine changes and ordinary maintainer review for PRs. Se
 
 Run `npm run check` before handing off a code change. It checks formatting, lint, types, the build and tests without rewriting source. During iteration, use `npm run lint`, `npm run format:check` and focused tests. `npm run test:coverage` shows which code the tests reach; use it to find untested behavior, not as a target. `npm run lint:fix` applies the linter's safe fixes; `npm run format` rewrites formatting. Review both diffs before keeping them.
 
+Direct dependencies are pinned to exact versions, and `.npmrc` holds back versions published less than three days ago. A test fails on a version range.
+
 The committed `.oxlintrc.json` owns the exact rule allowlist and scopes. Syntax checks cover owned source, tools, scripts, examples and root code configuration. Typed rules cover TypeScript in `src/`, `tools/` and `scripts/`, using their nearest TypeScript projects. React rules apply to the CLI; test rules apply to test/spec files. Application source uses the unified logger, whose implementation owns direct console access. Standalone tools and scripts retain their intentional stdout/stderr interfaces. The existing compiler and Docker helper build remain authoritative; lint does not replace type checking.
 
 Prettier owns mechanical presentation: two spaces, single quotes, semicolons, trailing commas, 100-column code formatting and LF endings. Markdown prose stays on single lines. Import order is preserved and embedded-language formatting is disabled. The ignore file excludes runtime data, secrets, generated output and changelog, the lockfile, prompts, skills and historical documentation/evidence. Only active contributor/agent guidance is included in Markdown formatting.
