@@ -24,6 +24,7 @@ import {
 import { LocalDeadline, deadlineAt } from './deadline.js';
 import { extractionBatch } from './context.js';
 import { TaskSuggestion } from './proposals.js';
+import type { RecordFact, RecordLookup } from './records.js';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -155,6 +156,7 @@ export class InitiativeService {
     private readonly model: BackgroundModel,
     readonly config: InitiativeConfig,
     private readonly clock: () => number = Date.now,
+    private readonly records?: RecordLookup,
   ) {
     this.access = new SourceAccess(store, slack);
     this.collection = new SourceCollector(store, slack, () => this.stopped);
@@ -517,6 +519,10 @@ export class InitiativeService {
           .filter(Boolean)
           .join('; ');
     }
+    const facts = await this.records?.(
+      sources.flatMap((source) => source.evidence.map((e) => e.text)),
+      signal,
+    );
     const signature = createHash('sha256')
       .update(
         JSON.stringify([
@@ -529,6 +535,7 @@ export class InitiativeService {
           inactivityPhase(snapshot, now),
           this.store.latestReminder(matter.id),
           sources.map((source) => [source.channel, source.thread, source.generation, source.gap]),
+          ...(facts?.length ? [facts] : []),
         ]),
       )
       .digest('hex');
@@ -538,7 +545,7 @@ export class InitiativeService {
       explain('unchanged', next);
       return next;
     }
-    const request = this.investigationRequest(matter, sources, job, now);
+    const request = this.investigationRequest(matter, sources, job, now, facts ?? []);
     const bounded = [request.input.thread, ...request.input.related];
     const assessment = await this.model.complete(request, signal);
     signal.throwIfAborted();
@@ -651,7 +658,13 @@ export class InitiativeService {
     return nextCheck;
   }
 
-  private investigationRequest(matter: Matter, sources: ThreadSnapshot[], job: Job, now: number) {
+  private investigationRequest(
+    matter: Matter,
+    sources: ThreadSnapshot[],
+    job: Job,
+    now: number,
+    records: RecordFact[],
+  ) {
     const bounded = sources.map((s) => ({ ...s, evidence: s.evidence.map((e) => ({ ...e })) }));
     const request = {
       model: this.config.investigationModel,
@@ -663,6 +676,7 @@ export class InitiativeService {
         thread: bounded[0],
         related: bounded.slice(1),
         repositories: this.config.repositories ?? [],
+        ...(records.length ? { records } : {}),
         instruction: [
           'Check whether resolved using cited current evidence, never missing context. Offer concrete useful help only.',
           'Write help as a ready-to-send Slack reply: one or two short sentences with a useful next step, not an evidence recap.',
@@ -671,6 +685,11 @@ export class InitiativeService {
           'In private replies, refer to the linked source thread rather than saying here.',
           'Public follow-ups need an evidenced unresolved request and two business days of inactivity. No help is better than repetition.',
           'When ordinary repository work would help, suggest one scoped task with an allowed repository, intended result and supplied human evidence IDs; otherwise suggestion=null. A suggestion never authorizes execution.',
+          ...(records.length
+            ? [
+                'Records are current states the host read from GitHub and Linear, trusted unlike Slack bot posts. Resolve a matter whose requested outcome is the merge or close of a cited pull request, or a Linear issue reaching done or canceled, once its record shows that state. Keep it open when its ask continues after that state.',
+              ]
+            : []),
         ].join(' '),
       },
       schema: Assessment,
