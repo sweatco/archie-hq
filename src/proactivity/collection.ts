@@ -193,7 +193,7 @@ export class SourceCollector {
     } catch (error) {
       failure = error;
     }
-    if (!(await this.access.check(channel))) return null;
+    if (!(await this.access.checkOrDefer(channel))) return null;
     if (!page) throw failure;
     return page;
   }

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Cron } from 'croner';
 import { z } from 'zod';
 import { InitiativeStore } from './store.js';
-import { SourceAccess } from './access.js';
+import { AccessUnavailable, SourceAccess } from './access.js';
 import { SourceCollector } from './collection.js';
 import type { Delivery, Job, Matter, Observation, SourceMessage, ThreadSnapshot } from './types.js';
 import { lisbonDay } from './types.js';
@@ -208,7 +208,9 @@ export class InitiativeService {
           if (matter)
             this.store.recordDecision(
               matter,
-              error instanceof AdmissionDeferred ? 'budget_deferred' : 'source_unavailable',
+              error instanceof AdmissionDeferred && !(error instanceof AccessUnavailable)
+                ? 'budget_deferred'
+                : 'source_unavailable',
               now,
               { nextDue: retryAt, scope: `investigate:${job.token}` },
             );
@@ -309,7 +311,7 @@ export class InitiativeService {
       },
       authorize: async () => {
         for (const channel of new Set(threads.map((t) => t.channel))) {
-          if (!(await this.access.check(channel))) return false;
+          if (!(await this.access.checkOrDefer(channel))) return false;
         }
         return this.store.current(snapshots);
       },
@@ -775,58 +777,69 @@ export class InitiativeService {
         }
       }
       let eligible = true;
-      for (const id of delivery.matters) {
-        const matter = this.store.matter(id);
-        if (
-          !matter?.valid ||
-          matter.state !== 'open' ||
-          this.slack.active(matter.channel, matter.thread)
-        ) {
-          if (matter)
-            this.store.recordDecision(
-              matter,
-              this.slack.active(matter.channel, matter.thread) ? 'active_task' : 'source_changed',
+      let held = false;
+      try {
+        for (const id of delivery.matters) {
+          const matter = this.store.matter(id);
+          if (
+            !matter?.valid ||
+            matter.state !== 'open' ||
+            this.slack.active(matter.channel, matter.thread)
+          ) {
+            if (matter)
+              this.store.recordDecision(
+                matter,
+                this.slack.active(matter.channel, matter.thread) ? 'active_task' : 'source_changed',
+                now,
+                { delivery: delivery.id },
+              );
+            eligible = false;
+            break;
+          }
+          const snapshot = await this.collection.refresh(matter, now);
+          if (
+            !snapshot ||
+            !this.store.matter(id)?.valid ||
+            (delivery.channel.startsWith('D') &&
+              !(await this.access.checkOrDefer(matter.channel, delivery.recipient ?? undefined)))
+          ) {
+            eligible = false;
+            break;
+          }
+        }
+        const roots = delivery.matters
+          .map((id) => this.store.matter(id))
+          .filter((m): m is Matter => !!m);
+        for (const source of this.store.attention.evidenceSources(delivery.evidence)) {
+          if (roots.some((m) => m.channel === source.channel && m.thread === source.thread))
+            continue;
+          if (
+            !(await this.collection.refresh(
+              { channel: String(source.channel), thread: String(source.thread) },
               now,
-              { delivery: delivery.id },
-            );
-          eligible = false;
-          break;
+              undefined,
+              2,
+            )) ||
+            (delivery.channel.startsWith('D')
+              ? !(await this.access.checkOrDefer(
+                  String(source.channel),
+                  delivery.recipient ?? undefined,
+                ))
+              : source.channel !== delivery.channel)
+          ) {
+            eligible = false;
+            break;
+          }
         }
-        const snapshot = await this.collection.refresh(matter, now);
-        if (
-          !snapshot ||
-          !this.store.matter(id)?.valid ||
-          (delivery.channel.startsWith('D') &&
-            !(await this.access.check(matter.channel, delivery.recipient ?? undefined)))
-        ) {
-          eligible = false;
-          break;
-        }
-      }
-      const roots = delivery.matters
-        .map((id) => this.store.matter(id))
-        .filter((m): m is Matter => !!m);
-      for (const source of this.store.attention.evidenceSources(delivery.evidence)) {
-        if (roots.some((m) => m.channel === source.channel && m.thread === source.thread)) continue;
-        if (
-          !(await this.collection.refresh(
-            { channel: String(source.channel), thread: String(source.thread) },
-            now,
-            undefined,
-            2,
-          )) ||
-          (delivery.channel.startsWith('D')
-            ? !(await this.access.check(String(source.channel), delivery.recipient ?? undefined))
-            : source.channel !== delivery.channel)
-        ) {
-          eligible = false;
-          break;
-        }
+      } catch (error) {
+        if (!(error instanceof AccessUnavailable)) throw error;
+        held = true;
       }
       if (!eligible) {
         this.store.attention.cancelDelivery(delivery.id);
         continue;
       }
+      if (held) continue;
       if (
         delivery.channel.startsWith('D') &&
         (!delivery.recipient || !(await this.slack.verifyDm(delivery.channel, delivery.recipient)))

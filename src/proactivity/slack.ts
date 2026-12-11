@@ -11,6 +11,7 @@ import {
   restoreMentions,
   assertSlackMarkdownLength,
 } from '../connectors/slack/client.js';
+import { slackErrorCode } from '../connectors/slack/api-errors.js';
 import { exploreBody } from '../connectors/slack/message-body.js';
 import { getActiveTaskIds, getTask } from '../tasks/task.js';
 import type { Delivery, SourceMessage } from './types.js';
@@ -80,6 +81,16 @@ export interface ProposalSlack extends ObservationSlack {
 export class PublicSlack implements ProposalSlack {
   private readonly client = createFailFastSlackClient(15_000);
   async inspect(channel: string, recipient?: string): Promise<SourceAccess | null> {
+    try {
+      return await this.readAccess(channel, recipient);
+    } catch (error) {
+      const code = slackErrorCode(error);
+      if (code === 'channel_not_found' || code === 'user_not_found') return null;
+      throw error;
+    }
+  }
+
+  private async readAccess(channel: string, recipient?: string): Promise<SourceAccess | null> {
     if (!/^C[A-Z0-9]+$/.test(channel) || !getHomeTeamId()) return null;
     const result = await this.client.conversations.info({ channel });
     const c = result.channel;
