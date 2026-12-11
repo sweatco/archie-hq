@@ -103,13 +103,13 @@ async function reportExisting(
 }
 
 /**
- * Start the work task for the stream message `request` on behalf of `home`, or say why not. `request` is the message's id as the PM was shown it.
+ * Start the work task for the stream message `request` on behalf of `home`, or say why not. `request` is the message's id as the PM was shown it. `reply` is the work task's first message in its thread, posted before it wakes.
  *
  * The request must be open on the home (`openRequest`) and written by a person from the workspace (`readRequest`). A home can start at most one task per message a person sent it.
  */
 export async function startWork(
   home: Task,
-  input: { request: string; brief: string; title?: string },
+  input: { request: string; brief: string; reply: string; title?: string },
 ): Promise<StartWorkResult> {
   const open = openRequest(home, input.request);
   if ('refusal' in open) return refused(open.refusal);
@@ -159,7 +159,17 @@ export async function startWork(
     if (task.metadata.title && conversation.channel_id.startsWith('D')) {
       await task.sendSlackTitle(conversation.channel_id, requestTs);
     }
-    await task.sendMessage(AGENT_PROMPTS.startedWork(input.brief, entries));
+    // Posted before the wake, whose status would otherwise land on a thread with no reply: in a DM, that pulls the person's view into the thread.
+    const replied = await task
+      .postToUser(input.reply, task.pmDef.id)
+      .then(() => true)
+      .catch((error: unknown) => {
+        logger.warn('start-work', `Could not post the first reply of ${task.taskId}`, error);
+        return false;
+      });
+    await task.sendMessage(
+      AGENT_PROMPTS.startedWork(input.brief, entries, replied ? input.reply : undefined),
+    );
     return { outcome: 'started', taskId: task.taskId };
   });
 }

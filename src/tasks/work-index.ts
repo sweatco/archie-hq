@@ -55,6 +55,7 @@ export function workRowFromMetadata(
       updatedAt: metadata.updated_at,
       lastReply: metadata.last_reply,
       ...(metadata.outcome ? { outcome: metadata.outcome.state } : {}),
+      ...(metadata.outcome?.in_stream ? { outcomeInStream: true } : {}),
     },
   };
 }

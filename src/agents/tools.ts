@@ -18,6 +18,7 @@ import type { Task } from '../tasks/task.js';
 import type { StartWorkRefusal, StartWorkResult } from '../tasks/start-work.js';
 import type { ForwardRefusal, ForwardResult } from '../tasks/forward-work.js';
 import { WORK_ASK_MAX_CHARS, WORK_SUMMARY_MAX_CHARS } from '../tasks/outcomes.js';
+import { isHomeEnabled } from '../tasks/home-flag.js';
 import { CONVERSATION_NOTES_MAX_CHARS } from '../connectors/slack/conversation-notes.js';
 import type { Agent } from './agent.js';
 import { HOME_NOTE_MAX_CHARS, WORK_BRIEF_MAX_CHARS } from './prompts.js';
@@ -880,7 +881,7 @@ const OUTCOME_PARAMS = {
     .enum(['done', 'needs_input', 'failed'])
     .optional()
     .describe(
-      'How the work stands for the person who asked, when this turn changed it. `done`: finished, the result is in the thread. `needs_input`: you cannot go on until the person answers something only they can. `failed`: you stopped short of a result and cannot get further alone. ' +
+      'How the work stands for the person who asked, when this turn changed it. `done`: finished; `message` is then required, is your final answer, and is posted in the thread and in the main conversation. `needs_input`: you cannot go on until the person answers something only they can. `failed`: you stopped short of a result and cannot get further alone. ' +
         'Leave it out when nothing changed: you answered a follow-up, or you wait on something other than the person.',
     ),
   summary: z
@@ -888,7 +889,7 @@ const OUTCOME_PARAMS = {
     .max(WORK_SUMMARY_MAX_CHARS)
     .optional()
     .describe(
-      'With `outcome`: one line for the home to pass on. For `done`, the result and the link that matters (a pull request, a document). For `needs_input`, what you need from the person. For `failed`, what stopped the work.',
+      'With `outcome`: one line. For `done`, the result and the link that matters (a pull request, a document). For `needs_input`, what you need from the person, and for `failed`, what stopped the work: the home passes these on.',
     ),
 };
 
@@ -899,7 +900,7 @@ function createReportCompletionTool(agent: Agent, task: Task) {
     'report_completion',
     'Finish your turn when waiting only on the user (not on any agent). If a message is provided, it is posted first. Omit it to finish silently.' +
       (reports
-        ? " This task was started by its conversation's home, which does not see this thread: when the work is finished, blocked on the person or stopped short, say so with `outcome` and a one-line `summary`, and the home tells the main conversation."
+        ? " This task was started by its conversation's home, which does not see this thread: when the work is finished, blocked on the person or stopped short, say so with `outcome` and a one-line `summary`. For `done`, `message` is the final answer and is posted in the thread and in the main conversation, so it must stand on its own. For `needs_input` and `failed`, the home tells the main conversation."
         : ''),
     {
       message: z.string().optional().describe('Optional message to post to Slack before finishing'),
@@ -935,6 +936,14 @@ function createReportCompletionTool(agent: Agent, task: Task) {
           'Cannot finish silently before an owner reply is delivered. Supply a completion message or send a reply first.',
         );
       }
+      // Finished work a home started shows its result in the main conversation itself, from this message.
+      const postsResultToStream =
+        reports && args.outcome === 'done' && !mutedDefault && isHomeEnabled();
+      if (postsResultToStream && !args.message?.trim()) {
+        return err(
+          'Nothing was recorded. Put the final answer in `message`: that is what the main conversation shows. When the details are already in the thread, a short closing line will do.',
+        );
+      }
       if (args.message && !mutedDefault) {
         // Same exception as post_to_user: a trigger-fired task's home channel is a place to post, and the completion message is often the first thing it says — posting it is what opens the task's own thread.
         if (Object.keys(task.metadata.channels).length === 0 && !task.metadata.home_channel) {
@@ -944,7 +953,8 @@ function createReportCompletionTool(agent: Agent, task: Task) {
           );
         }
         try {
-          await task.postToUser(args.message, agentName);
+          if (postsResultToStream) await task.postWorkResult(args.message, agentName);
+          else await task.postToUser(args.message, agentName);
         } catch (err) {
           // Surface the error to the agent so it can retry (e.g. split the
           // message). Do NOT record completion — it only proceeds after a
@@ -972,7 +982,9 @@ function createReportCompletionTool(agent: Agent, task: Task) {
       // its turn now: that's what lets the system reach quiescence and park.
       task.setCompletionIntent();
       // Reported once the thread has the message, so the stream never hears of a result the thread lacks.
-      if (reports && args.outcome) {
+      if (postsResultToStream) {
+        await task.recordResultInStream(args.summary?.trim() || args.message || '');
+      } else if (reports && args.outcome) {
         await task.reportOutcome(args.outcome, args.summary?.trim() || args.message || '');
       }
       if (args.message && mutedDefault) {
@@ -1007,8 +1019,8 @@ function createStartWorkTool(agent: Agent, task: Task) {
   return tool(
     'start_work',
     'Hand a request to a work task. Starts an ordinary Archie task in the thread under the stream message that asked for the work: that task does the work, answers in the thread and asks for any approval there. ' +
-      'Use it when a request needs more than a brief answer from you. `request` is the `msg:<ts>` id of the message that asked for the work, a message that woke you in this turn. ' +
-      'One task per message: a second call for the same message starts nothing new. Once work is started for a request, do not also answer that request in the stream.',
+      "Use it when a request needs more than a brief answer from you. `request` is the `msg:<ts>` id of the message that asked for the work, a message that woke you in this turn. `reply` is posted in that thread as the work task's first message. " +
+      'One task per message: a second call for the same message starts nothing new. Once work is started for a request, post nothing in the stream about that request.',
     {
       request: z
         .string()
@@ -1027,6 +1039,14 @@ function createStartWorkTool(agent: Agent, task: Task) {
         .max(WORK_BRIEF_MAX_CHARS)
         .describe(
           'What the person wants, written for a colleague who has not seen this conversation: the goal, what was said earlier that matters, what is already known or decided, and what a good result looks like. The work task sees the request message and this brief, not your conversation.',
+        ),
+      reply: z
+        .string()
+        .trim()
+        .min(1)
+        .max(200)
+        .describe(
+          "One short line, in the person's language, saying the work is under way. It is posted in the thread under the request as the work task's first reply, before the task starts.",
         ),
     },
     async (args) => {

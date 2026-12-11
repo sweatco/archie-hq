@@ -85,13 +85,13 @@ function threadUrl(work: TaskMetadata): string | undefined {
 const isUrgent = (state: ChannelWorkReport['state']) =>
   state === 'needs_input' || state === 'failed';
 
-const sameReport = (a: { taskId: string; at: string }, b: { taskId: string; at: string }) =>
-  a.taskId === b.taskId && a.at === b.at;
+/** A report's identity. The kind is part of it: a task's outcome and its ask can carry the same `at`. */
+type ReportKey = Pick<ChannelWorkReport, 'taskId' | 'state' | 'at'>;
 
-async function removeReports(
-  channelId: string,
-  reports: readonly { taskId: string; at: string }[],
-): Promise<void> {
+const sameReport = (a: ReportKey, b: ReportKey) =>
+  a.taskId === b.taskId && a.at === b.at && (a.state === 'ask') === (b.state === 'ask');
+
+async function removeReports(channelId: string, reports: readonly ReportKey[]): Promise<void> {
   if (reports.length === 0) return;
   await updateChannelStore(channelId, (store) => {
     store.homeOutbox = (store.homeOutbox ?? []).filter(
@@ -182,6 +182,17 @@ export async function queueWorkAsk(work: TaskMetadata, note: string): Promise<bo
     at: new Date().toISOString(),
   });
   return true;
+}
+
+/** Take the task's waiting outcome report out of the outbox, leaving its ask. For a result the task posted in the stream itself. */
+export async function withdrawWorkReport(work: TaskMetadata): Promise<void> {
+  const thread = workThread(work);
+  if (!thread) return;
+  const store = await loadChannelStore(thread.channel_id);
+  const waiting = (store?.homeOutbox ?? []).filter(
+    (report) => report.taskId === work.task_id && report.state !== 'ask',
+  );
+  await removeReports(thread.channel_id, waiting);
 }
 
 /**

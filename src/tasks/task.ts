@@ -16,6 +16,7 @@ import type {
   FindingType,
   HomeShown,
   WorkOutcome,
+  WorkOutcomeRecord,
 } from '../types/task.js';
 import { CLI_CHANNEL_KEY } from '../types/task.js';
 import type { AgentDef } from '../types/agent.js';
@@ -182,6 +183,8 @@ const INCOMING_EVENT_FILE = 'incoming-event.json';
 const homeThreadLock = createKeyedLock();
 
 const LAST_REPLY_MAX_CHARS = 300;
+/** How long a work result waits for Slack to take its thread's status clear before it is posted anyway. */
+const STATUS_CLEAR_WAIT_MS = 3_000;
 
 /** Stream messages a home remembers having taken in. Slack redelivers within minutes, so this only has to outlast a burst. */
 const HOME_SEEN_MAX = 50;
@@ -956,6 +959,7 @@ export class Task {
   async startWork(input: {
     request: string;
     brief: string;
+    reply: string;
     title?: string;
   }): Promise<StartWorkResult> {
     // Lazy import: start-work builds on this module.
@@ -1902,36 +1906,76 @@ export class Task {
     // A stopped task's agent may wake once more; nothing would clear what it shows.
     if (status && !this.isActive) return;
     emitEvent('status', this.taskId, { status });
-    this.pushSlackStatus(status);
+    this.pushSlackStatus(status).catch((error: unknown) =>
+      logger.warn('task', `Slack status suppressed for ${this.taskId}: ${String(error)}`),
+    );
   }
 
   /**
    * Push (or clear, with an empty string) the "Archie is …" loading indicator
-   * on every linked Slack thread. Fire-and-forget and best-effort — each call
-   * swallows its own errors. Muted channels are skipped so a thread the PM has
+   * on every linked Slack thread. Best-effort: each Slack call swallows its own
+   * errors, and the caller handles the rest. Muted channels are skipped so a thread the PM has
    * gone quiet in doesn't keep shimmering. No-op when there are no Slack
    * channels (e.g. CLI-only tasks), where the CLI shows the status instead.
    */
-  private pushSlackStatus(status: string): void {
+  private async pushSlackStatus(status: string): Promise<void> {
     const destination = this.metadata.memory_destination;
     if (!destination) return;
-    void this.prepareMemoryDelivery(destination.channel_id)
-      .then(() =>
-        Promise.all(
-          Object.values(this.metadata.channels)
-            .filter(
-              (ch): ch is SlackChannel =>
-                ch.type === 'slack' && !ch.muted && ch.channel_id === destination.channel_id,
-            )
-            .map(async (ch) => {
-              if (await setSlackThreadStatus(ch.channel_id, ch.thread_id, status))
-                await this.noteSlackSession(ch.channel_id, ch.thread_id);
-            }),
-        ),
-      )
-      .catch((error) =>
-        logger.warn('task', `Slack status suppressed for ${this.taskId}: ${error}`),
+    await this.prepareMemoryDelivery(destination.channel_id);
+    await Promise.all(
+      Object.values(this.metadata.channels)
+        .filter(
+          (ch): ch is SlackChannel =>
+            ch.type === 'slack' && !ch.muted && ch.channel_id === destination.channel_id,
+        )
+        .map(async (ch) => {
+          if (await setSlackThreadStatus(ch.channel_id, ch.thread_id, status))
+            await this.noteSlackSession(ch.channel_id, ch.thread_id);
+        }),
+    );
+  }
+
+  /**
+   * Post the final result of work a home started in its thread and, as a broadcast reply, in the main conversation, where it stands in for the home's announcement. Throws when the post fails, as `postToUser` does.
+   */
+  async postWorkResult(message: string, sender: string): Promise<void> {
+    // A broadcast posted while its thread still shows `processing` keeps a stale "is working" under it in the stream, so the clear has to land first.
+    this.statusController.suspend();
+    if (isStatusEnabled()) await this.clearSlackStatusBeforePost();
+    await this.postToUser(message, sender, undefined, (args) =>
+      postSlackMessage({ ...args, replyBroadcast: true }),
+    );
+    const conversation = this.resolveSlackChannel()?.channel_id;
+    if (!conversation) return;
+    // Counted for the relay's quiet rule like the home's announcement it replaces. The message is already posted, so a count that cannot be written must not fail the post.
+    await import('./relay.js')
+      .then(({ noteStreamPost }) => noteStreamPost(conversation))
+      .catch((error: unknown) =>
+        logger.warn('task', `Stream post of ${this.taskId} was not counted`, error),
       );
+  }
+
+  /** Clear the thread's status and wait for Slack to take it, but never longer than `STATUS_CLEAR_WAIT_MS`: the answer is posted either way. */
+  private async clearSlackStatusBeforePost(): Promise<void> {
+    const cleared = this.pushSlackStatus('').then(
+      () => true,
+      (error: unknown) => {
+        logger.warn('task', `Slack status not cleared for ${this.taskId}`, error);
+        return true;
+      },
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waited = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), STATUS_CLEAR_WAIT_MS);
+    });
+    const settled = await Promise.race([cleared, waited]);
+    clearTimeout(timer);
+    if (!settled) {
+      logger.warn(
+        'task',
+        `Slack status clear for ${this.taskId} took over ${STATUS_CLEAR_WAIT_MS} ms; posting anyway`,
+      );
+    }
   }
 
   /**
@@ -2265,24 +2309,46 @@ export class Task {
    * Never throws: the thread already has what the task said, so a report that cannot be queued is logged and the caller's park goes on.
    */
   async reportOutcome(state: WorkOutcome, summary: string): Promise<void> {
-    if (!this.metadata.started_by || this.resolveSlackChannel()?.muted) return;
     try {
-      // Lazy imports: both build on this module.
+      if (!(await this.recordOutcome({ state, summary }))) return;
+      // Lazy import: the relay builds on this module.
       const { queueWorkReport } = await import('./relay.js');
-      const { isHomeEnabled } = await import('./home.js');
-      if (!isHomeEnabled()) return;
-      this.metadata.outcome = {
-        state,
-        summary: cleanSummary(summary),
-        at: new Date().toISOString(),
-      };
-      // Flushed: the relay reads this record to tell whether the report still holds, possibly through another copy of a parked task.
-      await this.save(true);
-      await this.syncWorkRow();
       await queueWorkReport(this.metadata);
     } catch (error) {
       logger.warn('task', `Outcome of ${this.taskId} did not reach its home`, error);
     }
+  }
+
+  /**
+   * Record a `done` whose result this task already posted in the main conversation (`postWorkResult`). The home is not told: the stream already shows it, and the record marks it so. An outcome report of this task still waiting for the home is withdrawn. Never throws, as `reportOutcome`.
+   */
+  async recordResultInStream(summary: string): Promise<void> {
+    try {
+      if (!(await this.recordOutcome({ state: 'done', summary, in_stream: true }))) return;
+      const { withdrawWorkReport } = await import('./relay.js');
+      await withdrawWorkReport(this.metadata);
+    } catch (error) {
+      logger.warn('task', `Outcome of ${this.taskId} was not recorded`, error);
+    }
+  }
+
+  /** Write the outcome and the work row, under the rules `reportOutcome` states. False when this task does not report. */
+  private async recordOutcome(
+    outcome: Pick<WorkOutcomeRecord, 'state' | 'summary' | 'in_stream'>,
+  ): Promise<boolean> {
+    if (!this.metadata.started_by || this.resolveSlackChannel()?.muted) return false;
+    // Lazy import: home builds on this module.
+    const { isHomeEnabled } = await import('./home.js');
+    if (!isHomeEnabled()) return false;
+    this.metadata.outcome = {
+      ...outcome,
+      summary: cleanSummary(outcome.summary),
+      at: new Date().toISOString(),
+    };
+    // Flushed: the relay reads this record to tell whether the report still holds, possibly through another copy of a parked task.
+    await this.save(true);
+    await this.syncWorkRow();
+    return true;
   }
 
   /**

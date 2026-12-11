@@ -144,7 +144,7 @@ describe('a wake that only reports caused', () => {
 
   it('gives the stream counters', () => {
     expect(AGENT_PROMPTS.workReports([DONE], { minutesSinceRequest: 1, postsSince: 2 })).toContain(
-      'A person last wrote to you in the stream 1 minute ago, and you have posted 2 messages there since.',
+      'A person last wrote to you in the stream 1 minute ago, and you and the work you handed over have posted 2 messages there since.',
     );
     expect(AGENT_PROMPTS.workReports([DONE], { postsSince: 0 })).toContain(
       'Nobody has written to you in the stream since reports began',

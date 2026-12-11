@@ -8,7 +8,7 @@ import { registeredMcpTools } from '../../test-support/mcp.js';
  * and vice versa. Catches mismatches between tool definitions and permissions.
  */
 
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import {
   createRepoToolsMcpServer,
   createCommsMcpServer,
@@ -298,7 +298,12 @@ describe('home MCP server contracts', () => {
 
   describe('start_work', () => {
     const REQUEST = '1764763200.000100';
-    const ARGS = { request: `msg:${REQUEST}`, title: 'Compare vendors', brief: 'Compare them.' };
+    const ARGS = {
+      request: `msg:${REQUEST}`,
+      title: 'Compare vendors',
+      brief: 'Compare them.',
+      reply: 'On it.',
+    };
     const homeThatAnswers = (startWork: Task['startWork'], open: string[] = [REQUEST]): Task => {
       const home = makeHome();
       return {
@@ -313,7 +318,7 @@ describe('home MCP server contracts', () => {
       return { text: result?.content[0]?.text ?? '', isError: result?.isError === true };
     };
 
-    it('takes the request, a title and a brief, and passes them to the task', async () => {
+    it('takes the request, a title, a brief and a reply, and passes them to the task', async () => {
       const startWork = vi.fn<Task['startWork']>().mockResolvedValue({
         outcome: 'started',
         taskId: 'task-20261203-1200-work',
@@ -321,9 +326,16 @@ describe('home MCP server contracts', () => {
       const home = homeThatAnswers(startWork);
       const tools = registeredMcpTools(createOrchestrationMcpServer(pmAgent(), home));
 
-      expect(tools['start_work']?.inputKeys).toEqual(['request', 'title', 'brief']);
+      expect(tools['start_work']?.inputKeys).toEqual(['request', 'title', 'brief', 'reply']);
       await tools['start_work']?.callback(ARGS);
       expect(startWork).toHaveBeenCalledExactlyOnceWith(ARGS);
+    });
+
+    it('takes no reply that is only whitespace', () => {
+      const tools = registeredMcpTools(createOrchestrationMcpServer(pmAgent(), makeHome()));
+
+      expect(tools['start_work']?.accepts({ ...ARGS, reply: '   ' })).toBe(false);
+      expect(tools['start_work']?.accepts(ARGS)).toBe(true);
     });
 
     // Placement: a request is answered in the stream or handed over, never both. The result is where the home is told so at the moment it matters.
@@ -681,6 +693,8 @@ describe('home MCP server contracts', () => {
         resurfacePrCards: vi.fn().mockResolvedValue(undefined),
         setCompletionIntent: vi.fn(),
         reportOutcome: vi.fn().mockResolvedValue(undefined),
+        postWorkResult: vi.fn().mockResolvedValue(undefined),
+        recordResultInStream: vi.fn().mockResolvedValue(undefined),
       } as unknown as Task;
     };
     const toolOf = (task: Task) =>
@@ -712,14 +726,115 @@ describe('home MCP server contracts', () => {
       });
 
       await toolOf(work)?.callback({
-        message: 'The flaky test is fixed in PR 12.',
-        outcome: 'done',
-        summary: 'Fixed in PR 12.',
+        message: 'I cannot reach the CI logs from here.',
+        outcome: 'failed',
+        summary: 'No access to the CI logs.',
       });
 
       expect(order).toEqual(['posted', 'reported']);
-      expect(work.reportOutcome).toHaveBeenCalledExactlyOnceWith('done', 'Fixed in PR 12.');
+      expect(work.reportOutcome).toHaveBeenCalledExactlyOnceWith(
+        'failed',
+        'No access to the CI logs.',
+      );
       expect(work.setCompletionIntent).toHaveBeenCalledOnce();
+    });
+
+    describe('with homes disabled', () => {
+      beforeEach(() => {
+        vi.stubEnv('ARCHIE_HOME', 'false');
+      });
+      afterEach(() => {
+        vi.unstubAllEnvs();
+      });
+
+      it('accepts `done` without a message, and posts one with a message in the thread only', async () => {
+        const silent = makeWork(true);
+        const result = await toolOf(silent)?.callback({ outcome: 'done', summary: 'Fixed.' });
+
+        expect(result?.content[0]?.text).toContain('Completion recorded');
+        expect(silent.reportOutcome).toHaveBeenCalledExactlyOnceWith('done', 'Fixed.');
+
+        const work = makeWork(true);
+        const order: string[] = [];
+        vi.mocked(work.postToUser).mockImplementation(async () => {
+          order.push('posted');
+          return null;
+        });
+        vi.mocked(work.reportOutcome).mockImplementation(async () => {
+          order.push('reported');
+        });
+
+        await toolOf(work)?.callback({ message: 'Fixed in PR 12.', outcome: 'done' });
+
+        expect(order).toEqual(['posted', 'reported']);
+        expect(work.postToUser).toHaveBeenCalledExactlyOnceWith('Fixed in PR 12.', 'pm-agent');
+        expect(work.reportOutcome).toHaveBeenCalledExactlyOnceWith('done', 'Fixed in PR 12.');
+        expect(work.postWorkResult).not.toHaveBeenCalled();
+        expect(work.recordResultInStream).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('with homes enabled', () => {
+      beforeEach(() => {
+        vi.stubEnv('ARCHIE_HOME', 'true');
+      });
+      afterEach(() => {
+        vi.unstubAllEnvs();
+      });
+
+      it('posts a finished result in the thread and the stream, and does not report it to the home', async () => {
+        const work = makeWork(true);
+        const order: string[] = [];
+        vi.mocked(work.postWorkResult).mockImplementation(async () => {
+          order.push('posted');
+        });
+        vi.mocked(work.recordResultInStream).mockImplementation(async () => {
+          order.push('recorded');
+        });
+
+        await toolOf(work)?.callback({
+          message: 'The flaky test is fixed in PR 12.',
+          outcome: 'done',
+          summary: 'Fixed in PR 12.',
+        });
+
+        expect(order).toEqual(['posted', 'recorded']);
+        expect(work.postWorkResult).toHaveBeenCalledExactlyOnceWith(
+          'The flaky test is fixed in PR 12.',
+          'pm-agent',
+        );
+        expect(work.recordResultInStream).toHaveBeenCalledExactlyOnceWith('Fixed in PR 12.');
+        expect(work.postToUser).not.toHaveBeenCalled();
+        expect(work.reportOutcome).not.toHaveBeenCalled();
+        expect(work.setCompletionIntent).toHaveBeenCalledOnce();
+      });
+
+      it.each(['needs_input', 'failed'] as const)(
+        'posts %s in the thread only and reports it to the home',
+        async (outcome) => {
+          const work = makeWork(true);
+
+          await toolOf(work)?.callback({ message: 'Which branch?', outcome });
+
+          expect(work.postToUser).toHaveBeenCalledExactlyOnceWith('Which branch?', 'pm-agent');
+          expect(work.postWorkResult).not.toHaveBeenCalled();
+          expect(work.reportOutcome).toHaveBeenCalledExactlyOnceWith(outcome, 'Which branch?');
+          expect(work.recordResultInStream).not.toHaveBeenCalled();
+        },
+      );
+
+      it('refuses `done` without a message and records nothing', async () => {
+        const work = makeWork(true);
+
+        const result = await toolOf(work)?.callback({ outcome: 'done', summary: 'Fixed.' });
+
+        expect(result?.content[0]?.text).toContain('Put the final answer in `message`');
+        expect(work.postWorkResult).not.toHaveBeenCalled();
+        expect(work.postToUser).not.toHaveBeenCalled();
+        expect(work.recordResultInStream).not.toHaveBeenCalled();
+        expect(work.reportOutcome).not.toHaveBeenCalled();
+        expect(work.setCompletionIntent).not.toHaveBeenCalled();
+      });
     });
 
     it('falls back to the message when no summary is given', async () => {

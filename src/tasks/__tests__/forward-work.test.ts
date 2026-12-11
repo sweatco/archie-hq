@@ -139,6 +139,7 @@ async function homeWokenBy(ts: string, channel = DM): Promise<Task> {
 async function workUnderWay(channel = DM): Promise<Task> {
   const home = await homeWokenBy(REQUEST, channel);
   const result = await startWork(home, {
+    reply: 'On it.',
     request: REQUEST,
     brief: 'Port it.',
     title: 'Export on iOS',

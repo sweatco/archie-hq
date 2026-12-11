@@ -332,6 +332,28 @@ describe('what a home does not take', () => {
     expect(task.append).toHaveBeenCalledWith(thread);
   });
 
+  // "Also send to channel" puts a copy in the stream, but the reply belongs to the thread it was written in.
+  it('a person’s broadcast reply in a work thread goes to that work task', async () => {
+    homeIs(fakeHome());
+    const task = fakeTask();
+    vi.mocked(findTaskByThread).mockResolvedValue(task.taskId);
+    vi.mocked(Task.get, { partial: true }).mockResolvedValue(task);
+    const thread = threadOf(DM, ROOT_TS, TS);
+    vi.mocked(fetchSlackThread).mockResolvedValue(thread);
+    const reply = event({ type: 'message', channel: DM, thread_ts: ROOT_TS });
+
+    await handleSlackEvent({
+      ...reply,
+      raw: { ...reply.raw, subtype: 'thread_broadcast', thread_ts: ROOT_TS },
+    });
+
+    expect(findTaskByThread).toHaveBeenCalledWith(ROOT_TS);
+    expect(withHomeMock).not.toHaveBeenCalled();
+    expect(Task.create).not.toHaveBeenCalled();
+    expect(task.append).toHaveBeenCalledWith(thread);
+    expect(task.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
   it('a top-level channel message that does not address Archie reaches neither a home nor a task', async () => {
     homeIs(fakeHome());
     vi.mocked(fetchSlackThread).mockResolvedValue(threadOf(CHANNEL, TS, TS));

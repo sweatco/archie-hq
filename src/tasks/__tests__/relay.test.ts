@@ -66,6 +66,11 @@ vi.mock('../../connectors/slack/client.js', async (original) => ({
   ...slack,
   isExternalUser: (user: { teamId?: string }) => user.teamId === 'T_EXTERNAL',
 }));
+const status = vi.hoisted(() => ({
+  setSlackThreadStatus:
+    vi.fn<typeof import('../../connectors/slack/status.js').setSlackThreadStatus>(),
+}));
+vi.mock('../../connectors/slack/status.js', () => status);
 
 import { MessageQueue } from '../../agents/message-queue.js';
 import { AGENT_PROMPTS } from '../../agents/prompts.js';
@@ -128,7 +133,12 @@ async function homeWokenBy(ts: string): Promise<Task> {
 /** A work task started by the home for the stream message `ts`, with the home parked again afterwards, which is where a home is when work reports back. */
 async function workStartedFor(ts: string, title: string): Promise<Task> {
   const home = await homeWokenBy(ts);
-  const result = await startWork(home, { request: ts, brief: 'Find out why.', title });
+  const result = await startWork(home, {
+    reply: 'On it.',
+    request: ts,
+    brief: 'Find out why.',
+    title,
+  });
   if (result.outcome !== 'started') throw new Error(`work was not started: ${result.outcome}`);
   await home.complete();
   return expectDefined(activeTasks.get(result.taskId));
@@ -181,6 +191,8 @@ beforeEach(async () => {
   slack.postSlackMessage.mockResolvedValue('1764763999.000900');
   slack.postInteractiveToThread.mockReset();
   slack.postInteractiveToThread.mockResolvedValue('1764763999.000901');
+  status.setSlackThreadStatus.mockReset();
+  status.setSlackThreadStatus.mockResolvedValue(false);
   spawn.spawnAgent.mockClear();
   delivered = vi.spyOn(MessageQueue.prototype, 'addMessage');
 });
@@ -302,10 +314,12 @@ describe('a wake that only reports caused', () => {
     const home = expectDefined(activeTasks.get(parked));
     expect(reportWakes()).toHaveLength(1);
     expect(home.metadata.home?.open_ts ?? []).toEqual([]);
-    expect(await startWork(home, { request: FIRST, brief: 'Try again.' })).toEqual({
-      outcome: 'refused',
-      reason: 'request_closed',
-    });
+    expect(await startWork(home, { reply: 'On it.', request: FIRST, brief: 'Try again.' })).toEqual(
+      {
+        outcome: 'refused',
+        reason: 'request_closed',
+      },
+    );
   });
 
   it('says no person wrote and gives the stream counters', async () => {
@@ -318,7 +332,7 @@ describe('a wake that only reports caused', () => {
 
     expect(reportWakes()[0]).toContain('No person wrote to you');
     expect(reportWakes()[0]).toContain(
-      'A person last wrote to you in the stream 4 minutes ago, and you have posted 1 message there since.',
+      'A person last wrote to you in the stream 4 minutes ago, and you and the work you handed over have posted 1 message there since.',
     );
   });
 
@@ -454,6 +468,121 @@ describe('what the engine reports for a task', () => {
   });
 });
 
+describe('a result the work posts in the stream itself', () => {
+  it('is broadcast from the thread, and the task’s other messages are not', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    slack.postSlackMessage.mockClear();
+
+    await work.postToUser('Looking at the logs now.', 'pm-agent');
+    await work.postWorkResult('The flaky test is fixed in PR 12.', 'pm-agent');
+
+    const sent = slack.postSlackMessage.mock.calls.map(([args]) => ({
+      channel: args.channel,
+      threadTs: args.threadTs,
+      text: args.text,
+      replyBroadcast: args.replyBroadcast,
+    }));
+    expect(sent).toEqual([
+      { channel: DM.id, threadTs: FIRST, text: 'Looking at the logs now.' },
+      {
+        channel: DM.id,
+        threadTs: FIRST,
+        text: 'The flaky test is fixed in PR 12.',
+        replyBroadcast: true,
+      },
+    ]);
+  });
+
+  // A broadcast posted while its thread shows `processing` keeps a stale "is working" under it in the stream.
+  it('clears the thread’s status, and waits for Slack to take that, before it posts', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    slack.postSlackMessage.mockClear();
+    // Slack has not answered any status call until the test lets it.
+    const pending: (() => void)[] = [];
+    status.setSlackThreadStatus.mockImplementation(
+      () => new Promise((resolve) => pending.push(() => resolve(true))),
+    );
+
+    const posting = work.postWorkResult('Fixed in PR 12.', 'pm-agent');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(status.setSlackThreadStatus).toHaveBeenCalledWith(DM.id, FIRST, '');
+    expect(slack.postSlackMessage).not.toHaveBeenCalled();
+
+    for (const answer of pending) answer();
+    await posting;
+
+    expect(slack.postSlackMessage).toHaveBeenCalledOnce();
+  });
+
+  it('is posted even when Slack never answers the status clear', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    slack.postSlackMessage.mockClear();
+    status.setSlackThreadStatus.mockImplementation(() => new Promise(() => {}));
+
+    const posting = work.postWorkResult('Fixed in PR 12.', 'pm-agent');
+    await vi.advanceTimersByTimeAsync(2_900);
+    expect(slack.postSlackMessage).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(200);
+    await posting;
+
+    expect(slack.postSlackMessage).toHaveBeenCalledOnce();
+  });
+
+  it('is recorded as in the stream, and the home is not woken to announce it', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+
+    await work.postWorkResult('The flaky test is fixed in PR 12.', 'pm-agent');
+    await work.recordResultInStream('Fixed in PR 12.');
+    await pass(RELAY_WINDOW_MS);
+
+    expect(work.metadata.outcome).toMatchObject({
+      state: 'done',
+      summary: 'Fixed in PR 12.',
+      in_stream: true,
+    });
+    expect(await outbox()).toEqual([]);
+    expect(reportWakes()).toEqual([]);
+    expect(await loadWorkRows(DM.id)).toEqual([
+      expect.objectContaining({ taskId: work.taskId, outcome: 'done', outcomeInStream: true }),
+    ]);
+    // It stands in for the home's announcement, so the quiet rule counts it as one.
+    expect((await loadChannelStore(DM.id))?.homeStream?.postsSince).toBe(1);
+  });
+
+  // A `done` no longer passes through the outbox, so it does not replace a report still waiting there: it withdraws it.
+  it('withdraws the task’s report still waiting for the home, and keeps its ask', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+
+    await work.reportOutcome('failed', 'No access to the CI logs.');
+    expect(await work.askHome('Worth telling the channel about the flaky test.')).toBe(true);
+    await pass(4_000);
+    await work.sendMessage('The person granted access in the thread.');
+    await work.postWorkResult('The flaky test is fixed in PR 12.', 'pm-agent');
+    await work.recordResultInStream('Fixed in PR 12.');
+    await pass(RELAY_URGENT_WINDOW_MS);
+
+    expect(reportWakes()).toEqual([]);
+    expect(askWakes()).toHaveLength(1);
+    expect(askWakes()[0]).toContain('flaky test');
+    expect(askWakes()[0]).not.toContain('outcome="failed"');
+  });
+
+  it('leaves a report that needs the person, or says the work stopped short, to the home', async () => {
+    const first = await workStartedFor(FIRST, 'CI on main');
+    const second = await workStartedFor(SECOND, 'Vendor list');
+
+    await first.reportOutcome('needs_input', 'Which branch?');
+    await second.reportOutcome('failed', 'No access to the billing system.');
+    await pass(RELAY_URGENT_WINDOW_MS);
+
+    expect(reportWakes()).toHaveLength(1);
+    expect(reportWakes()[0]).toContain('outcome="needs_input"');
+    expect(reportWakes()[0]).toContain('outcome="failed"');
+    expect(first.metadata.outcome?.in_stream).toBeUndefined();
+  });
+});
+
 describe('who reports', () => {
   it('records nothing for a task that no home started', async () => {
     const task = await Task.create();
@@ -512,7 +641,9 @@ describe('a work task asking the home', () => {
     expect(await outbox()).toEqual([]);
     const home = expectDefined(activeTasks.get(parked));
     expect(home.metadata.home?.open_ts ?? []).toEqual([]);
-    expect(await startWork(home, { request: FIRST, brief: 'Fix Android too.' })).toEqual({
+    expect(
+      await startWork(home, { reply: 'On it.', request: FIRST, brief: 'Fix Android too.' }),
+    ).toEqual({
       outcome: 'refused',
       reason: 'request_closed',
     });

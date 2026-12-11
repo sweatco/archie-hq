@@ -233,7 +233,7 @@ describe('a home whose session has served its number of activations', () => {
 
     expect(live.metadata.home?.open_ts ?? []).toEqual([]);
     const asked = expectDefined(live.metadata.home?.seen_ts.at(-1));
-    expect(await startWork(live, { request: asked, brief: 'Do it.' })).toEqual({
+    expect(await startWork(live, { reply: 'On it.', request: asked, brief: 'Do it.' })).toEqual({
       outcome: 'refused',
       reason: 'request_closed',
     });

@@ -1261,6 +1261,30 @@ describe('fetchChannelHistory — public only, chronological', () => {
 
     expect(messages.map((m) => m.ownText)).toEqual(['private but ours']);
   });
+
+  // A conversation's record reads its stream from here, and finished work a home started is posted there as a broadcast thread reply.
+  it("keeps Archie's broadcast thread reply as Archie's message in the stream", async () => {
+    slackApi.conversations.history.mockResolvedValue({
+      messages: [
+        rawMsg({
+          ts: '2.0',
+          thread_ts: '1.0',
+          subtype: 'thread_broadcast',
+          user: BOT_USER,
+          bot_id: BOT_ID,
+          text: 'Fixed in PR 12.',
+        }),
+        rawMsg({ ts: '1.0', user: 'U1', text: 'can you fix CI?' }),
+      ],
+    });
+
+    const { messages } = await client.fetchChannelHistory('C_pub');
+
+    expect(messages.map((m) => [m.ts, m.user.id, m.user.realName, m.ownText])).toEqual([
+      ['1.0', 'U1', 'Real U1', 'can you fix CI?'],
+      ['2.0', BOT_USER, `Real ${BOT_USER}`, 'Fixed in PR 12.'],
+    ]);
+  });
 });
 
 describe('listBotChannels — public memberships only', () => {

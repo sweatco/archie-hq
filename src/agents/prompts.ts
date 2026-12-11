@@ -346,8 +346,8 @@ export function renderHomeNote(note: string): string {
 function streamCountersLine(stream: StreamCounters): string {
   const posts = `${stream.postsSince} message${stream.postsSince === 1 ? '' : 's'}`;
   return stream.minutesSinceRequest === undefined
-    ? `Nobody has written to you in the stream since reports began, and you have posted ${posts} there.`
-    : `A person last wrote to you in the stream ${stream.minutesSinceRequest} minute${stream.minutesSinceRequest === 1 ? '' : 's'} ago, and you have posted ${posts} there since.`;
+    ? `Nobody has written to you in the stream since reports began, and you and the work you handed over have posted ${posts} there.`
+    : `A person last wrote to you in the stream ${stream.minutesSinceRequest} minute${stream.minutesSinceRequest === 1 ? '' : 's'} ago, and you and the work you handed over have posted ${posts} there since.`;
 }
 
 export const AGENT_PROMPTS = {
@@ -443,16 +443,18 @@ export const AGENT_PROMPTS = {
       .join('\n\n'),
 
   /**
-   * The first wake of a work task that a conversation's home started with `start_work`: the request as it was written, then the home's brief. `entries` is empty when the thread could not be taken in, and the task is then sent to read it.
+   * The first wake of a work task that a conversation's home started with `start_work`: the request as it was written, then the home's brief. `entries` is empty when the thread could not be taken in, and the task is then sent to read it. `reply` is the first reply already posted in the thread as this task's own, absent when it could not be posted.
    */
-  startedWork: (brief: string, entries: readonly string[]): string =>
+  startedWork: (brief: string, entries: readonly string[], reply?: string): string =>
     [
       "New task. This conversation's home, the Archie task that answers its top-level messages, handed you a request. The thread under that request is yours: answer there.",
       entries.length === 0
         ? 'The request is the message that opens your thread. Read the thread with read_thread before you start.'
         : `This is what arrived:\n\n${block(entries)}`,
       renderWorkBrief(brief),
-      'Handle it.',
+      reply
+        ? `Your first reply is already in the thread, posted as yours: "${reply}". Do not acknowledge the request again. Handle it.`
+        : 'Handle it.',
     ].join('\n\n'),
 
   recovery:

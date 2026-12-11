@@ -141,6 +141,8 @@ export interface WorkOutcomeRecord {
   state: WorkOutcome;
   summary: string;
   at: string;
+  /** The task posted this `done` in the main conversation itself, so the home was not told. */
+  in_stream?: true;
 }
 
 /** Which bound a home's SDK session passed: a number of activations, a context size, or a day without a word. */

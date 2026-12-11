@@ -56,6 +56,7 @@ const slack = vi.hoisted(() => ({
   fetchSlackThread: vi.fn<typeof import('../../connectors/slack/client.js').fetchSlackThread>(),
   addReaction: vi.fn<typeof import('../../connectors/slack/client.js').addReaction>(),
   removeReaction: vi.fn<typeof import('../../connectors/slack/client.js').removeReaction>(),
+  postSlackMessage: vi.fn<typeof import('../../connectors/slack/client.js').postSlackMessage>(),
 }));
 vi.mock('../../connectors/slack/client.js', async (original) => ({
   ...(await original<typeof import('../../connectors/slack/client.js')>()),
@@ -63,6 +64,11 @@ vi.mock('../../connectors/slack/client.js', async (original) => ({
   // The real predicate needs the bot's own team from a live Slack client.
   isExternalUser: (user: { teamId?: string }) => user.teamId === 'T_EXTERNAL',
 }));
+const status = vi.hoisted(() => ({
+  setSlackThreadStatus:
+    vi.fn<typeof import('../../connectors/slack/status.js').setSlackThreadStatus>(),
+}));
+vi.mock('../../connectors/slack/status.js', () => status);
 
 import { MessageQueue } from '../../agents/message-queue.js';
 import { AGENT_PROMPTS } from '../../agents/prompts.js';
@@ -85,6 +91,7 @@ const REQUEST = '1764763200.000100';
 const LATER = '1764763260.000200';
 const BRIEF =
   'Igor wants the two billing vendors compared on price and on EU invoicing. He ruled out Vendor C yesterday.';
+const REPLY = 'On it: comparing the two vendors now.';
 
 const IGOR: SlackAuthor = {
   id: 'U07IGOR001',
@@ -143,6 +150,10 @@ beforeEach(async () => {
   slack.addReaction.mockResolvedValue(undefined);
   slack.removeReaction.mockReset();
   slack.removeReaction.mockResolvedValue(undefined);
+  slack.postSlackMessage.mockReset();
+  slack.postSlackMessage.mockResolvedValue('1764763201.000900');
+  status.setSlackThreadStatus.mockReset();
+  status.setSlackThreadStatus.mockResolvedValue(false);
   delivered = vi.spyOn(MessageQueue.prototype, 'addMessage');
 });
 
@@ -159,6 +170,7 @@ describe('starting work for a request', () => {
     const home = await homeWokenBy(REQUEST);
 
     const result = await startWork(home, {
+      reply: REPLY,
       request: `msg:${REQUEST}`,
       brief: BRIEF,
       title: 'Compare billing vendors',
@@ -189,7 +201,7 @@ describe('starting work for a request', () => {
   it('wakes the work task with the request as it was written and the brief', async () => {
     const home = await homeWokenBy(REQUEST);
 
-    const result = await startWork(home, { request: REQUEST, brief: BRIEF });
+    const result = await startWork(home, { reply: REPLY, request: REQUEST, brief: BRIEF });
 
     const wake = expectDefined(delivered.mock.calls.at(-1))[0];
     expect(wake).toContain('Compare the two vendors');
@@ -206,6 +218,7 @@ describe('starting work for a request', () => {
     const home = await homeWokenBy(REQUEST);
 
     const result = await startWork(home, {
+      reply: REPLY,
       request: REQUEST,
       brief: BRIEF,
       title: 'Compare billing vendors',
@@ -226,6 +239,7 @@ describe('starting work for a request', () => {
     const home = await homeWokenBy(REQUEST);
 
     const result = await startWork(home, {
+      reply: REPLY,
       request: REQUEST,
       brief: BRIEF,
       title: '  Fix: the export/button!  ',
@@ -242,7 +256,12 @@ describe('starting work for a request', () => {
     );
     const home = await homeWokenBy(REQUEST, CHANNEL);
 
-    const result = await startWork(home, { request: REQUEST, brief: BRIEF, title: 'Vendors' });
+    const result = await startWork(home, {
+      reply: REPLY,
+      request: REQUEST,
+      brief: BRIEF,
+      title: 'Vendors',
+    });
 
     const work = expectDefined(activeTasks.get((result as { taskId: string }).taskId));
     expect(work.metadata.default_channel).toBe(`slack:${CHANNEL.id}:${REQUEST}`);
@@ -259,7 +278,7 @@ describe('starting work for a request', () => {
     const home = await homeWokenBy(REQUEST, CHANNEL);
     Object.assign(expectDefined(home.metadata.home), { isShared: true, warnedUsers: [IGOR.id] });
 
-    const result = await startWork(home, { request: REQUEST, brief: BRIEF });
+    const result = await startWork(home, { reply: REPLY, request: REQUEST, brief: BRIEF });
 
     const work = expectDefined(activeTasks.get((result as { taskId: string }).taskId));
     const thread = work.metadata.channels[`slack:${CHANNEL.id}:${REQUEST}`] as SlackChannel;
@@ -271,7 +290,7 @@ describe('starting work for a request', () => {
   it('passes the acknowledgment to the work task', async () => {
     const home = await homeWokenBy(REQUEST);
 
-    const result = await startWork(home, { request: REQUEST, brief: BRIEF });
+    const result = await startWork(home, { reply: REPLY, request: REQUEST, brief: BRIEF });
     const work = expectDefined(activeTasks.get((result as { taskId: string }).taskId));
 
     expect(home.metadata.home?.ack_ts).toBeUndefined();
@@ -289,7 +308,7 @@ describe('starting work for a request', () => {
     const home = await homeWokenBy(REQUEST);
     const append = vi.spyOn(Task.prototype, 'append').mockRejectedValueOnce(new Error('disk'));
 
-    const result = await startWork(home, { request: REQUEST, brief: BRIEF });
+    const result = await startWork(home, { reply: REPLY, request: REQUEST, brief: BRIEF });
     append.mockRestore();
 
     expect(result.outcome).toBe('started');
@@ -299,12 +318,56 @@ describe('starting work for a request', () => {
   });
 });
 
+describe('the first reply', () => {
+  // In a DM, a status set on the request while its thread has no reply pulls the person's view into that thread.
+  it('is in the thread before the task wakes and before any status goes out', async () => {
+    const home = await homeWokenBy(REQUEST);
+    const wakesBefore = delivered.mock.calls.length;
+
+    await startWork(home, { reply: REPLY, request: REQUEST, brief: BRIEF });
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(slack.postSlackMessage).toHaveBeenCalledOnce();
+    const [sent] = expectDefined(slack.postSlackMessage.mock.calls[0]);
+    expect(sent).toMatchObject({ channel: DM.id, threadTs: REQUEST, text: REPLY });
+    expect(sent.replyBroadcast).toBeUndefined();
+    const posted = expectDefined(slack.postSlackMessage.mock.invocationCallOrder[0]);
+    const woken = expectDefined(delivered.mock.invocationCallOrder[wakesBefore]);
+    expect(posted).toBeLessThan(woken);
+    // The wake sets the thread's status; it must find the reply already there.
+    expect(status.setSlackThreadStatus).toHaveBeenCalledWith(DM.id, REQUEST, expect.any(String));
+    for (const order of status.setSlackThreadStatus.mock.invocationCallOrder) {
+      expect(posted).toBeLessThan(order);
+    }
+    const wake = expectDefined(delivered.mock.calls.at(-1))[0];
+    expect(wake).toContain(`"${REPLY}"`);
+    expect(wake).toContain('Do not acknowledge the request again');
+  });
+
+  it('does not stop the work when it cannot be posted', async () => {
+    const home = await homeWokenBy(REQUEST);
+    slack.postSlackMessage.mockRejectedValueOnce(new Error('channel_not_found'));
+
+    const result = await startWork(home, { reply: REPLY, request: REQUEST, brief: BRIEF });
+
+    expect(result.outcome).toBe('started');
+    const wake = expectDefined(delivered.mock.calls.at(-1))[0];
+    expect(wake).toContain(BRIEF);
+    // The task is not told of a reply the thread does not have.
+    expect(wake).not.toContain(REPLY);
+  });
+});
+
 describe('one task per request', () => {
   it('starts nothing new when asked again for the same message', async () => {
     const home = await homeWokenBy(REQUEST);
 
-    const first = await startWork(home, { request: REQUEST, brief: BRIEF });
-    const second = await startWork(home, { request: REQUEST, brief: 'A different brief' });
+    const first = await startWork(home, { reply: REPLY, request: REQUEST, brief: BRIEF });
+    const second = await startWork(home, {
+      reply: REPLY,
+      request: REQUEST,
+      brief: 'A different brief',
+    });
 
     expect(first.outcome).toBe('started');
     expect(second).toEqual({
@@ -319,8 +382,8 @@ describe('one task per request', () => {
     const home = await homeWokenBy(REQUEST);
 
     const results = await Promise.all([
-      startWork(home, { request: REQUEST, brief: BRIEF }),
-      startWork(home, { request: REQUEST, brief: BRIEF }),
+      startWork(home, { reply: REPLY, request: REQUEST, brief: BRIEF }),
+      startWork(home, { reply: REPLY, request: REQUEST, brief: BRIEF }),
     ]);
 
     expect(results.map((result) => result.outcome).sort()).toEqual(['already_started', 'started']);
@@ -332,8 +395,8 @@ describe('one task per request', () => {
     await homeWokenBy(LATER);
 
     const results = await Promise.all([
-      startWork(home, { request: REQUEST, brief: BRIEF }),
-      startWork(home, { request: LATER, brief: BRIEF }),
+      startWork(home, { reply: REPLY, request: REQUEST, brief: BRIEF }),
+      startWork(home, { reply: REPLY, request: LATER, brief: BRIEF }),
     ]);
 
     expect(results.map((result) => result.outcome)).toEqual(['started', 'started']);
@@ -347,7 +410,7 @@ describe('one task per request', () => {
     await owner.append(requestThread(REQUEST));
     await owner.save(true);
 
-    const result = await startWork(home, { request: REQUEST, brief: BRIEF });
+    const result = await startWork(home, { reply: REPLY, request: REQUEST, brief: BRIEF });
 
     expect(result).toEqual({ outcome: 'thread_taken', taskId: owner.taskId });
     expect(await startedTaskIds()).toEqual([]);
@@ -358,7 +421,7 @@ describe('what work can be started for', () => {
   it('refuses a caller that is not a home', async () => {
     const ordinary = await Task.create();
 
-    expect(await startWork(ordinary, { request: REQUEST, brief: BRIEF })).toEqual({
+    expect(await startWork(ordinary, { reply: REPLY, request: REQUEST, brief: BRIEF })).toEqual({
       outcome: 'refused',
       reason: 'not_a_home',
     });
@@ -368,10 +431,10 @@ describe('what work can be started for', () => {
   // No chains: the task a home starts is an ordinary one.
   it('refuses a task that a home started', async () => {
     const home = await homeWokenBy(REQUEST);
-    const started = await startWork(home, { request: REQUEST, brief: BRIEF });
+    const started = await startWork(home, { reply: REPLY, request: REQUEST, brief: BRIEF });
     const work = expectDefined(activeTasks.get((started as { taskId: string }).taskId));
 
-    expect(await startWork(work, { request: REQUEST, brief: BRIEF })).toEqual({
+    expect(await startWork(work, { reply: REPLY, request: REQUEST, brief: BRIEF })).toEqual({
       outcome: 'refused',
       reason: 'not_a_home',
     });
@@ -380,7 +443,7 @@ describe('what work can be started for', () => {
   it('refuses a message the home was never handed', async () => {
     const home = await homeWokenBy(REQUEST);
 
-    expect(await startWork(home, { request: LATER, brief: BRIEF })).toEqual({
+    expect(await startWork(home, { reply: REPLY, request: LATER, brief: BRIEF })).toEqual({
       outcome: 'refused',
       reason: 'unknown_request',
     });
@@ -395,7 +458,7 @@ describe('what work can be started for', () => {
     await reopened.sendMessage(AGENT_PROMPTS.recovery);
 
     expect(reopened.metadata.home?.seen_ts).toContain(REQUEST);
-    expect(await startWork(reopened, { request: REQUEST, brief: BRIEF })).toEqual({
+    expect(await startWork(reopened, { reply: REPLY, request: REQUEST, brief: BRIEF })).toEqual({
       outcome: 'refused',
       reason: 'request_closed',
     });
@@ -410,7 +473,7 @@ describe('what work can be started for', () => {
     const home = await homeWokenBy(REQUEST);
     slack.fetchSlackThread.mockResolvedValue(requestThread(REQUEST, { author }));
 
-    expect(await startWork(home, { request: REQUEST, brief: BRIEF })).toEqual({
+    expect(await startWork(home, { reply: REPLY, request: REQUEST, brief: BRIEF })).toEqual({
       outcome: 'refused',
       reason: 'not_a_person',
     });
@@ -421,7 +484,7 @@ describe('what work can be started for', () => {
     const home = await homeWokenBy(REQUEST);
     slack.fetchSlackThread.mockResolvedValue({ ...requestThread(REQUEST), messages: [] });
 
-    expect(await startWork(home, { request: REQUEST, brief: BRIEF })).toEqual({
+    expect(await startWork(home, { reply: REPLY, request: REQUEST, brief: BRIEF })).toEqual({
       outcome: 'refused',
       reason: 'request_unreadable',
     });
@@ -476,9 +539,9 @@ describe('across a restart', () => {
     await recovered.sendMessage(AGENT_PROMPTS.recovery);
 
     expect(recovered).not.toBe(before);
-    expect((await startWork(recovered, { request: REQUEST, brief: BRIEF })).outcome).toBe(
-      'started',
-    );
+    expect(
+      (await startWork(recovered, { reply: REPLY, request: REQUEST, brief: BRIEF })).outcome,
+    ).toBe('started');
   });
 
   // A crash after the task was written and before it was woken. Startup recovery wakes every task that is `in_progress`, and the spawn carries the brief from `started_by`.

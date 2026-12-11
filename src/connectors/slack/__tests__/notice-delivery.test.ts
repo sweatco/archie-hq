@@ -68,3 +68,20 @@ describe('bounded Slack notice delivery with the real WebClient', () => {
     expect(expectDefined(fetchMock.mock.calls[0])[1]?.signal).toBeUndefined();
   });
 });
+
+describe('a thread reply', () => {
+  const sentFields = (): URLSearchParams =>
+    new URLSearchParams(String(expectDefined(fetchMock.mock.calls[0])[1]?.body));
+
+  it('is shown in the main conversation only when asked to be', async () => {
+    fetchMock.mockImplementation(async () => Response.json({ ok: true, ts: '1.0' }));
+    await postSlackMessage({ channel: 'D1', threadTs: '0.1', text: 'Done.', replyBroadcast: true });
+    expect(sentFields().get('thread_ts')).toBe('0.1');
+    expect(sentFields().get('reply_broadcast')).toBe('true');
+
+    fetchMock.mockClear();
+    await postSlackMessage({ channel: 'D1', threadTs: '0.1', text: 'Working on it.' });
+    expect(sentFields().get('thread_ts')).toBe('0.1');
+    expect(sentFields().has('reply_broadcast')).toBe(false);
+  });
+});

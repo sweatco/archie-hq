@@ -219,6 +219,32 @@ describe('prompt section', () => {
     expect(section).toContain('`needs_input` (it waits on a person in its thread)');
   });
 
+  // The work posted the result in the main conversation itself; a home that repeats it says it twice.
+  it('marks a result that is already in the main conversation, and the stream shows it as Archie’s', async () => {
+    fetchChannelHistory.mockResolvedValue({
+      channel: { id: 'C1', name: 'c1' },
+      // The broadcast copy of a thread reply: its own ts in the stream, by Archie's bot user.
+      messages: [
+        message('1790000100.000100', 'Fixed in PR 12.', {
+          id: 'U_ARCHIE',
+          realName: 'Archie',
+          isBot: true,
+        }),
+      ],
+    });
+    loadWorkRows.mockResolvedValue([
+      row('task-other', { title: 'Fix login', outcome: 'done', outcomeInStream: true }),
+      row('task-third', { title: 'Vendor comparison', outcome: 'done' }),
+    ]);
+
+    const section = await buildConversationRecordPromptSection(metadata());
+
+    expect(section).toContain('outcome="done" in_stream="true" title="Fix login"');
+    expect(section).toContain('outcome="done" title="Vendor comparison"');
+    expect(section).toContain('already there: do not repeat it');
+    expect(section).toContain('by="Archie">Fixed in PR 12.</message>');
+  });
+
   it('cannot be closed or forged from inside a message, a name or a reply', async () => {
     fetchChannelHistory.mockResolvedValue({
       channel: { id: 'C1', name: 'c1' },

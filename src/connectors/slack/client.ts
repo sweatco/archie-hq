@@ -229,6 +229,8 @@ export async function postSlackMessage(
     footer?: string;
     correlationId?: string;
     actions?: unknown[];
+    /** With `threadTs`: also show the reply in the conversation's main stream. */
+    replyBroadcast?: boolean;
   },
   notice = false,
 ): Promise<string | undefined> {
@@ -247,9 +249,14 @@ export async function postSlackMessage(
   }
   if (args.actions?.length) blocks.push({ type: 'actions', elements: args.actions });
   const sender = args.correlationId ? createFailFastSlackClient(15_000) : client;
+  const threading = !threadTs
+    ? {}
+    : args.replyBroadcast
+      ? { thread_ts: threadTs, reply_broadcast: true }
+      : { thread_ts: threadTs };
   const result = await sender.chat.postMessage({
     channel,
-    ...(threadTs ? { thread_ts: threadTs } : {}),
+    ...threading,
     text: renderedText,
     blocks,
     ...(args.correlationId

@@ -25,6 +25,16 @@ describe('the first wake of started work', () => {
     expect(wake).toContain('Read the thread with read_thread before you start');
     expect(wake).toContain('Compare them on price.');
   });
+
+  it('says the first reply is already in the thread, so the task does not acknowledge again', () => {
+    const wake = AGENT_PROMPTS.startedWork('Compare them on price.', [REQUEST_LINE], 'On it.');
+
+    expect(wake).toContain('Your first reply is already in the thread, posted as yours: "On it."');
+    expect(wake).toContain('Do not acknowledge the request again');
+    expect(AGENT_PROMPTS.startedWork('Compare them on price.', [REQUEST_LINE])).not.toContain(
+      'first reply',
+    );
+  });
 });
 
 describe('the brief block', () => {

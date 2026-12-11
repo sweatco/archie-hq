@@ -68,6 +68,8 @@ export interface ChannelWorkRow {
   lastReply?: string;
   /** How the work stands, while the task's last report still holds. Only on work a home started. */
   outcome?: WorkOutcome;
+  /** The outcome is a result the task posted in the main conversation itself. */
+  outcomeInStream?: true;
 }
 
 /**
