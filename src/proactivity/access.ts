@@ -2,15 +2,9 @@
 import type { InitiativeStore } from './store.js';
 import type { ObservationSlack } from './slack.js';
 import { logger } from '../system/logger.js';
-import { slackErrorCode } from '../connectors/slack/api-errors.js';
+import { AdmissionDeferred } from './model.js';
 
-const TRANSIENT_SLACK_ERRORS = new Set([
-  'ratelimited',
-  'internal_error',
-  'fatal_error',
-  'service_unavailable',
-  'request_timeout',
-]);
+export class AccessUnavailable extends AdmissionDeferred {}
 
 export class SourceAccess {
   constructor(
@@ -27,21 +21,21 @@ export class SourceAccess {
       if (!recipient) this.store.channel(channel, !!access, access?.shared ?? false);
       return access && (!recipient || access.recipientCanRead) ? 'allowed' : 'denied';
     } catch (error) {
-      const code = slackErrorCode(error);
-      const denied = code !== undefined && !TRANSIENT_SLACK_ERRORS.has(code);
-      // Without an answer from Slack, an allowed channel keeps its state; callers still fail closed.
-      if (!recipient && (denied || this.store.attention.channelProgress(channel)?.allowed !== 1))
+      // Callers fail closed on 'unavailable', so an allowed channel keeps its state.
+      if (!recipient && this.store.attention.channelProgress(channel)?.allowed !== 1)
         this.store.channel(channel, false, false, 'Access lookup failed; coverage unknown');
-      logger.warn(
-        'initiative',
-        `Access ${denied ? 'denied' : 'unavailable'} for ${channel}`,
-        error,
-      );
-      return denied ? 'denied' : 'unavailable';
+      logger.warn('initiative', `Access unavailable for ${channel}`, error);
+      return 'unavailable';
     }
   }
 
   async check(channel: string, recipient?: string): Promise<boolean> {
     return (await this.evaluate(channel, recipient)) === 'allowed';
+  }
+
+  async checkOrDefer(channel: string, recipient?: string): Promise<boolean> {
+    const access = await this.evaluate(channel, recipient);
+    if (access === 'unavailable') throw new AccessUnavailable(`Access unavailable for ${channel}`);
+    return access === 'allowed';
   }
 }

@@ -8,7 +8,7 @@ import { InitiativeStore } from '../store.js';
 import { InitiativeService, nextMorning, notificationWindow } from '../service.js';
 import { SourceCollector } from '../collection.js';
 import { SourceAccess } from '../access.js';
-import { AdmissionDeferred, type BackgroundModel } from '../model.js';
+import type { BackgroundModel } from '../model.js';
 import type { ObservationSlack } from '../slack.js';
 import type { TaskMetadata } from '../../types/task.js';
 import { expectDefined } from '../../test-support/assertions.js';
@@ -916,55 +916,29 @@ describe('Slack channel checks', () => {
       code: 'slack_webapi_rate_limited_error',
       retryAfter: 30,
     });
-  const platformError = (code: string) =>
-    Object.assign(new Error(`An API error occurred: ${code}`), {
-      code: 'slack_webapi_platform_error',
-      data: { ok: false, error: code },
-    });
-  const channelState = () => ({
-    channels: store['rows']('SELECT id, allowed, shared, gap FROM channels'),
-    gaps: store['rows']('SELECT * FROM coverage_gaps'),
-    threads: store['rows']('SELECT channel, thread, generation FROM threads'),
-    observations: store['rows']('SELECT id, valid FROM observations'),
-    matters: store['rows']('SELECT id, valid FROM matters'),
-    deliveries: store['rows']('SELECT id, state FROM deliveries'),
-  });
 
-  it.each([
-    ['a client rate limit', rateLimited],
-    ['a transient Slack code', () => platformError('ratelimited')],
-  ])('keeps an allowed channel unchanged when its lookup fails with %s', async (_, failure) => {
+  it('keeps an allowed channel unchanged when its lookup gets no answer', async () => {
     await investigate();
     expect(store.deliveries('pending')).toHaveLength(1);
+    const channelState = () => ({
+      channels: store['rows']('SELECT id, allowed, shared, gap FROM channels'),
+      gaps: store['rows']('SELECT * FROM coverage_gaps'),
+      threads: store['rows']('SELECT channel, thread, generation FROM threads'),
+      observations: store['rows']('SELECT id, valid FROM observations'),
+      matters: store['rows']('SELECT id, valid FROM matters'),
+      deliveries: store['rows']('SELECT id, state FROM deliveries'),
+    });
     const before = channelState();
-    vi.mocked(slack.inspect).mockRejectedValue(failure());
+    vi.mocked(slack.inspect).mockRejectedValue(rateLimited());
     expect(await new SourceAccess(store, slack).evaluate('C1')).toBe('unavailable');
     expect(channelState()).toEqual(before);
   });
 
-  it('invalidates a channel when Slack reports it missing', async () => {
-    const id = await investigate();
-    vi.mocked(slack.inspect).mockRejectedValue(platformError('channel_not_found'));
-    expect(await new SourceAccess(store, slack).evaluate('C1')).toBe('denied');
-    expect(allowed()).toBe(0);
-    expect(store.matter(id)?.valid).toBe(false);
-    expect(store.deliveries('pending')).toEqual([]);
-    expect(store.deliveries('cancelled')).toHaveLength(1);
-  });
-
-  it('keeps a channel that is not allowed out of use when its lookup fails', async () => {
+  it('keeps a channel that is not allowed out of use when its lookup gets no answer', async () => {
     store.channel('C1', false, false);
     vi.mocked(slack.inspect).mockRejectedValue(rateLimited());
     expect(await new SourceAccess(store, slack).evaluate('C1')).toBe('unavailable');
     expect(allowed()).toBe(0);
-  });
-
-  it('defers collection while its access lookup gets no answer', async () => {
-    vi.mocked(slack.inspect).mockRejectedValue(rateLimited());
-    await expect(
-      new SourceCollector(store, slack).collect('C1', NOW, new AbortController().signal),
-    ).rejects.toBeInstanceOf(AdmissionDeferred);
-    expect(allowed()).toBe(1);
   });
 
   it('defers a dirty thread for an hour while its access lookup gets no answer', async () => {
@@ -977,7 +951,17 @@ describe('Slack channel checks', () => {
     expect(store.dirty(16, NOW + 3_600_000).map((s) => s.thread)).toEqual([TS]);
   });
 
-  it('holds a draft whose recipient check fails and sends it once the check succeeds', async () => {
+  it('retries an investigation in an hour while its access lookup gets no answer', async () => {
+    const id = await extract();
+    vi.mocked(slack.inspect).mockRejectedValue(rateLimited());
+    await service.tick(NOW + 60_000);
+    expect(store.explain(id).decisions[0]).toMatchObject({
+      code: 'source_unavailable',
+      nextDue: NOW + 60_000 + 3_600_000,
+    });
+  });
+
+  it('holds a draft whose recipient check gets no answer and sends it later', async () => {
     await investigate();
     service.config.mode = 'live';
     const [draft] = store.deliveries('pending');
@@ -990,11 +974,73 @@ describe('Slack channel checks', () => {
     expect(store.delivery(draft.id)?.state).toBe('pending');
     vi.mocked(slack.inspect).mockResolvedValue({ shared: false, recipientCanRead: true });
     await service.deliver(NOW + 120_000);
-    expect(slack.send).toHaveBeenCalledTimes(1);
     expect(store.delivery(draft.id)?.state).toBe('sent');
   });
 
-  it('cancels a draft whose matter is no longer valid even when a later source check is unavailable', async () => {
+  it('holds a draft whose source lookup gets no answer and delivers the others', async () => {
+    store.channel('C2', true, false);
+    for (const channel of ['C1', 'C2'])
+      store.record(
+        { channel, thread: TS, ts: TS, version: TS, author: 'U1', text: 'I will release Friday' },
+        NOW,
+      );
+    vi.mocked(slack.inspect).mockResolvedValue({ shared: false, recipientCanRead: true });
+    vi.mocked(slack.page).mockImplementation(async (channel) => ({
+      messages: store.snapshot(channel, TS)?.evidence ?? [],
+    }));
+    vi.mocked(model.complete).mockImplementation(async (request) => {
+      const input = request.input as {
+        threads?: Array<{ channel: string; thread: string; evidence: Array<{ id: number }> }>;
+        matter?: { evidence: number[] };
+      };
+      if (!input.threads)
+        return {
+          resolved: false,
+          help: 'I can prepare the release checklist.',
+          public: false,
+          evidence: input.matter?.evidence ?? [],
+        };
+      return {
+        threads: input.threads.map((thread) => {
+          const evidence = thread.evidence.map((e) => e.id);
+          return {
+            channel: thread.channel,
+            thread: thread.thread,
+            observations: [],
+            matters: [
+              {
+                key: 'release',
+                title: `Release ${thread.channel}`,
+                detail: 'Release Friday',
+                evidence,
+                state: 'open',
+                owner: 'U1',
+                deadline: { date: '2026-10-20', time: '11:01', timeZone: 'Europe/Lisbon' },
+                explicit: true,
+              },
+            ],
+          };
+        }),
+      } as never;
+    });
+    store.schedule('extract', 'global', NOW);
+    await service.tick(NOW);
+    service.config.mode = 'live';
+    const drafts = store.deliveries('pending');
+    expect(drafts).toHaveLength(2);
+    vi.mocked(slack.inspect).mockImplementation(async (channel) => {
+      if (channel === 'C1') throw rateLimited();
+      return { shared: false, recipientCanRead: true };
+    });
+    await service.deliver(NOW + 120_000);
+    const states = Object.fromEntries(
+      drafts.map((d) => [store.matter(d.matters[0])?.channel ?? '', store.delivery(d.id)?.state]),
+    );
+    expect(states).toEqual({ C1: 'pending', C2: 'sent' });
+    expect(allowed()).toBe(1);
+  });
+
+  it('cancels a draft whose matter is no longer valid even when a later lookup gets no answer', async () => {
     const id = await extract();
     const thread = '1792490402.000001';
     store.record(
@@ -1039,27 +1085,13 @@ describe('Slack channel checks', () => {
     service.config.mode = 'live';
     const [draft] = store.deliveries('pending');
     store['run']('UPDATE matters SET valid=0 WHERE id=?', id);
-    vi.mocked(slack.inspect).mockImplementation(async (channel, recipient) => {
-      if (recipient && channel === 'C1') throw rateLimited();
+    vi.mocked(slack.inspect).mockImplementation(async (_channel, recipient) => {
+      if (recipient) throw rateLimited();
       return { shared: false, recipientCanRead: true };
     });
     await service.deliver(NOW + 120_000);
     expect(slack.send).not.toHaveBeenCalled();
     expect(store.delivery(draft.id)?.state).toBe('cancelled');
-  });
-
-  it('holds a draft whose source lookup fails without an answer', async () => {
-    await investigate();
-    service.config.mode = 'live';
-    const [draft] = store.deliveries('pending');
-    vi.mocked(slack.inspect).mockRejectedValue(rateLimited());
-    await expect(service.deliver(NOW + 60_000)).rejects.toBeInstanceOf(AdmissionDeferred);
-    expect(slack.send).not.toHaveBeenCalled();
-    expect(store.delivery(draft.id)?.state).toBe('pending');
-    expect(allowed()).toBe(1);
-    vi.mocked(slack.inspect).mockResolvedValue({ shared: false, recipientCanRead: true });
-    await service.deliver(NOW + 120_000);
-    expect(store.delivery(draft.id)?.state).toBe('sent');
   });
 
   it('checks the owner once for a suggestion and its private recipient', async () => {

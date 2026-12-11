@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { CapabilityProposal, TaskHandoffRecord, ThreadSnapshot } from './types.js';
 import type { InitiativeStore } from './store.js';
 import type { ProposalSlack } from './slack.js';
-import { SourceAccess } from './access.js';
+import { AccessUnavailable, SourceAccess } from './access.js';
 import { notificationWindow } from './service.js';
 import { proposalTaskId, proposalVersion } from './proposals.js';
 import { ordinaryTasks, taskRuntimeState, type ApprovedTaskRuntime } from './task-adapter.js';
@@ -68,7 +68,10 @@ export class ProposalHandoff {
           reason: 'Source access could not be verified',
         };
       if (refresh) {
-        const snapshot = await this.refresh(source);
+        const snapshot = await this.refresh(source).catch((error: unknown) => {
+          if (error instanceof AccessUnavailable) return null;
+          throw error;
+        });
         if (!snapshot || snapshot.gap)
           return { status: 'deferred', reason: 'Complete current source context is unavailable' };
       }

@@ -204,11 +204,7 @@ describe('durable prepared task starts', () => {
         expect(store.pendingProposalIds()).toHaveLength(1);
         await handoff.present(Date.now());
         if (scenario === 'access recovery') {
-          vi.mocked(slack.inspect).mockRejectedValueOnce(
-            Object.assign(new Error('not_in_channel'), {
-              data: { ok: false, error: 'not_in_channel' },
-            }),
-          );
+          vi.mocked(slack.inspect).mockResolvedValueOnce(null);
           await service.deliver(Date.now());
           expect(store.deliveries('cancelled')).toHaveLength(1);
           const suggestion = expectDefined(store.proposal(store.pendingProposalIds()[0]));

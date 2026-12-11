@@ -160,6 +160,22 @@ describe('public-source Slack boundary', () => {
     expect(f.api.conversations.history).not.toHaveBeenCalled();
   });
 
+  it('reads a missing channel as no access and rethrows a lookup that got no answer', async () => {
+    const slack = new PublicSlack();
+    f.api.conversations.info.mockRejectedValueOnce(
+      Object.assign(new Error('An API error occurred: channel_not_found'), {
+        data: { ok: false, error: 'channel_not_found' },
+      }),
+    );
+    expect(await slack.inspect('C1')).toBeNull();
+    const rateLimited = Object.assign(new Error('A rate limit was exceeded'), {
+      code: 'slack_webapi_rate_limited_error',
+      retryAfter: 30,
+    });
+    f.api.conversations.info.mockRejectedValueOnce(rateLimited);
+    await expect(slack.inspect('C1')).rejects.toBe(rateLimited);
+  });
+
   it('keeps shared public evidence source-local and independently verifies owner membership', async () => {
     const slack = new PublicSlack();
     f.api.conversations.info.mockResolvedValue({ channel: { ...channel, is_ext_shared: true } });
