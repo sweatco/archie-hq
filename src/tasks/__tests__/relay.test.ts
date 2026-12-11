@@ -60,6 +60,8 @@ const slack = vi.hoisted(() => ({
   postSlackMessage: vi.fn<typeof import('../../connectors/slack/client.js').postSlackMessage>(),
   postInteractiveToThread:
     vi.fn<typeof import('../../connectors/slack/client.js').postInteractiveToThread>(),
+  findCorrelatedReply:
+    vi.fn<typeof import('../../connectors/slack/client.js').findCorrelatedReply>(),
 }));
 vi.mock('../../connectors/slack/client.js', async (original) => ({
   ...(await original<typeof import('../../connectors/slack/client.js')>()),
@@ -191,6 +193,8 @@ beforeEach(async () => {
   slack.postSlackMessage.mockResolvedValue('1764763999.000900');
   slack.postInteractiveToThread.mockReset();
   slack.postInteractiveToThread.mockResolvedValue('1764763999.000901');
+  slack.findCorrelatedReply.mockReset();
+  slack.findCorrelatedReply.mockResolvedValue(undefined);
   status.setSlackThreadStatus.mockReset();
   status.setSlackThreadStatus.mockResolvedValue(false);
   spawn.spawnAgent.mockClear();
@@ -580,6 +584,136 @@ describe('a result the work posts in the stream itself', () => {
     expect(reportWakes()[0]).toContain('outcome="needs_input"');
     expect(reportWakes()[0]).toContain('outcome="failed"');
     expect(first.metadata.outcome?.in_stream).toBeUndefined();
+  });
+});
+
+// An unclear failure, such as a timeout after Slack took the message, must not put the result in the stream twice.
+describe('a work result is posted once', () => {
+  const RESULT = 'The flaky test is fixed in PR 12.';
+  const LANDED = '1764763999.000960';
+
+  /** The correlation ids of the result posts so far, oldest first. */
+  const resultKeys = () =>
+    slack.postSlackMessage.mock.calls
+      .map(([args]) => args)
+      .filter((args) => args.replyBroadcast)
+      .map((args) => args.correlationId);
+
+  it('carries a key on the post', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+
+    await work.postWorkResult(RESULT, 'pm-agent');
+
+    expect(resultKeys()).toEqual([expect.any(String)]);
+    expect(slack.findCorrelatedReply).not.toHaveBeenCalled();
+  });
+
+  it('succeeds when the post failed but Slack has it, and counts it once', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    slack.postSlackMessage.mockRejectedValueOnce(new Error('timeout'));
+    slack.findCorrelatedReply.mockResolvedValueOnce(LANDED);
+
+    await work.postWorkResult(RESULT, 'pm-agent');
+
+    expect(resultKeys()).toHaveLength(1);
+    expect(slack.findCorrelatedReply).toHaveBeenCalledOnce();
+    expect(slack.findCorrelatedReply.mock.calls[0]?.[0]).toMatchObject({
+      channel: DM.id,
+      threadTs: FIRST,
+      correlationId: resultKeys()[0],
+    });
+    expect((await loadChannelStore(DM.id))?.homeStream?.postsSince).toBe(1);
+  });
+
+  it('passes the error on when Slack does not have it, and a retry that finds it posts nothing', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    slack.postSlackMessage.mockRejectedValueOnce(new Error('timeout'));
+
+    await expect(work.postWorkResult(RESULT, 'pm-agent')).rejects.toThrow('timeout');
+    expect((await loadChannelStore(DM.id))?.homeStream?.postsSince ?? 0).toBe(0);
+
+    slack.findCorrelatedReply.mockResolvedValueOnce(LANDED);
+    await work.postWorkResult(RESULT, 'pm-agent');
+
+    expect(resultKeys()).toHaveLength(1);
+    expect(slack.findCorrelatedReply).toHaveBeenLastCalledWith(
+      expect.objectContaining({ correlationId: resultKeys()[0] }),
+    );
+    expect((await loadChannelStore(DM.id))?.homeStream?.postsSince).toBe(1);
+  });
+
+  it('posts again with the same key when a retry finds nothing', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    slack.postSlackMessage.mockRejectedValueOnce(new Error('timeout'));
+
+    await expect(work.postWorkResult(RESULT, 'pm-agent')).rejects.toThrow('timeout');
+    await work.postWorkResult(RESULT, 'pm-agent');
+
+    const keys = resultKeys();
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).toBe(keys[0]);
+    // Looked once after the failure, and once before posting again.
+    expect(slack.findCorrelatedReply).toHaveBeenCalledTimes(2);
+  });
+
+  it('passes the post error on and keeps the key when the lookup after it fails', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    slack.postSlackMessage.mockRejectedValueOnce(new Error('timeout'));
+    slack.findCorrelatedReply.mockRejectedValueOnce(new Error('replies unavailable'));
+
+    await expect(work.postWorkResult(RESULT, 'pm-agent')).rejects.toThrow('timeout');
+    expect((await loadChannelStore(DM.id))?.homeStream?.postsSince ?? 0).toBe(0);
+
+    slack.findCorrelatedReply.mockResolvedValueOnce(LANDED);
+    await work.postWorkResult(RESULT, 'pm-agent');
+
+    expect(resultKeys()).toHaveLength(1);
+    expect(slack.findCorrelatedReply).toHaveBeenLastCalledWith(
+      expect.objectContaining({ correlationId: resultKeys()[0] }),
+    );
+  });
+
+  it('posts nothing when the lookup before a retry fails, and keeps the key', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    slack.postSlackMessage.mockRejectedValueOnce(new Error('timeout'));
+    await expect(work.postWorkResult(RESULT, 'pm-agent')).rejects.toThrow('timeout');
+
+    slack.findCorrelatedReply.mockRejectedValueOnce(new Error('replies unavailable'));
+    await expect(work.postWorkResult(RESULT, 'pm-agent')).rejects.toThrow('replies unavailable');
+    expect(resultKeys()).toHaveLength(1);
+
+    await work.postWorkResult(RESULT, 'pm-agent');
+
+    const keys = resultKeys();
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).toBe(keys[0]);
+  });
+
+  it('gives the next result a new key once a post is confirmed', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+
+    await work.postWorkResult(RESULT, 'pm-agent');
+    await work.postWorkResult('And the follow-up is fixed too.', 'pm-agent');
+
+    const keys = resultKeys();
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).not.toBe(keys[0]);
+    expect(slack.findCorrelatedReply).not.toHaveBeenCalled();
+  });
+
+  it('gives the next result a new key once anything reaches the task', async () => {
+    const work = await workStartedFor(FIRST, 'CI on main');
+    slack.postSlackMessage.mockRejectedValueOnce(new Error('timeout'));
+    await expect(work.postWorkResult(RESULT, 'pm-agent')).rejects.toThrow('timeout');
+    slack.findCorrelatedReply.mockClear();
+
+    await work.sendMessage('The person asked for one more change in the thread.');
+    await work.postWorkResult('Done, with the change.', 'pm-agent');
+
+    const keys = resultKeys();
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).not.toBe(keys[0]);
+    expect(slack.findCorrelatedReply).not.toHaveBeenCalled();
   });
 });
 

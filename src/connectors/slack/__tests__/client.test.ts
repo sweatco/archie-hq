@@ -1963,3 +1963,62 @@ describe('channelReachability — a failed lookup is not a missing channel', () 
     expect(await client.isChannelReachable('C1')).toBe(reachable);
   });
 });
+
+describe('findCorrelatedReply', () => {
+  const tagged = (over: Record<string, unknown>) =>
+    rawMsg({
+      metadata: { event_type: 'archie_initiative', event_payload: { delivery: 'key-1' } },
+      ...over,
+    });
+  const lookup = () =>
+    client.findCorrelatedReply({
+      channel: 'D1',
+      threadTs: '10.0',
+      correlationId: 'key-1',
+      oldest: '9.0',
+    });
+
+  it('finds our own reply in the thread that carries the key', async () => {
+    slackApi.conversations.replies.mockResolvedValue({
+      messages: [
+        rawMsg({ ts: '10.0', user: 'U1', text: 'can you fix CI?' }),
+        tagged({ ts: '11.0', thread_ts: '10.0', user: BOT_USER, bot_id: BOT_ID }),
+      ],
+    });
+
+    expect(await lookup()).toBe('11.0');
+    expect(slackApi.conversations.replies).toHaveBeenCalledWith(
+      expect.objectContaining({
+        channel: 'D1',
+        ts: '10.0',
+        oldest: '9.0',
+        include_all_metadata: true,
+      }),
+    );
+  });
+
+  it('ignores the key on a message that is not ours, or not in the thread', async () => {
+    slackApi.conversations.replies.mockResolvedValue({
+      messages: [
+        tagged({ ts: '11.0', thread_ts: '10.0', user: 'U_OTHER', bot_id: 'B_OTHER' }),
+        tagged({ ts: '12.0', thread_ts: '99.0', user: BOT_USER, bot_id: BOT_ID }),
+        tagged({ ts: '13.0', user: BOT_USER, bot_id: BOT_ID }),
+      ],
+    });
+
+    expect(await lookup()).toBeUndefined();
+  });
+
+  it('reads further pages', async () => {
+    slackApi.conversations.replies
+      .mockResolvedValueOnce({ messages: [], response_metadata: { next_cursor: 'next' } })
+      .mockResolvedValueOnce({
+        messages: [tagged({ ts: '14.0', thread_ts: '10.0', user: BOT_USER, bot_id: BOT_ID })],
+      });
+
+    expect(await lookup()).toBe('14.0');
+    expect(slackApi.conversations.replies).toHaveBeenLastCalledWith(
+      expect.objectContaining({ cursor: 'next' }),
+    );
+  });
+});

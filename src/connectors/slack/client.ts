@@ -193,6 +193,9 @@ export function getSlackClient(): WebClient {
   return slackClient;
 }
 
+/** The metadata event type of a post sent with a `correlationId`. */
+export const CORRELATION_EVENT_TYPE = 'archie_initiative';
+
 /** Use when a late answer is useless; every other call waits out a rate limit. */
 export function createFailFastSlackClient(timeoutMs: number): WebClient {
   const client = getSlackClient();
@@ -262,13 +265,49 @@ export async function postSlackMessage(
     ...(args.correlationId
       ? {
           metadata: {
-            event_type: 'archie_initiative',
+            event_type: CORRELATION_EVENT_TYPE,
             event_payload: { delivery: args.correlationId },
           },
         }
       : {}),
   });
   return result.ts;
+}
+
+/**
+ * The `ts` of our own reply in `threadTs` that carries `correlationId` (see `postSlackMessage`), or undefined. Reads the thread's replies from `oldest` on, at most ten pages. Throws when Slack cannot be read.
+ */
+export async function findCorrelatedReply(args: {
+  channel: string;
+  threadTs: string;
+  correlationId: string;
+  oldest: string;
+}): Promise<string | undefined> {
+  if (dryRun) return undefined;
+  const client = createFailFastSlackClient(15_000);
+  let cursor: string | undefined;
+  for (let pageNo = 0; pageNo < 10; pageNo++) {
+    const page = await client.conversations.replies({
+      channel: args.channel,
+      ts: args.threadTs,
+      cursor,
+      oldest: args.oldest,
+      include_all_metadata: true,
+      limit: 200,
+    });
+    const found = page.messages?.find(
+      (m) =>
+        m.thread_ts === args.threadTs &&
+        m.metadata?.event_type === CORRELATION_EVENT_TYPE &&
+        (m.metadata.event_payload as Record<string, unknown> | undefined)?.delivery ===
+          args.correlationId &&
+        (m.user === getBotUserId() || m.bot_id === getBotId()),
+    );
+    if (found?.ts) return found.ts;
+    cursor = page.response_metadata?.next_cursor || undefined;
+    if (!cursor) break;
+  }
+  return undefined;
 }
 
 /**

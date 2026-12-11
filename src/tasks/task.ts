@@ -19,6 +19,7 @@ import type {
   WorkOutcomeRecord,
 } from '../types/task.js';
 import { CLI_CHANNEL_KEY } from '../types/task.js';
+import { randomUUID } from 'node:crypto';
 import type { AgentDef } from '../types/agent.js';
 import type { SlackMessageRef, Trigger, TriggerBinding } from '../types/trigger.js';
 import type { InputActor } from '../incoming/types.js';
@@ -91,6 +92,7 @@ import type { AttachedRepo } from '../types/task.js';
 import { syncPlugins } from '../system/plugin-sync.js';
 import {
   postSlackMessage,
+  findCorrelatedReply,
   postSlackFiles,
   postInteractiveToThread,
   updateMessage,
@@ -253,6 +255,8 @@ export class Task {
    * only — lost on restart, where recovery re-arms the lifecycle instead.
    */
   completionIntent: boolean = false;
+  /** The correlation id of the work result being posted, from its first attempt until the post is confirmed or anything next reaches the task. `oldest` bounds the lookup for an earlier attempt. */
+  private workResultKey?: { id: string; oldest: string };
   /** The size of the PM's context at its last model call, in tokens. In memory only: it is read when the task parks, by the instance that ran the turn. */
   contextTokens = 0;
   taskTimeoutTimer?: ReturnType<typeof setInterval>;
@@ -772,6 +776,7 @@ export class Task {
     // Whatever reaches a task ends what it last reported: someone answered, an approval was decided, or the work moved on.
     const reported = this.metadata.outcome !== undefined;
     this.metadata.outcome = undefined;
+    this.workResultKey = undefined;
     if (!this.isActive) {
       await this.activate();
     } else if (reported) {
@@ -1942,9 +1947,15 @@ export class Task {
     // A broadcast posted while its thread still shows `processing` keeps a stale "is working" under it in the stream, so the clear has to land first.
     this.statusController.suspend();
     if (isStatusEnabled()) await this.clearSlackStatusBeforePost();
+    const retried = this.workResultKey !== undefined;
+    const key = (this.workResultKey ??= {
+      id: randomUUID(),
+      oldest: String(Date.now() / 1000 - 60),
+    });
     await this.postToUser(message, sender, undefined, (args) =>
-      postSlackMessage({ ...args, replyBroadcast: true }),
+      postWorkResultOnce(args, key, retried),
     );
+    this.workResultKey = undefined;
     const conversation = this.resolveSlackChannel()?.channel_id;
     if (!conversation) return;
     // Counted for the relay's quiet rule like the home's announcement it replaces. The message is already posted, so a count that cannot be written must not fail the post.
@@ -3515,6 +3526,40 @@ export function migrateRepositoriesShape(metadata: TaskMetadata): boolean {
  */
 export function readRepositories(metadata: TaskMetadata): AttachedRepo[] {
   return flattenRepositories(metadata.repositories as unknown).flat;
+}
+
+/**
+ * Post a work result in its thread and the stream at most once for `key`. The post carries the key and is sent by a client that never re-sends. A retry looks for an earlier attempt that reached Slack before posting, and a failed post looks once before its error is believed.
+ */
+async function postWorkResultOnce(
+  args: Parameters<typeof postSlackMessage>[0],
+  key: { id: string; oldest: string },
+  retried: boolean,
+): Promise<string | undefined> {
+  const threadTs = args.threadTs;
+  const findEarlier = () =>
+    threadTs
+      ? findCorrelatedReply({
+          channel: args.channel,
+          threadTs,
+          correlationId: key.id,
+          oldest: key.oldest,
+        })
+      : Promise.resolve(undefined);
+  if (retried) {
+    const earlier = await findEarlier();
+    if (earlier) return earlier;
+  }
+  try {
+    return await postSlackMessage({ ...args, replyBroadcast: true, correlationId: key.id });
+  } catch (error) {
+    const landed = await findEarlier().catch((lookupError: unknown) => {
+      logger.warn('task', 'Could not look up a work result after its post failed', lookupError);
+      return undefined;
+    });
+    if (landed) return landed;
+    throw error;
+  }
 }
 
 /**
