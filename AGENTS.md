@@ -20,6 +20,13 @@ Run `npm run lint` and focused tests during iteration, and `npm run check` befor
 
 When changing memory, also read [its scoped instructions](src/memory/CLAUDE.md) and [architecture](docs/architecture/memory.md); the scoped invariants still apply.
 
+## Working with the user
+
+- Answer a question before editing files or running implementation commands.
+- When responding to feedback or a review, say whether you agree before saying what you changed.
+- Explain a non-trivial design or problem as the problem, a concrete example, then the solution. Say which parts are necessary and which are optional.
+- Ask before removing behavior or code that appears intentional.
+
 ## E2E harness
 
 For live verification, use the [archie-e2e skill](.claude/skills/archie-e2e/SKILL.md) and `tools/e2e/` instead of hand-rolling a boot. For a cloud sandbox behind a TLS-intercepting proxy, also follow [the cloud E2E runbook](docs/guides/e2e-in-cloud-sandbox.md). Preflight, Docker and TLS errors can indicate missing setup; load the skill before treating the harness as unavailable.
@@ -43,4 +50,6 @@ Pull requests are not added to the Project; they show through their linked issue
 - Never merge `main` into feature branches. When an update is needed, rebase onto freshly fetched `origin/main`. Get collaborators' agreement before rewriting commits they depend on.
 - Preserve unrelated working-tree changes. Stage only changes for the current task and inspect the staged diff before committing.
 - Create commits only when explicitly requested. Keep each commit focused on one logical change, group related files and use a descriptive message. Do not commit draft documentation or proposals unless specifically requested.
+- Review a pull request without moving the worktree: use `gh pr view`, `gh pr diff` and `git show <ref>:<path>`. Check out its branch only when asked.
+- Pass multi-line issue, PR and comment text from a file (`--body-file`, or `-F body=@file` with `gh api`), not as a quoted argument.
 - Prepare concrete, reviewable changes before requesting approval. Require explicit approval in the current chat for each GitHub mutation, Git remote write, or release. Approved automation may run within its defined scope.
