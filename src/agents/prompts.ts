@@ -154,7 +154,7 @@ export function buildMigrationNotice(metadata: MigrationNoticeInput): string {
 /**
  * The metadata a session-reset notice reads. Narrowed for the same reason as {@link MigrationNoticeInput} — the notice is a pure function of task state, buildable in a test from a handful of fields.
  *
- * `channels` and `default_channel` are here because the notice has to say WHERE the conversation it lost is readable back, and that differs by surface: a Slack-linked task has the whole exchange in its thread, a CLI or API task only in `knowledge.log`. `home` and `home_channel` are here for the third surface: a home's conversation is its stream, which the record in its prompt already carries.
+ * `channels` and `default_channel` are here because the notice has to say WHERE the conversation it lost is readable back, and that differs by surface: a Slack-linked task has the whole exchange in its thread, a CLI or API task only in `knowledge.log`. `home` and `home_channel` are here for the third surface: a home's conversation is its stream, which the record given ahead of the notice already carries.
  */
 export type SessionResetNoticeInput = Pick<
   TaskMetadata,
@@ -188,11 +188,11 @@ function slackThreadOf(metadata: SessionResetNoticeInput): SlackChannel | undefi
  */
 export function buildSessionResetNotice(metadata: SessionResetNoticeInput): string {
   if (metadata.home && metadata.home_channel) {
-    // A home loses nothing it needs: its conversation is rebuilt into the prompt on every spawn. So this says where to look, not that anything has to be re-read first.
+    // A home loses nothing it needs: a fresh session is given its whole record ahead of this notice. So this says where to look, not that anything has to be re-read first.
     return [
       'SESSION RESET — the previous session could not be resumed. This is a FRESH session: it has no memory of earlier turns.',
       '',
-      `You are still the home of this conversation. The \`<conversation_record>\` in your prompt holds its recent messages, your own earlier replies among them, and its work threads. Read further back with read_channel_history (channel ${metadata.home_channel.channel_id}) only if the message below needs it.`,
+      `You are still the home of this conversation. The \`<conversation_record>\` above holds its recent messages, your own earlier replies among them, and its work threads. Read further back with read_channel_history (channel ${metadata.home_channel.channel_id}) only if the message below needs it.`,
       '',
       'Answer the message below from that, rather than asking the person to repeat what the record shows.',
     ].join('\n');

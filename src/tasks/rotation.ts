@@ -2,7 +2,7 @@
 /**
  * Rotation: a home's SDK session is replaced on a bound, so that it does not grow for as long as the conversation lasts.
  *
- * A home never ends, and left alone its session would be compacted over and over, each time keeping less of what mattered. Nothing the home needs lives in the session: the conversation is rebuilt into its prompt on every spawn (the record), and what should last is in its notes. So the session can be dropped, and the next wake starts a fresh one.
+ * A home never ends, and left alone its session would be compacted over and over, each time keeping less of what mattered. Nothing the home needs lives in the session: a fresh session is given the conversation's record with its first message, and what should last is in its notes. So the session can be dropped, and the next wake starts a fresh one.
  *
  * The bound is whichever comes first: a number of activations, a context size, or a day without a word. It is checked when the home parks. A home whose session is due is woken once more, to save to its notes whatever the old session knows and the notes lack, and the park that ends that turn drops the session. That wake names no stream message, so the home can start no work in it.
  */

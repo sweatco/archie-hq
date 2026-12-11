@@ -62,6 +62,7 @@ import { buildChannelCanvasPromptSection } from '../connectors/slack/channel-can
 import { buildChannelPinsPromptSection } from '../connectors/slack/channel-pins.js';
 import { buildConversationRecordPromptSection } from '../connectors/slack/conversation-record.js';
 import { buildConversationNotesPromptSection } from '../connectors/slack/conversation-notes.js';
+import { createHomeContextTracker, type HomeContextTracker } from '../tasks/home-context.js';
 import { resolvePeopleFromTranscript } from '../connectors/slack/client.js';
 import { loadPrompt } from '../utils/prompt-loader.js';
 import { processAgentEventForLogging, logger } from '../system/logger.js';
@@ -576,18 +577,18 @@ Shared folder: ${sharedPath} [READ-ONLY]
   // below.
   mcpServers['file-bridge'] = createFileBridgeMcpServer(agent, mcpServers);
 
-  // ---- Conversation record ----
-  const conversationRecordSection = await buildConversationRecordPromptSection(metadata);
-  if (conversationRecordSection) {
-    systemPrompt = `${systemPrompt}\n\n${conversationRecordSection}`;
-  }
-
-  // ---- Conversation notes ----
+  // ---- Conversation record and notes ----
   //
-  // What the conversation's home keeps across its sessions. Read fresh at every spawn, so what the home saves reaches the next wake of every task in the conversation.
-  const conversationNotesSection = await buildConversationNotesPromptSection(metadata);
-  if (conversationNotesSection) {
-    systemPrompt = `${systemPrompt}\n\n${conversationNotesSection}`;
+  // The notes are what the conversation's home keeps across its sessions. Both are read fresh at every spawn, so what the home saves reaches the next wake of every task in the conversation. A home is given both on its user turn instead (`homeContext` below): a resumed session keeps the system prompt it started with.
+  if (!metadata.home) {
+    const conversationRecordSection = await buildConversationRecordPromptSection(metadata);
+    if (conversationRecordSection) {
+      systemPrompt = `${systemPrompt}\n\n${conversationRecordSection}`;
+    }
+    const conversationNotesSection = await buildConversationNotesPromptSection(metadata);
+    if (conversationNotesSection) {
+      systemPrompt = `${systemPrompt}\n\n${conversationNotesSection}`;
+    }
   }
 
   // ---- Channel pinned messages ----
@@ -698,6 +699,23 @@ Shared folder: ${sharedPath} [READ-ONLY]
       { editMode: true },
     );
   }
+
+  // ---- A home's record and notes, on the user turn ----
+  //
+  // A session that has been shown nothing gets them in full, ahead of the message it is handed; a resumed one gets only what it has not been shown. Each query attempt has its own tracker (`src/tasks/home-context.ts`).
+  let liveSessionId: string | undefined;
+  let homeContext: HomeContextTracker | undefined;
+  // A turn that ends while the next message is still being prepared does not make the home idle: the idle check would park it with that message in hand. Once the message is ready, the turn's end lands and the message counts as enqueued, as `Task.deliver` marks it.
+  const turnEnded = () => {
+    if (!homeContext?.handingOff) {
+      task.updateAgentState(false);
+      return;
+    }
+    homeContext.afterHandOff(() => {
+      task.updateAgentState(false);
+      task.updateAgentState(true);
+    });
+  };
 
   let refusalRecovery: AgentSessionState['refusal_recovery'];
   let refusalCheckpoint: string | undefined;
@@ -833,7 +851,7 @@ Shared folder: ${sharedPath} [READ-ONLY]
                   );
                 }
               }
-              task.updateAgentState(false);
+              turnEnded();
               return { continue: true };
             },
           ],
@@ -965,8 +983,12 @@ Shared folder: ${sharedPath} [READ-ONLY]
           if (agent.queue.isStopped()) return;
           abortController = new AbortController();
           refusalSettlement = undefined;
+          liveSessionId = sessionId;
+          homeContext = metadata.home
+            ? createHomeContextTracker(task, () => liveSessionId)
+            : undefined;
           agentQuery = query({
-            prompt: recoverable.generator(),
+            prompt: recoverable.generator(homeContext?.prepare),
             options: buildQueryOptions(sessionId),
           });
 
@@ -987,7 +1009,11 @@ Shared folder: ${sharedPath} [READ-ONLY]
                 }
               }
             }
+            if (event.type === 'system' && event.subtype === 'compact_boundary') {
+              homeContext?.forget();
+            }
             if (event.type === 'system' && event.subtype === 'init') {
+              liveSessionId = event.session_id;
               task.updateAgentState(true, event.session_id);
               // Record the concrete model this session resolved the alias to
               // (e.g. opus → claude-opus-5) so the footer shows the real version
@@ -1136,6 +1162,8 @@ Shared folder: ${sharedPath} [READ-ONLY]
               }
               if (!agent.queue.isStopped()) agent.deferTeardown(pauseAfterRefusal);
             }
+            // A refused turn is dropped from the session, and what it carried with it.
+            if (!refusal) homeContext?.noteResult(event);
             if (
               agent.session.refusal_recovery === refusalRecovery &&
               event.stop_reason !== 'refusal' &&
@@ -1165,7 +1193,7 @@ Shared folder: ${sharedPath} [READ-ONLY]
                 def.id,
                 `Turn ended with error result '${event.subtype}' — marking inactive so recovery can run`,
               );
-              task.updateAgentState(false);
+              turnEnded();
             }
             if (refusal) break;
             turnInputId = undefined;
@@ -1221,6 +1249,8 @@ Shared folder: ${sharedPath} [READ-ONLY]
             logger.error(def.id, 'Error', error);
             return;
           }
+        } finally {
+          homeContext?.close();
         }
         if (!refusal || agent.queue.isStopped()) return;
         await runPendingTeardown();

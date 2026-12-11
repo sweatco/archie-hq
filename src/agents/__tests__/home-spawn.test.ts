@@ -23,7 +23,7 @@ type TestQuery = AsyncGenerator<SDKMessage, void, void> & {
 };
 type QueryInput = { options: Options; prompt: AsyncGenerator<SDKUserMessage, void, void> };
 
-const { queryMock, root, fetchChannelHistory } = await vi.hoisted(async () => {
+const { queryMock, root, fetchChannelHistory, loadWorkRows } = await vi.hoisted(async () => {
   const { mkdtempSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
@@ -34,6 +34,7 @@ const { queryMock, root, fetchChannelHistory } = await vi.hoisted(async () => {
     root,
     fetchChannelHistory:
       vi.fn<typeof import('../../connectors/slack/client.js').fetchChannelHistory>(),
+    loadWorkRows: vi.fn<typeof import('../../tasks/work-index.js').loadWorkRows>(),
   };
 });
 
@@ -67,8 +68,15 @@ vi.mock('../../tasks/persistence.js', async (importOriginal) => ({
 vi.mock('../../connectors/slack/status.js', () => ({
   setSlackThreadStatus: vi.fn().mockResolvedValue(undefined),
 }));
+vi.mock('../../tasks/work-index.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../tasks/work-index.js')>()),
+  loadWorkRows,
+}));
 
-import { saveConversationNotes } from '../../connectors/slack/conversation-notes.js';
+import {
+  loadConversationNotes,
+  saveConversationNotes,
+} from '../../connectors/slack/conversation-notes.js';
 import { Task, activeTasks, RUNTIME_VERSION } from '../../tasks/task.js';
 import { getSharedPath } from '../../tasks/persistence.js';
 import { expectDefined } from '../../test-support/assertions.js';
@@ -117,6 +125,13 @@ async function spawnedOptions(over: Partial<TaskMetadata>): Promise<Options> {
   return expectDefined(queryMock.mock.calls[calls])[0].options;
 }
 
+/** Build a task over `over`, wake it once, and return the first message its session was handed. */
+async function firstHanded(over: Partial<TaskMetadata>): Promise<string> {
+  await spawnedOptions(over);
+  await vi.waitFor(() => expect(handed).toHaveLength(1));
+  return expectDefined(handed[0]).content;
+}
+
 function homeMetadata(): Partial<TaskMetadata> {
   return {
     home_channel: CONVERSATION,
@@ -147,38 +162,79 @@ function prompt(options: Options): string {
   return options.systemPrompt;
 }
 
+/** Every message a session was handed, in order, with the session it resumed. */
+let handed: { content: string; resume?: string }[] = [];
+
+function init(id: string, options: Options): SDKMessage {
+  return {
+    type: 'system',
+    subtype: 'init',
+    session_id: id,
+    model: 'claude-opus-5-5',
+    plugins: options.plugins?.map((plugin) => ({ name: 'core', path: plugin.path })),
+    mcp_servers: [],
+  } as unknown as SDKMessage;
+}
+
+/** The result that ends a turn, naming the message the session took in for it. */
+function result(id: string, uuid: string | undefined, stopReason = 'end_turn'): SDKMessage {
+  return {
+    type: 'result',
+    subtype: 'success',
+    session_id: id,
+    stop_reason: stopReason,
+    is_error: false,
+    num_turns: 1,
+    total_cost_usd: 0,
+    usage: {},
+    modelUsage: {},
+    user_message_uuid: uuid,
+    user_message_uuids: uuid ? [uuid] : [],
+  } as unknown as SDKMessage;
+}
+
+/** The next message the session reads. */
+async function take(input: AsyncGenerator<SDKUserMessage, void, void>): Promise<SDKUserMessage> {
+  const next = await input.next();
+  assert(!next.done, 'Expected a message');
+  return next.value;
+}
+
+function asQuery(stream: AsyncGenerator<SDKMessage, void, void>, options: Options): TestQuery {
+  return Object.assign(stream, {
+    mcpServerStatus: async () => [],
+    interrupt: async () => undefined,
+    close: () => expectDefined(options.abortController).abort(),
+  });
+}
+
+/**
+ * A session `id` that reads its messages until it is stopped. With `answer`, each message ends a turn whose result names it, which is how the SDK says it accepted the turn.
+ */
+function session(id: string, answer = false) {
+  return ({ options, prompt: input }: QueryInput): TestQuery => {
+    const stream = (async function* (): AsyncGenerator<SDKMessage, void, void> {
+      yield init(id, options);
+      for await (const message of input) {
+        handed.push({ content: String(message.message.content), resume: options.resume });
+        if (answer) yield result(id, message.uuid);
+      }
+    })();
+    return asQuery(stream, options);
+  };
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   spawned = [];
+  handed = [];
   delete process.env.ARCHIE_CONVERSATION_RECORD;
   fetchChannelHistory.mockResolvedValue({
     channel: { id: CONVERSATION.channel_id, name: CONVERSATION.channel_name },
     messages: [],
   });
-  // A session that starts and then waits to be stopped: these cases read the options, not a turn.
-  queryMock.mockImplementation(({ options }: QueryInput) => {
-    const stream = (async function* (): AsyncGenerator<SDKMessage, void, void> {
-      yield {
-        type: 'system',
-        subtype: 'init',
-        session_id: 'session-1',
-        model: 'claude-opus-5-5',
-        plugins: options.plugins?.map((plugin) => ({ name: 'core', path: plugin.path })),
-        mcp_servers: [],
-      } as unknown as SDKMessage;
-      const signal = expectDefined(options.abortController).signal;
-      if (!signal.aborted) {
-        await new Promise<void>((resolve) =>
-          signal.addEventListener('abort', () => resolve(), { once: true }),
-        );
-      }
-    })();
-    return Object.assign(stream, {
-      mcpServerStatus: async () => [],
-      interrupt: async () => undefined,
-      close: () => expectDefined(options.abortController).abort(),
-    });
-  });
+  loadWorkRows.mockResolvedValue([]);
+  queryMock.mockImplementation(session('session-1'));
 });
 
 afterEach(async () => {
@@ -207,12 +263,6 @@ describe('a home’s session', () => {
     );
     // The wording for a trigger-fired task, which shares `home_channel`, would tell a home its first message opens a thread.
     expect(system).not.toContain('Channel(s): none yet');
-  });
-
-  it('carries the conversation record with the deployment flag off', async () => {
-    const system = prompt(await spawnedOptions(homeMetadata()));
-
-    expect(system).toContain(`<conversation_record channel_id="${CONVERSATION.channel_id}"`);
   });
 
   it('has no server for research, scheduling or repositories', async () => {
@@ -307,21 +357,20 @@ describe('the notes of a conversation, at spawn', () => {
   });
 
   it('are shown to the home as its own, after the record', async () => {
-    const system = prompt(await spawnedOptions(homeMetadata()));
+    const first = await firstHanded(homeMetadata());
 
-    // The home's instructions name both blocks in prose, so the blocks are found by their attributes.
-    const notes = system.indexOf('<conversation_notes saved="');
-    expect(notes).toBeGreaterThan(system.indexOf('<conversation_record channel_id="'));
-    expect(system.slice(notes)).toContain('The notes you keep for this conversation');
-    expect(system.slice(notes)).toContain('Release notes go out in British English.');
+    const record = first.indexOf('<conversation_record channel_id="');
+    const notes = first.indexOf('<conversation_notes saved="');
+    expect(record).toBeGreaterThanOrEqual(0);
+    expect(notes).toBeGreaterThan(record);
+    expect(first.slice(notes)).toContain('The notes you keep for this conversation');
+    expect(first.slice(notes)).toContain('Release notes go out in British English.');
   });
 
   it('are reported as none to a home that has saved none', async () => {
     await saveConversationNotes(CONVERSATION.channel_id, '');
 
-    const system = prompt(await spawnedOptions(homeMetadata()));
-
-    expect(system).toContain('You have saved none yet.');
+    expect(await firstHanded(homeMetadata())).toContain('You have saved none yet.');
   });
 
   it('are shown to work in the same conversation as context, not as instructions', async () => {
@@ -355,6 +404,391 @@ describe('the notes of a conversation, at spawn', () => {
     vi.stubEnv('ARCHIE_HOME', 'false');
 
     expect(prompt(await spawnedOptions(threadMetadata()))).not.toContain('<conversation_notes');
+  });
+});
+
+// A resumed SDK session keeps the system prompt of its first request, so a home's record and notes travel on the user turn, and a resumed session is given only what it has not been shown.
+describe('a home’s record and notes, on the user turn', () => {
+  const IGOR = { id: 'U07IGOR001', username: 'igor', realName: 'Igor', teamId: 'T_HOME' };
+  const DANA = { ...IGOR, id: 'U07DANA001', username: 'dana', realName: 'Dana' };
+  const ARCHIE = { ...IGOR, id: 'U0ARCHIE01', username: 'archie', realName: 'Archie' };
+  const message = (ts: string, text: string, user = IGOR) => ({ ts, ownText: text, user });
+  const row = (taskId: string, title: string, updatedAt: string) => ({
+    taskId,
+    threadTs: '1765400000.000100',
+    state: 'working' as const,
+    title,
+    updatedAt,
+  });
+  const stream = (...messages: ReturnType<typeof message>[]) =>
+    fetchChannelHistory.mockResolvedValue({
+      channel: { id: CONVERSATION.channel_id, name: CONVERSATION.channel_name },
+      messages,
+    } as Awaited<ReturnType<typeof fetchChannelHistory>>);
+
+  const ASK = message('1765450000.000100', 'Where are we on the billing comparison?');
+  const REPLY = message('1765450060.000100', 'Still comparing; the thread has the detail.', ARCHIE);
+  const ASIDE = message('1765450200.000100', 'Stripe raised prices again, FYI.', DANA);
+  const NEXT = message('1765450300.000100', 'Can you also check Paddle?');
+
+  let home: Task;
+
+  /** Wake the home with `text`, naming the stream message `ts` as the one that woke it, and return what its session was handed. */
+  async function wake(text: string, ts?: string): Promise<{ content: string; resume?: string }> {
+    const count = handed.length;
+    if (ts) home.metadata.home?.seen_ts.push(ts);
+    await home.sendMessage(text);
+    await vi.waitFor(() => expect(handed).toHaveLength(count + 1));
+    return expectDefined(handed[count]);
+  }
+
+  /** Park the home as a stop does, so the next wake spawns it again. */
+  async function park(): Promise<void> {
+    await home.stop();
+    await home.agent?.handle?.running;
+  }
+
+  beforeEach(async () => {
+    vi.stubEnv('ARCHIE_HOME', 'true');
+    await saveConversationNotes(CONVERSATION.channel_id, 'Billing decisions need Dana.');
+    queryMock.mockImplementation(session('session-1', true));
+    stream(ASK);
+    loadWorkRows.mockResolvedValue([
+      row('task-billing', 'Compare billing vendors', '2026-12-11T09:00:00.000Z'),
+      row('task-login', 'Fix login', '2026-12-11T08:00:00.000Z'),
+    ]);
+    await spawnedOptions(homeMetadata());
+    home = expectDefined(spawned.at(-1));
+    expectDefined(home.metadata.home).seen_ts.push(ASK.ts);
+    await vi.waitFor(() => expect(handed).toHaveLength(1));
+  });
+
+  afterEach(async () => {
+    await saveConversationNotes(CONVERSATION.channel_id, '');
+    vi.unstubAllEnvs();
+  });
+
+  it('gives a new session the whole record and the notes ahead of the message that woke it', async () => {
+    await vi.waitFor(() => expect(handed).toHaveLength(1));
+    const first = expectDefined(handed[0]).content;
+
+    expect(first).toMatch(/^<conversation_record channel_id="D0HOME001"/);
+    expect(first).toContain('Where are we on the billing comparison?');
+    expect(first).toContain('title="Compare billing vendors"');
+    expect(first).toContain('title="Fix login"');
+    expect(first.indexOf('<conversation_notes saved="')).toBeGreaterThan(
+      first.indexOf('</conversation_record>'),
+    );
+    expect(first.endsWith('</conversation_notes>\n\nA message.')).toBe(true);
+  });
+
+  it('records what the session was shown once the SDK has accepted the turn, under that session', async () => {
+    const notes = expectDefined(await loadConversationNotes(CONVERSATION.channel_id));
+    await vi.waitFor(() =>
+      expect(home.metadata.home?.shown).toEqual({
+        session_id: 'session-1',
+        stream_ts: ASK.ts,
+        work: {
+          'task-billing': '2026-12-11T09:00:00.000Z',
+          'task-login': '2026-12-11T08:00:00.000Z',
+        },
+        notes_at: notes.updatedAt,
+      }),
+    );
+  });
+
+  it('keeps both out of the system prompt: two spawns with different records get the same one', async () => {
+    await vi.waitFor(() => expect(home.metadata.home?.shown).toBeDefined());
+    await park();
+    stream(ASK, REPLY, ASIDE);
+    await saveConversationNotes(CONVERSATION.channel_id, 'Billing decisions need Dana and Igor.');
+
+    await wake('Another message.');
+
+    const [first, second] = queryMock.mock.calls.map(([input]) => prompt(input.options));
+    expect(second).toBe(first);
+    expect(first).not.toContain('<conversation_record channel_id=');
+    expect(first).not.toContain('<conversation_notes saved=');
+    expect(first).not.toContain('Billing decisions need Dana');
+  });
+
+  it('gives a resumed session only what it has not been shown, and says it is an update', async () => {
+    await vi.waitFor(() => expect(home.metadata.home?.shown).toBeDefined());
+    await park();
+    stream(ASK, REPLY, ASIDE, NEXT);
+    loadWorkRows.mockResolvedValue([
+      row('task-billing', 'Compare billing vendors', '2026-12-11T10:30:00.000Z'),
+      row('task-login', 'Fix login', '2026-12-11T08:00:00.000Z'),
+    ]);
+
+    const later = await wake('NEXT, as a wake.', NEXT.ts);
+
+    expect(later.resume).toBe('session-1');
+    expect(later.content).toMatch(/^<conversation_record_update channel_id="D0HOME001"/);
+    expect(later.content).toContain('you already have');
+    // Newer than what it was shown, and not the message this wake brings.
+    expect(later.content).toContain('Still comparing; the thread has the detail.');
+    expect(later.content).toContain('Stripe raised prices again, FYI.');
+    expect(later.content).not.toContain('Where are we on the billing comparison?');
+    expect(later.content).not.toContain('Can you also check Paddle?');
+    // The changed row, and not the one that stayed as it was.
+    expect(later.content).toContain('title="Compare billing vendors"');
+    expect(later.content).not.toContain('title="Fix login"');
+    // The notes did not change.
+    expect(later.content).not.toContain('<conversation_notes');
+    expect(later.content.endsWith('</conversation_record_update>\n\nNEXT, as a wake.')).toBe(true);
+    await vi.waitFor(() => expect(home.metadata.home?.shown?.stream_ts).toBe(NEXT.ts));
+  });
+
+  it('shows a resumed session its notes again only when they changed', async () => {
+    await vi.waitFor(() => expect(home.metadata.home?.shown).toBeDefined());
+    await saveConversationNotes(CONVERSATION.channel_id, 'Billing decisions need Dana and Igor.');
+
+    const later = await wake('A second message.');
+
+    expect(later.content).toMatch(/^<conversation_notes saved="/);
+    expect(later.content).toContain('Billing decisions need Dana and Igor.');
+    expect(later.content).not.toContain('<conversation_record');
+  });
+
+  it('adds nothing when nothing changed', async () => {
+    await vi.waitFor(() => expect(home.metadata.home?.shown).toBeDefined());
+
+    expect((await wake('A second message.')).content).toBe('A second message.');
+  });
+
+  it('gives the whole record again to the fresh session that follows a rotation', async () => {
+    await vi.waitFor(() => expect(home.metadata.home?.shown).toBeDefined());
+    await park();
+    home.dropSession();
+    queryMock.mockImplementation(session('session-2', true));
+
+    const fresh = await wake('After the rotation.');
+
+    expect(fresh.resume).toBeUndefined();
+    expect(fresh.content).toMatch(/^<conversation_record channel_id="D0HOME001"/);
+    expect(fresh.content).toContain('<conversation_notes saved="');
+    await vi.waitFor(() => expect(home.metadata.home?.shown?.session_id).toBe('session-2'));
+  });
+
+  it('gives the whole record, ahead of the reset notice, to the fresh session a failed resume falls back to', async () => {
+    await vi.waitFor(() => expect(home.metadata.home?.shown).toBeDefined());
+    await park();
+    queryMock.mockImplementation((input: QueryInput) => {
+      if (!input.options.resume) return session('session-2', true)(input);
+      const stream = (async function* (): AsyncGenerator<SDKMessage, void, void> {
+        await input.prompt.next();
+        throw new Error('No conversation found with session ID: session-1');
+      })();
+      return Object.assign(stream, {
+        mcpServerStatus: async () => [],
+        interrupt: async () => undefined,
+        close: () => undefined,
+      });
+    });
+
+    const fresh = await wake('After a lost session.');
+
+    expect(fresh.resume).toBeUndefined();
+    const record = fresh.content.indexOf('<conversation_record channel_id="D0HOME001"');
+    const notice = fresh.content.indexOf('SESSION RESET');
+    expect(record).toBe(0);
+    expect(notice).toBeGreaterThan(fresh.content.indexOf('<conversation_notes saved="'));
+    expect(fresh.content).toContain('The `<conversation_record>` above holds');
+    expect(fresh.content.endsWith('After a lost session.')).toBe(true);
+  });
+
+  it('still hands the wake over when neither Slack nor the work index can be read', async () => {
+    await vi.waitFor(() => expect(home.metadata.home?.shown).toBeDefined());
+    await park();
+    fetchChannelHistory.mockRejectedValue(new Error('ratelimited'));
+    loadWorkRows.mockRejectedValue(new Error('scan failed'));
+    home.dropSession();
+    queryMock.mockImplementation(session('session-2', true));
+
+    const fresh = await wake('Despite it all.');
+
+    expect(fresh.content).not.toContain('<conversation_record');
+    expect(fresh.content.endsWith('</conversation_notes>\n\nDespite it all.')).toBe(true);
+  });
+
+  /** Make the next Slack read wait until `release` is called. */
+  function slowRead() {
+    const read = { started: false, release: () => undefined as void };
+    fetchChannelHistory.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          read.started = true;
+          read.release = () =>
+            resolve({
+              channel: { id: CONVERSATION.channel_id, name: CONVERSATION.channel_name },
+              messages: [ASK],
+            } as Awaited<ReturnType<typeof fetchChannelHistory>>);
+        }),
+    );
+    return read;
+  }
+
+  const untilAborted = (options: Options) =>
+    new Promise<void>((resolve) =>
+      expectDefined(options.abortController).signal.addEventListener('abort', () => resolve()),
+    );
+
+  // The SDK reads the next message while a turn runs, and a home reads Slack before handing it over. A turn that ends in between must not leave the home looking idle, or the idle check parks it with that message in hand.
+  it('neither parks nor recovers while a message is on its way to the session', async () => {
+    await vi.waitFor(() => expect(home.metadata.home?.shown).toBeDefined());
+    await park();
+    let endTurn = () => undefined as void;
+    const turnOver = new Promise<void>((resolve) => (endTurn = resolve));
+    let stopped = false;
+    queryMock.mockImplementation(({ options, prompt: input }: QueryInput) => {
+      const stop = expectDefined(expectDefined(options.hooks?.Stop?.[0]).hooks[0]);
+      const stream = (async function* (): AsyncGenerator<SDKMessage, void, void> {
+        yield init('session-1', options);
+        const first = await take(input);
+        handed.push({ content: String(first.message.content), resume: options.resume });
+        const next = take(input);
+        await turnOver;
+        await stop({ hook_event_name: 'Stop', background_tasks: [] } as never, undefined, {
+          signal: new AbortController().signal,
+        });
+        stopped = true;
+        yield result('session-1', first.uuid);
+        const second = await next;
+        handed.push({ content: String(second.message.content), resume: options.resume });
+        await untilAborted(options);
+      })();
+      return asQuery(stream, options);
+    });
+    await wake('The first message.');
+    home.setCompletionIntent();
+    const read = slowRead();
+    await home.sendMessage('A second message.');
+    await vi.waitFor(() => expect(read.started).toBe(true));
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      endTurn();
+      // Well past the idle check's delay, with the second message still being prepared.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(stopped).toBe(true);
+      expect(home.agent?.session.active).toBe(true);
+      expect(home.isActive).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    read.release();
+    await vi.waitFor(() => expect(handed).toHaveLength(3));
+    expect(expectDefined(handed[2]).content).toMatch(/A second message\.$/);
+    expect(home.isActive).toBe(true);
+    // The message starts a new turn, so the completion the last one signalled no longer holds.
+    expect(home.completionIntent).toBe(false);
+  });
+
+  it('gives the fresh session the whole record even if the failed attempt was still preparing the wake', async () => {
+    await vi.waitFor(() => expect(home.metadata.home?.shown).toBeDefined());
+    await park();
+    const read = slowRead();
+    let pull = () => undefined as void;
+    const pulled = new Promise<void>((resolve) => (pull = resolve));
+    queryMock.mockImplementation((input: QueryInput) => {
+      if (!input.options.resume) {
+        const prompt = (async function* () {
+          await pulled;
+          yield* input.prompt;
+        })();
+        return session('session-2', true)({ ...input, prompt });
+      }
+      const stream = (async function* (): AsyncGenerator<SDKMessage, void, void> {
+        input.prompt.next().catch(() => undefined);
+        await vi.waitFor(() => expect(read.started).toBe(true));
+        throw new Error('No conversation found with session ID: session-1');
+      })();
+      return asQuery(stream, input.options);
+    });
+    const calls = queryMock.mock.calls.length;
+
+    await home.sendMessage('After a lost session.');
+    await vi.waitFor(() => expect(queryMock.mock.calls.length).toBe(calls + 2));
+    // The failed attempt's read finishes only after the retry has started.
+    read.release();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    pull();
+
+    await vi.waitFor(() => expect(handed).toHaveLength(2));
+    const fresh = expectDefined(handed[1]);
+    expect(fresh.resume).toBeUndefined();
+    expect(fresh.content).toMatch(/^<conversation_record channel_id="D0HOME001"/);
+    await vi.waitFor(() => expect(home.metadata.home?.shown?.session_id).toBe('session-2'));
+  });
+
+  it('records nothing for a refused turn', async () => {
+    await vi.waitFor(() => expect(home.metadata.home?.shown).toBeDefined());
+    const before = structuredClone(home.metadata.home?.shown);
+    await park();
+    stream(ASK, REPLY, ASIDE);
+    queryMock.mockImplementation(({ options, prompt: input }: QueryInput) => {
+      const stream = (async function* (): AsyncGenerator<SDKMessage, void, void> {
+        yield init('session-1', options);
+        const message = await take(input);
+        handed.push({ content: String(message.message.content), resume: options.resume });
+        yield result('session-1', message.uuid, 'refusal');
+        await untilAborted(options);
+      })();
+      return asQuery(stream, options);
+    });
+
+    const refused = await wake('A refused message.');
+
+    expect(refused.content).toContain('Stripe raised prices again, FYI.');
+    await vi.waitFor(() => expect(home.isActive).toBe(false));
+    expect(home.metadata.home?.shown).toEqual(before);
+  });
+
+  // A compacted session keeps only a summary of the record it was given.
+  it('gives the whole record again after the session is compacted', async () => {
+    await vi.waitFor(() => expect(home.metadata.home?.shown).toBeDefined());
+    await park();
+    queryMock.mockImplementation(({ options, prompt: input }: QueryInput) => {
+      const stream = (async function* (): AsyncGenerator<SDKMessage, void, void> {
+        yield init('session-1', options);
+        let compacted = false;
+        for await (const message of input) {
+          handed.push({ content: String(message.message.content), resume: options.resume });
+          if (!compacted) {
+            compacted = true;
+            yield {
+              type: 'system',
+              subtype: 'compact_boundary',
+              session_id: 'session-1',
+              compact_metadata: { trigger: 'auto', pre_tokens: 100_000 },
+            } as unknown as SDKMessage;
+          }
+          yield result('session-1', message.uuid);
+        }
+      })();
+      return asQuery(stream, options);
+    });
+
+    expect((await wake('A long turn.')).content).toBe('A long turn.');
+    await vi.waitFor(() => expect(home.metadata.home?.shown).toBeUndefined());
+    const after = await wake('After the compaction.');
+
+    expect(after.content).toMatch(/^<conversation_record channel_id="D0HOME001"/);
+    expect(after.content).toContain('<conversation_notes saved="');
+    await vi.waitFor(() => expect(home.metadata.home?.shown?.session_id).toBe('session-1'));
+  });
+
+  it('leaves a work task’s record and notes in its system prompt, and its messages as they are', async () => {
+    process.env.ARCHIE_CONVERSATION_RECORD = 'true';
+
+    const system = prompt(await spawnedOptions(threadMetadata()));
+
+    expect(system).toContain('<conversation_record channel_id="D0HOME001"');
+    expect(system).toContain('<conversation_notes saved="');
+    await vi.waitFor(() => expect(handed).toHaveLength(2));
+    expect(expectDefined(handed[1]).content).toBe('A message.');
   });
 });
 

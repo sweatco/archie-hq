@@ -65,7 +65,7 @@ describe('buildSessionResetNotice', () => {
     expect(notice).toContain('continue the work from what the log shows');
   });
 
-  // A home has neither a thread nor a reason to re-read anything first: its conversation is rebuilt into the prompt of the very session this notice lands in.
+  // A home has neither a thread nor a reason to re-read anything first: the fresh session this notice lands in is given the whole record ahead of it.
   it('points a home at the conversation record, not at a thread or the log', () => {
     const notice = buildSessionResetNotice(
       metadata({
@@ -75,7 +75,8 @@ describe('buildSessionResetNotice', () => {
     );
 
     expect(notice).toContain('no memory');
-    expect(notice).toContain('<conversation_record>');
+    expect(notice).toContain('The `<conversation_record>` above holds');
+    expect(notice).not.toContain('in your prompt');
     expect(notice).toContain('read_channel_history (channel D0HOME001)');
     expect(notice).not.toContain('read_thread');
     expect(notice).not.toContain('knowledge.log');
@@ -194,6 +195,22 @@ describe('the replayed wake on a fresh-session retry', () => {
     expect((await expectNext({ next: () => waiting })).message.content).toBe('RECOVERY: nudge');
     // The abandoned generator never wakes — nothing yields into the dead query.
     expect(await Promise.race([parked, Promise.resolve('still parked')])).toBe('still parked');
+  });
+
+  // A home's record goes on each message as it is handed over, and a fresh session needs it whole: the replay must not carry the one the failed attempt was given.
+  it('replays a message as it was queued, not as it was rewritten when handed over', async () => {
+    const queue = new MessageQueue();
+    const recoverable = createRecoverableInputGenerator(queue);
+    queue.addMessage('the wake that was in flight');
+
+    const first = recoverable.generator(async (content) => `UPDATE\n\n${content}`);
+    expect(await drain(first, 1)).toEqual(['UPDATE\n\nthe wake that was in flight']);
+    recoverable.reset('SESSION RESET — notice body');
+
+    const retry = recoverable.generator(async (content) => `RECORD\n\n${content}`);
+    expect(await drain(retry, 1)).toEqual([
+      'RECORD\n\nSESSION RESET — notice body\n\nthe wake that was in flight',
+    ]);
   });
 
   it('leaves a run that never failed untouched — no notice reaches a normal spawn', async () => {

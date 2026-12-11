@@ -170,6 +170,19 @@ export interface HomeState {
   warnedUsers?: string[];
   /** User IDs already shown the forward-from-external ephemeral notice in this conversation's stream. */
   forwardNotifiedUsers?: string[];
+  /** What the home's SDK session was last shown of its conversation record and notes (`src/tasks/home-context.ts`). */
+  shown?: HomeShown;
+}
+
+/** What one SDK session of a home has been shown of its conversation record and notes. Any other session has been shown nothing. */
+export interface HomeShown {
+  session_id: string;
+  /** The newest stream message it was shown. Absent when it was shown none. */
+  stream_ts?: string;
+  /** The work rows it was shown, as task id → `updatedAt`. */
+  work: Record<string, string>;
+  /** The `updatedAt` of the notes it was shown, null when it was told there are none, absent when it was shown no notes block. */
+  notes_at?: string | null;
 }
 
 /** GitHub channel — a PR conversation */

@@ -2,7 +2,7 @@
 /**
  * Conversation notes: the few lasting things a conversation's home keeps about it, such as a decision, a standing preference or a pitfall someone pointed out.
  *
- * A home's SDK session is replaced from time to time (`src/tasks/rotation.ts`), and a work task never saw the stream. The notes are what both still know: the home writes them, and every task of the conversation is shown them at spawn.
+ * A home's SDK session is replaced from time to time (`src/tasks/rotation.ts`), and a work task never saw the stream. The notes are what both still know: the home writes them and is shown them when it wakes, and every other task of the conversation is shown them at spawn.
  *
  * They are one text per conversation in that conversation's channel store, so nothing here can carry one conversation into another. They are not organizational memory: nothing extracts, searches or copies them, and they never enter `WORKDIR/memory/`.
  */
@@ -53,8 +53,8 @@ export function renderConversationNotes(
 ): string {
   if (reader === 'home') {
     const note =
-      'The notes you keep for this conversation. You wrote them in earlier sessions, from what people said here. ' +
-      'They and the conversation record are all you have of those sessions. `save_notes` replaces them.';
+      'The notes you keep for this conversation. You wrote them, in this session or earlier ones, from what people said here. ' +
+      'They and the conversation record are all you have of earlier sessions. `save_notes` replaces them.';
     return notes
       ? `<conversation_notes saved="${escapeXml(notes.updatedAt.slice(0, 16))}Z" note="${note}">\n${escapeXml(notes.text)}\n</conversation_notes>`
       : `<conversation_notes note="${note} You have saved none yet."/>`;
@@ -68,17 +68,14 @@ export function renderConversationNotes(
 }
 
 /**
- * The notes of the task's own conversation, as a prompt section. Empty with the home flag off, for a task without a Slack destination, and for a work task whose conversation has no notes.
+ * The notes of the task's own conversation, as a prompt section for a task that is not a home. Empty with the home flag off, for a task without a Slack destination, and when the conversation has no notes. A home is shown its notes on its user turn (`src/tasks/home-context.ts`).
  */
 export async function buildConversationNotesPromptSection(metadata: TaskMetadata): Promise<string> {
   if (!isHomeEnabled()) return '';
   const conversation = metadata.memory_destination?.channel_id;
   if (!conversation) return '';
   try {
-    return renderConversationNotes(
-      await loadConversationNotes(conversation),
-      metadata.home ? 'home' : 'work',
-    );
+    return renderConversationNotes(await loadConversationNotes(conversation), 'work');
   } catch (error) {
     logger.warn('conversation-notes', `Could not read the notes of ${conversation}`, error);
     return '';

@@ -14,6 +14,7 @@ import type {
   TaskMetadata,
   BranchState,
   FindingType,
+  HomeShown,
   WorkOutcome,
 } from '../types/task.js';
 import { CLI_CHANNEL_KEY } from '../types/task.js';
@@ -1039,6 +1040,13 @@ export class Task {
     }
     this.metadata.agent_sessions[this.pmDef.id] = { active: false };
     this.contextTokens = 0;
+  }
+
+  /** Record what the home's session `shown.session_id` has now been shown of its record and notes. Undefined: no session has been shown anything. */
+  noteHomeShown(shown: HomeShown | undefined): void {
+    if (!this.metadata.home) return;
+    this.metadata.home.shown = shown;
+    this.debouncedSave();
   }
 
   /**

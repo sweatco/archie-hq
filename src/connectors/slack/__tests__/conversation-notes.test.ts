@@ -38,15 +38,12 @@ const DM = 'D0HOME001';
 const OTHER = 'C0OTHER01';
 
 /** A task of the conversation `channelId`: its home when `home` is set, work in one of its threads otherwise. */
-function task(channelId: string | null, home = false): TaskMetadata {
+function task(channelId: string | null): TaskMetadata {
   return {
     task_id: 'task-self',
     channels: {},
     default_channel: null,
     ...(channelId ? { memory_destination: { channel_id: channelId } } : {}),
-    ...(home
-      ? { home: { seen_ts: [] }, home_channel: { channel_id: DM, channel_name: 'igor' } }
-      : {}),
     agent_sessions: {},
     repositories: [],
     status: 'in_progress',
@@ -222,21 +219,6 @@ describe('the prompt section', () => {
     await saveConversationNotes(DM, 'Release notes go out in British English.');
   });
 
-  it('shows a home its notes', async () => {
-    const section = await buildConversationNotesPromptSection(task(DM, true));
-
-    expect(section).toContain('The notes you keep for this conversation');
-    expect(section).toContain('Release notes go out in British English.');
-  });
-
-  it('tells a home that has none that it has none', async () => {
-    await saveConversationNotes(DM, '');
-
-    expect(await buildConversationNotesPromptSection(task(DM, true))).toContain(
-      'You have saved none yet.',
-    );
-  });
-
   it('shows work in the conversation the same notes, framed as context', async () => {
     const section = await buildConversationNotesPromptSection(task(DM));
 
@@ -253,10 +235,9 @@ describe('the prompt section', () => {
     expect(await buildConversationNotesPromptSection(task(null))).toBe('');
   });
 
-  it('shows nothing with the home flag off, to a home or to work', async () => {
+  it('shows nothing with the home flag off', async () => {
     vi.stubEnv('ARCHIE_HOME', 'false');
 
-    expect(await buildConversationNotesPromptSection(task(DM, true))).toBe('');
     expect(await buildConversationNotesPromptSection(task(DM))).toBe('');
   });
 
@@ -264,6 +245,6 @@ describe('the prompt section', () => {
   it('shows nothing when the store cannot be read', async () => {
     vi.spyOn(channelStore, 'loadChannelStore').mockRejectedValueOnce(new Error('disk'));
 
-    expect(await buildConversationNotesPromptSection(task(DM, true))).toBe('');
+    expect(await buildConversationNotesPromptSection(task(DM))).toBe('');
   });
 });

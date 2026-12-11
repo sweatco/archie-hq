@@ -172,22 +172,6 @@ describe('prompt section', () => {
     expect(loadWorkRows).not.toHaveBeenCalled();
   });
 
-  // The record is how a home remembers its conversation, so it does not wait for the flag that adds it to work tasks.
-  it('is built for a home whatever the deployment flag says', async () => {
-    delete process.env.ARCHIE_CONVERSATION_RECORD;
-    const home = metadata({
-      channels: {},
-      default_channel: null,
-      home_channel: { channel_id: 'C1', channel_name: 'c1' },
-      home: { seen_ts: [] },
-    });
-
-    const section = await buildConversationRecordPromptSection(home);
-
-    expect(section).toContain('<conversation_record channel_id="C1"');
-    expect(fetchChannelHistory).toHaveBeenCalledWith('C1', STREAM_MAX_MESSAGES, new Set(['C1']));
-  });
-
   it('renders the stream and the work rows', async () => {
     fetchChannelHistory.mockResolvedValue({
       channel: { id: 'C1', name: 'c1' },
