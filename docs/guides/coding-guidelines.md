@@ -77,7 +77,7 @@ Update the owning architecture or guide document in the same change when a contr
 
 Keep each change coherent: a reviewer should be able to connect the problem, implementation and verification without reading the chat. Separate broad formatting or unrelated refactors. Remove imports, helpers and paths made obsolete by the change.
 
-Test observable behavior and meaningful boundaries. For a bug, use a regression that reproduces the failure when practical. For a refactor, preserve behavior and check affected callers. Avoid tests that reproduce the implementation, mock away the relevant boundary or assert private organization solely to reach a coverage target. Do not add tests for prose, mechanical formatting or other changes with no behavioral contract.
+Test observable behavior and meaningful boundaries. For a bug, use a regression that reproduces the failure when practical, and name the issue number beside it. For a refactor, preserve behavior and check affected callers. Avoid tests that reproduce the implementation, mock away the relevant boundary or assert private organization solely to reach a coverage target. Do not add tests for prose, mechanical formatting or other changes with no behavioral contract.
 
 Use focused checks during iteration and run `npm run check` before a code PR: formatting verification, lint, typecheck, build and tests, plus the relevant running path when behavior warrants it. Use the repository's E2E skill for live verification. Report actual results and gaps. Passing tests establish only the behavior exercised; they do not establish human readability.
 
