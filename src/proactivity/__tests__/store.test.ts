@@ -112,6 +112,19 @@ describe('observation memory', () => {
     expect(expectDefined(store.snapshot('C1', message().thread)).evidence).toEqual([]);
   });
 
+  it('records each rendering of one version once when the Slack readers disagree', () => {
+    const history = message({ text: 'Release Friday <https://x.example|link>' });
+    const replies = message({ text: 'Release Friday link' });
+    const event = message({ text: 'Release Friday' });
+    expect(store.record(history, NOW)).not.toBeNull();
+    expect(store.record(replies, NOW)).not.toBeNull();
+    expect(store.record(history, NOW)).toBeNull();
+    expect(store.record(event, NOW)).not.toBeNull();
+    expect(store.record(replies, NOW)).toBeNull();
+    expect(store['rows']('SELECT id FROM revisions')).toHaveLength(3);
+    expect(store.attention.currentMessage('C1', message().ts)?.text).toBe('Release Friday');
+  });
+
   it('deduplicates envelope IDs and canonical revisions across overlapping handlers', () => {
     expect(store.record(message({ eventId: 'mention-event' }), NOW)).not.toBeNull();
     expect(store.record(message({ eventId: 'message-event' }), NOW)).toBeNull();
