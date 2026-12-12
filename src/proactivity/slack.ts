@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {
+  CORRELATION_EVENT_TYPE,
   createFailFastSlackClient,
   getHomeTeamId,
   getBotId,
@@ -233,7 +234,7 @@ export class PublicSlack implements ProposalSlack {
         : await this.client.conversations.history(args);
       const found = page.messages?.find(
         (m) =>
-          m.metadata?.event_type === 'archie_initiative' &&
+          m.metadata?.event_type === CORRELATION_EVENT_TYPE &&
           (m.metadata.event_payload as Record<string, unknown> | undefined)?.delivery ===
             delivery.id &&
           (m.user === getBotUserId() || m.bot_id === getBotId()),

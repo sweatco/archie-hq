@@ -99,6 +99,12 @@ vi.mock('../../../system/event-bus.js', () => ({
   emitEvent: vi.fn(),
 }));
 vi.mock('../../../system/workdir.js', () => ({ SESSIONS_DIR: '/tmp/sessions' }));
+// Homes are off in this suite: stream messages route as they always have.
+vi.mock('../../../tasks/home.js', () => ({ isHomeEnabled: () => false, withHome: vi.fn() }));
+vi.mock('../../../tasks/relay.js', () => ({
+  takeAlongWorkReports: vi.fn(),
+  settleWorkReports: vi.fn(),
+}));
 
 vi.mock('../../../tasks/task.js', () => ({
   Task: { get: vi.fn(), create: vi.fn() },
@@ -543,6 +549,28 @@ describe('self-loop guard', () => {
     await flushHandler();
 
     expect(vi.mocked(fireTrigger)).not.toHaveBeenCalled();
+  });
+
+  // Finished work a home started is posted as a broadcast thread reply, and Slack echoes it as a `thread_broadcast` message. It is a reply in the work's own thread, so without the discard it would wake that task.
+  it('discards the echo of our own broadcast thread reply, so it wakes nobody', async () => {
+    await messageHandler({
+      event: {
+        type: 'message',
+        subtype: 'thread_broadcast',
+        channel: 'D0HOME001',
+        user: 'U_BOT',
+        bot_id: 'B_OURS',
+        text: 'Fixed in PR 12.',
+        ts: '1700000000.001500',
+        thread_ts: '1700000000.001400',
+      },
+    });
+    await flushHandler();
+
+    expect(vi.mocked(findTaskByThread)).not.toHaveBeenCalled();
+    expect(vi.mocked(fetchSlackThread)).not.toHaveBeenCalled();
+    expect(vi.mocked(Task.get)).not.toHaveBeenCalled();
+    expect(vi.mocked(Task.create)).not.toHaveBeenCalled();
   });
 
   it('still routes an event from a different user in the same channel', async () => {

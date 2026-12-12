@@ -1261,6 +1261,30 @@ describe('fetchChannelHistory — public only, chronological', () => {
 
     expect(messages.map((m) => m.ownText)).toEqual(['private but ours']);
   });
+
+  // A conversation's record reads its stream from here, and finished work a home started is posted there as a broadcast thread reply.
+  it("keeps Archie's broadcast thread reply as Archie's message in the stream", async () => {
+    slackApi.conversations.history.mockResolvedValue({
+      messages: [
+        rawMsg({
+          ts: '2.0',
+          thread_ts: '1.0',
+          subtype: 'thread_broadcast',
+          user: BOT_USER,
+          bot_id: BOT_ID,
+          text: 'Fixed in PR 12.',
+        }),
+        rawMsg({ ts: '1.0', user: 'U1', text: 'can you fix CI?' }),
+      ],
+    });
+
+    const { messages } = await client.fetchChannelHistory('C_pub');
+
+    expect(messages.map((m) => [m.ts, m.user.id, m.user.realName, m.ownText])).toEqual([
+      ['1.0', 'U1', 'Real U1', 'can you fix CI?'],
+      ['2.0', BOT_USER, `Real ${BOT_USER}`, 'Fixed in PR 12.'],
+    ]);
+  });
 });
 
 describe('listBotChannels — public memberships only', () => {
@@ -1937,5 +1961,64 @@ describe('channelReachability — a failed lookup is not a missing channel', () 
 
     expect(await client.channelReachability('C1')).toBe(state);
     expect(await client.isChannelReachable('C1')).toBe(reachable);
+  });
+});
+
+describe('findCorrelatedReply', () => {
+  const tagged = (over: Record<string, unknown>) =>
+    rawMsg({
+      metadata: { event_type: 'archie_initiative', event_payload: { delivery: 'key-1' } },
+      ...over,
+    });
+  const lookup = () =>
+    client.findCorrelatedReply({
+      channel: 'D1',
+      threadTs: '10.0',
+      correlationId: 'key-1',
+      oldest: '9.0',
+    });
+
+  it('finds our own reply in the thread that carries the key', async () => {
+    slackApi.conversations.replies.mockResolvedValue({
+      messages: [
+        rawMsg({ ts: '10.0', user: 'U1', text: 'can you fix CI?' }),
+        tagged({ ts: '11.0', thread_ts: '10.0', user: BOT_USER, bot_id: BOT_ID }),
+      ],
+    });
+
+    expect(await lookup()).toBe('11.0');
+    expect(slackApi.conversations.replies).toHaveBeenCalledWith(
+      expect.objectContaining({
+        channel: 'D1',
+        ts: '10.0',
+        oldest: '9.0',
+        include_all_metadata: true,
+      }),
+    );
+  });
+
+  it('ignores the key on a message that is not ours, or not in the thread', async () => {
+    slackApi.conversations.replies.mockResolvedValue({
+      messages: [
+        tagged({ ts: '11.0', thread_ts: '10.0', user: 'U_OTHER', bot_id: 'B_OTHER' }),
+        tagged({ ts: '12.0', thread_ts: '99.0', user: BOT_USER, bot_id: BOT_ID }),
+        tagged({ ts: '13.0', user: BOT_USER, bot_id: BOT_ID }),
+      ],
+    });
+
+    expect(await lookup()).toBeUndefined();
+  });
+
+  it('reads further pages', async () => {
+    slackApi.conversations.replies
+      .mockResolvedValueOnce({ messages: [], response_metadata: { next_cursor: 'next' } })
+      .mockResolvedValueOnce({
+        messages: [tagged({ ts: '14.0', thread_ts: '10.0', user: BOT_USER, bot_id: BOT_ID })],
+      });
+
+    expect(await lookup()).toBe('14.0');
+    expect(slackApi.conversations.replies).toHaveBeenLastCalledWith(
+      expect.objectContaining({ cursor: 'next' }),
+    );
   });
 });

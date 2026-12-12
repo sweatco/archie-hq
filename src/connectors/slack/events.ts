@@ -29,8 +29,15 @@ import {
 } from './client.js';
 import { ensureChannelCanvas } from './channel-canvas.js';
 import { ensureChannelPins } from './channel-pins.js';
-import { shouldCreateNewTask, shouldForwardMessageEvent, isAckableEvent } from './task-routing.js';
+import {
+  shouldCreateNewTask,
+  shouldForwardMessageEvent,
+  isAckableEvent,
+  isStreamRequest,
+} from './task-routing.js';
 import { Task, activeTasks } from '../../tasks/task.js';
+import { isHomeEnabled, withHome } from '../../tasks/home.js';
+import { settleWorkReports, takeAlongWorkReports } from '../../tasks/relay.js';
 import { registerMemoryPreferenceHandlers } from '../../memory/slack-approval.js';
 import { inputServices, routineMayUseInput } from '../../incoming/access.js';
 import { registerInputControlHandlers } from '../../system/input-controls.js';
@@ -58,7 +65,7 @@ import {
   attachInitiativeOrigin,
 } from '../../proactivity/index.js';
 import { setSlackThreadStatus } from './status.js';
-import type { SlackThread, SlackAuthor } from '../../types/task.js';
+import type { SlackChannel, SlackThread, SlackAuthor } from '../../types/task.js';
 
 /**
  * Slack configuration
@@ -1068,6 +1075,9 @@ export async function handleSlackEvent(event: {
         : '';
     if (initiativeContext) task.debouncedSave();
     await task.sendMessage(AGENT_PROMPTS.inboundActivity(entries) + initiativeContext);
+  } else if (isHomeEnabled() && isStreamRequest(event) && thread.messages.length > 0) {
+    // Checked after the thread lookup above, so a message whose thread already belongs to a task stays with that task. The content floor is the one task creation applies below, for the same reason.
+    await handleStreamRequest(event, thread, shared);
   } else if (
     shouldCreateNewTask(event.type, event.channel, thread.rootAuthorWasBot, !!initiative) &&
     thread.messages.length > 0
@@ -1107,6 +1117,49 @@ export async function handleSlackEvent(event: {
     await dispatchChannelMessageTriggers(event, thread.channel.name, thread);
   }
   // Otherwise: a reply in a human-started thread the bot wasn't part of — ignore
+}
+
+/**
+ * Hand a stream request to the conversation's home and wake it. The home answers in the stream, or hands the request to a work task with `start_work`; no task is created here and no thread is linked.
+ *
+ * No title is generated: a title names one piece of work, and a home is a conversation.
+ */
+async function handleStreamRequest(
+  event: { channel: string; ts: string },
+  thread: SlackThread,
+  shared: boolean,
+): Promise<void> {
+  logger.system(`Processing #${thread.channel.name} (stream: ${event.ts})`);
+  await withHome(thread.channel, async (home) => {
+    const entries = await home.appendStreamMessage(thread);
+    if (entries.length === 0) {
+      logger.system(`Home ${home.taskId}: nothing new in stream message ${event.ts}`);
+      return;
+    }
+    home.ackStreamMessage(event.ts);
+    if (home.metadata.home) {
+      // One warning per person per conversation, shown in the stream: a home has no thread to scope it to.
+      await warnAboutSharedChannel(
+        home,
+        home.metadata.home,
+        event.channel,
+        undefined,
+        thread,
+        shared,
+      );
+    }
+    // Reports from work that were waiting for the home ride along: one wake and one answer, where a separate wake would have the home speak twice.
+    const reports = await takeAlongWorkReports(thread.channel.id);
+    // Naming the message is what opens it as a request: the home may start work for it until it next parks.
+    await home.sendMessage(AGENT_PROMPTS.streamRequest(entries, reports), event.ts);
+    await settleWorkReports(thread.channel.id, reports).catch((error: unknown) =>
+      logger.warn(
+        'relay',
+        `Delivered work reports of ${thread.channel.id} were not cleared`,
+        error,
+      ),
+    );
+  });
 }
 
 /**
@@ -1292,13 +1345,26 @@ async function sendSharedChannelWarnings(
   task: Task,
   channelId: string,
   threadId: string,
-  thread: import('../../types/task.js').SlackThread,
+  thread: SlackThread,
   shared: boolean,
 ): Promise<void> {
   const channelKey = `slack:${channelId}:${threadId}`;
   const ch = task.metadata.channels[channelKey];
   if (!ch || ch.type !== 'slack') return;
+  await warnAboutSharedChannel(task, ch, channelId, threadId, thread, shared);
+}
 
+/**
+ * The body of {@link sendSharedChannelWarnings}, against whichever record keeps the already-warned lists: a thread's `SlackChannel`, or a home's own state. `threadId` is where the ephemerals appear; omit it to show them in the stream.
+ */
+async function warnAboutSharedChannel(
+  task: Task,
+  ch: Pick<SlackChannel, 'isShared' | 'warnedUsers' | 'forwardNotifiedUsers'>,
+  channelId: string,
+  threadId: string | undefined,
+  thread: SlackThread,
+  shared: boolean,
+): Promise<void> {
   // Snapshot isShared for observability. Runtime decisions still use isChannelShared cache.
   ch.isShared = shared;
 

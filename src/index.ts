@@ -40,6 +40,7 @@ import { initPlugins, getPlugins, getArchieConfig } from './system/plugin-loader
 import { startContextProbe } from './system/context-probe.js';
 import { initRegistry, getPmDef } from './agents/registry.js';
 import { recoverActiveTasks } from './tasks/recovery.js';
+import { resumeRelays } from './tasks/relay.js';
 import { initEventPersistence } from './tasks/persistence.js';
 import { initReminderScheduler } from './system/reminder-scheduler.js';
 import { dailyRunCap, initTriggerScheduler } from './system/trigger-scheduler.js';
@@ -215,6 +216,10 @@ async function main(): Promise<void> {
     const server = http.createServer(app);
 
     await recoverActiveTasks();
+    // Work reports that were waiting for a home when the process stopped.
+    await resumeRelays().catch((error: unknown) =>
+      logger.error('relay', 'Could not resume work reports', error),
+    );
     await initReminderScheduler((id) => Task.get(id));
     await initTriggerScheduler(() => Task.create());
     startInitiativeScheduler();

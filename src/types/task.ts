@@ -131,6 +131,62 @@ export interface SlackChannel extends ChannelBase {
   forwardNotifiedUsers?: string[];
 }
 
+/**
+ * How a piece of work stands for the person who asked for it: finished, waiting on them, or stopped short of a result.
+ */
+export type WorkOutcome = 'done' | 'needs_input' | 'failed';
+
+/** A work task's outcome with the one line that says what it is. `at` is the ISO time it was reported and identifies the report. */
+export interface WorkOutcomeRecord {
+  state: WorkOutcome;
+  summary: string;
+  at: string;
+  /** The task posted this `done` in the main conversation itself, so the home was not told. */
+  in_stream?: true;
+}
+
+/** Which bound a home's SDK session passed: a number of activations, a context size, or a day without a word. */
+export type RotationReason = 'activations' | 'context' | 'idle';
+
+/**
+ * What a home keeps about its stream — the counterpart of what a thread task keeps on its `SlackChannel`, for a task that has no thread of its own.
+ */
+export interface HomeState {
+  /** Stream messages already taken in, oldest first and bounded, so a redelivered Slack event is not answered twice. A list and not a watermark: two events can be handled out of order, and a watermark would drop the earlier one. */
+  seen_ts: string[];
+  /**
+   * Stream messages that woke the home and that it has not parked on since: the requests it may start work for. Marked when the message is delivered, emptied on every park and stop, so a wake that no person's message caused finds it empty. Absent on a home written before work could be started from the stream.
+   */
+  open_ts?: string[];
+  /** What the home passed on to running work in this turn, as `<message ts>:<task id>`, so one message reaches one task once. Emptied with `open_ts`. */
+  forwarded?: string[];
+  /** The stream message currently holding the `:eyes:` acknowledgment. */
+  ack_ts?: string;
+  /** How many times the home has been activated on its present SDK session. One of the bounds on that session (`src/tasks/rotation.ts`); starts over when the session is dropped. */
+  activations?: number;
+  /** Present while the home's session is due to be replaced, with what made it due. `saving` once the home has been woken to save its notes: the park that ends that turn drops the session. */
+  rotation?: { reason: RotationReason; saving?: boolean };
+  /** Snapshot of last observed Slack-Connect / shared-channel state for the conversation. */
+  isShared?: boolean;
+  /** User IDs already shown the shared-channel ephemeral warning in this conversation's stream. */
+  warnedUsers?: string[];
+  /** User IDs already shown the forward-from-external ephemeral notice in this conversation's stream. */
+  forwardNotifiedUsers?: string[];
+  /** What the home's SDK session was last shown of its conversation record and notes (`src/tasks/home-context.ts`). */
+  shown?: HomeShown;
+}
+
+/** What one SDK session of a home has been shown of its conversation record and notes. Any other session has been shown nothing. */
+export interface HomeShown {
+  session_id: string;
+  /** The newest stream message it was shown. Absent when it was shown none. */
+  stream_ts?: string;
+  /** The work rows it was shown, as task id → `updatedAt`. */
+  work: Record<string, string>;
+  /** The `updatedAt` of the notes it was shown, null when it was told there are none, absent when it was shown no notes block. */
+  notes_at?: string | null;
+}
+
 /** GitHub channel — a PR conversation */
 export interface GitHubChannel extends ChannelBase {
   type: 'github';
@@ -281,11 +337,15 @@ export interface TaskMetadata {
   channels: Record<string, Channel>; // Active message delivery targets, keyed by channel ID
   default_channel: string | null; // Channel ID of the originating channel (null for CLI-originated tasks)
   /**
-   * The Slack channel a trigger-fired task is homed in. Written only by `fireTrigger`, from the binding on an approved trigger — never from a model input.
+   * The Slack channel a task without a thread is homed in. Written by `fireTrigger`, from the binding on an approved trigger, and by `Task.createHome`, from the conversation the home is for — never from a model input.
    *
-   * It answers two questions for a task that has no thread yet: where the task opens its own thread (its first user-facing agent message becomes that thread's root), and whose standing context applies before that thread exists.
+   * For a trigger-fired task it answers two questions while no thread exists yet: where the task opens its own thread (its first user-facing agent message becomes that thread's root), and whose standing context applies before then. A home never opens a thread, so for it this is simply the conversation it lives in.
    */
   home_channel?: { channel_id: string; channel_name: string };
+  /**
+   * Present on a home, and only there. A home is the one long-lived task of the Slack conversation in `home_channel`: it has no thread of its own, is found through the channel store, takes the top-level messages addressed to Archie there and replies in the stream. See `src/tasks/home.ts`.
+   */
+  home?: HomeState;
   /** Immutable Slack destination. Live memory authorization is never persisted. */
   memory_destination?: TaskMemoryDestination;
   memory_authors?: Record<string, string>;
@@ -298,6 +358,26 @@ export interface TaskMetadata {
     content: string;
     requested_at: string;
   };
+  /** Author of the Slack message that created the task. */
+  requested_by?: { id: string; name: string };
+  /**
+   * Set on a work task that a conversation's home started with `start_work`, and never on a home. The task's thread is the one under `request_ts`, the stream message that asked for the work. `brief` is what the home understood the person to want; the spawn carries it for the life of the task, so a start interrupted before its first wake, and a session that had to start fresh, still have it. See `src/tasks/start-work.ts`.
+   */
+  started_by?: {
+    /** Task id of the home. */
+    home: string;
+    /** The stream message that asked for the work, which is the root of this task's thread. */
+    request_ts: string;
+    /** Slack user id of that message's author. */
+    requester: string;
+    brief: string;
+  };
+  /**
+   * How this task's work stands, as last told to the conversation's home: set when the task says how a turn ended or the engine parks it, and cleared when anything reaches the task again. Only on a task a home started. See `src/tasks/relay.ts`.
+   */
+  outcome?: WorkOutcomeRecord;
+  /** Excerpt of the last message an agent posted to the user. */
+  last_reply?: string;
   title?: string; // AI-generated one-line summary; absent on pre-feature tasks
   slack_title_pending?: string; // channel key of the DM thread whose session has not taken `title` yet
   slack_threads?: SlackThreadRef[]; // Legacy — only present on old tasks loaded from disk, removed after migration

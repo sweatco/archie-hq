@@ -13,9 +13,15 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { tool, createSdkMcpServer } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import type { AttachedRepo, SlackThreadMessage } from '../types/task.js';
+import type { AttachedRepo, SlackThreadMessage, WorkOutcome } from '../types/task.js';
 import type { Task } from '../tasks/task.js';
+import type { StartWorkRefusal, StartWorkResult } from '../tasks/start-work.js';
+import type { ForwardRefusal, ForwardResult } from '../tasks/forward-work.js';
+import { WORK_ASK_MAX_CHARS, WORK_SUMMARY_MAX_CHARS } from '../tasks/outcomes.js';
+import { isHomeEnabled } from '../tasks/home-flag.js';
+import { CONVERSATION_NOTES_MAX_CHARS } from '../connectors/slack/conversation-notes.js';
 import type { Agent } from './agent.js';
+import { HOME_NOTE_MAX_CHARS, WORK_BRIEF_MAX_CHARS } from './prompts.js';
 import { isAutoMergeRepo } from './registry.js';
 import {
   getGitHubClient,
@@ -400,6 +406,21 @@ export interface PRChecksReport {
 // ---- PM tools ----
 
 function createPostToUserTool(agent: Agent, task: Task) {
+  if (task.metadata.home)
+    return tool(
+      'post_to_user',
+      "Post a new top-level message in this conversation's stream. The destination is fixed by the conversation you are the home of; only supply the message.",
+      { message: z.string().describe('The message to send') },
+      async (args) => {
+        task.touch();
+        try {
+          await task.postToUser(args.message, agent.def.id);
+          return ok('Message posted.');
+        } catch (e) {
+          return ok(formatSlackSendError(e));
+        }
+      },
+    );
   if (task.metadata.approved_start)
     return tool(
       'post_to_user',
@@ -854,14 +875,38 @@ function createRequestMaxModeTool(agent: Agent, task: Task) {
   );
 }
 
+/** The part of `report_completion` that only work started by a home has: how the work stands, for the home to say in the stream. */
+const OUTCOME_PARAMS = {
+  outcome: z
+    .enum(['done', 'needs_input', 'failed'])
+    .optional()
+    .describe(
+      'How the work stands for the person who asked, when this turn changed it. `done`: finished; `message` is then required, is your final answer, and is posted in the thread and in the main conversation. `needs_input`: you cannot go on until the person answers something only they can. `failed`: you stopped short of a result and cannot get further alone. ' +
+        'Leave it out when nothing changed: you answered a follow-up, or you wait on something other than the person.',
+    ),
+  summary: z
+    .string()
+    .max(WORK_SUMMARY_MAX_CHARS)
+    .optional()
+    .describe(
+      'With `outcome`: one line. For `done`, the result and the link that matters (a pull request, a document). For `needs_input`, what you need from the person, and for `failed`, what stopped the work: the home passes these on.',
+    ),
+};
+
 function createReportCompletionTool(agent: Agent, task: Task) {
+  // Only work that a home started has a home to tell. Every other task keeps the tool it had.
+  const reports = !!task.metadata.started_by;
   return tool(
     'report_completion',
-    'Finish your turn when waiting only on the user (not on any agent). If a message is provided, it is posted first. Omit it to finish silently.',
+    'Finish your turn when waiting only on the user (not on any agent). If a message is provided, it is posted first. Omit it to finish silently.' +
+      (reports
+        ? " This task was started by its conversation's home, which does not see this thread: when the work is finished, blocked on the person or stopped short, say so with `outcome` and a one-line `summary`. For `done`, `message` is the final answer and is posted in the thread and in the main conversation, so it must stand on its own. For `needs_input` and `failed`, the home tells the main conversation."
+        : ''),
     {
       message: z.string().optional().describe('Optional message to post to Slack before finishing'),
+      ...(reports ? OUTCOME_PARAMS : {}),
     },
-    async (args) => {
+    async (args: { message?: string; outcome?: WorkOutcome; summary?: string }) => {
       const agentName = agent.def.id;
       // Idempotency: task already parked/stopped — nothing to do.
       if (!task.isActive) {
@@ -891,6 +936,14 @@ function createReportCompletionTool(agent: Agent, task: Task) {
           'Cannot finish silently before an owner reply is delivered. Supply a completion message or send a reply first.',
         );
       }
+      // Finished work a home started shows its result in the main conversation itself, from this message.
+      const postsResultToStream =
+        reports && args.outcome === 'done' && !mutedDefault && isHomeEnabled();
+      if (postsResultToStream && !args.message?.trim()) {
+        return err(
+          'Nothing was recorded. Put the final answer in `message`: that is what the main conversation shows. When the details are already in the thread, a short closing line will do.',
+        );
+      }
       if (args.message && !mutedDefault) {
         // Same exception as post_to_user: a trigger-fired task's home channel is a place to post, and the completion message is often the first thing it says — posting it is what opens the task's own thread.
         if (Object.keys(task.metadata.channels).length === 0 && !task.metadata.home_channel) {
@@ -900,7 +953,8 @@ function createReportCompletionTool(agent: Agent, task: Task) {
           );
         }
         try {
-          await task.postToUser(args.message, agentName);
+          if (postsResultToStream) await task.postWorkResult(args.message, agentName);
+          else await task.postToUser(args.message, agentName);
         } catch (err) {
           // Surface the error to the agent so it can retry (e.g. split the
           // message). Do NOT record completion — it only proceeds after a
@@ -927,6 +981,12 @@ function createReportCompletionTool(agent: Agent, task: Task) {
       // no synchronous peer-gate races the Stop-hook boundary. The agent must end
       // its turn now: that's what lets the system reach quiescence and park.
       task.setCompletionIntent();
+      // Reported once the thread has the message, so the stream never hears of a result the thread lacks.
+      if (postsResultToStream) {
+        await task.recordResultInStream(args.summary?.trim() || args.message || '');
+      } else if (reports && args.outcome) {
+        await task.reportOutcome(args.outcome, args.summary?.trim() || args.message || '');
+      }
       if (args.message && mutedDefault) {
         return ok(
           `${formatMutedTargetRefusal(mutedDefault.channel_name)}\n\n` +
@@ -937,6 +997,238 @@ function createReportCompletionTool(agent: Agent, task: Task) {
         args.message
           ? 'Message posted. Nothing left to do — end your turn.'
           : 'Completion recorded. Nothing left to do — end your turn.',
+      );
+    },
+  );
+}
+
+/** What the home is told for each way `start_work` declines. Each says what to do next, because the home has to tell the person something. */
+const START_WORK_REFUSALS: Record<StartWorkRefusal, string> = {
+  not_a_home: "Only a conversation's home can start work.",
+  unknown_request:
+    'That is not a message you were woken with. Pass the `msg:<ts>` id of the message that asked for the work, exactly as it appeared on the message when it reached you.',
+  request_closed:
+    'That message reached you in an earlier turn, and work can be started only for a message that woke you in this one. If the person is asking for that work now, start it for the message in which they ask.',
+  request_unreadable:
+    'Slack did not return that message; it may have been deleted. Nothing was started.',
+  not_a_person:
+    'Work can be started only for a message written by a person from this workspace, and that one was written by a bot, an app or someone external. Nothing was started.',
+};
+
+function createStartWorkTool(agent: Agent, task: Task) {
+  return tool(
+    'start_work',
+    'Hand a request to a work task. Starts an ordinary Archie task in the thread under the stream message that asked for the work: that task does the work, answers in the thread and asks for any approval there. ' +
+      "Use it when a request needs more than a brief answer from you. `request` is the `msg:<ts>` id of the message that asked for the work, a message that woke you in this turn. `reply` is posted in that thread as the work task's first message. " +
+      'One task per message: a second call for the same message starts nothing new. Once work is started for a request, post nothing in the stream about that request.',
+    {
+      request: z
+        .string()
+        .describe(
+          'The `msg:<ts>` id of the stream message that asked for the work, as shown on the message when it reached you (e.g. "1716998400.123456")',
+        ),
+      title: z
+        .string()
+        .max(120)
+        .describe(
+          "A short name for the work, at most 60 characters, in the conversation's language. It is how the conversation's record lists this work.",
+        ),
+      brief: z
+        .string()
+        .min(1)
+        .max(WORK_BRIEF_MAX_CHARS)
+        .describe(
+          'What the person wants, written for a colleague who has not seen this conversation: the goal, what was said earlier that matters, what is already known or decided, and what a good result looks like. The work task sees the request message and this brief, not your conversation.',
+        ),
+      reply: z
+        .string()
+        .trim()
+        .min(1)
+        .max(200)
+        .describe(
+          "One short line, in the person's language, saying the work is under way. It is posted in the thread under the request as the work task's first reply, before the task starts.",
+        ),
+    },
+    async (args) => {
+      let result: StartWorkResult;
+      try {
+        result = await task.startWork(args);
+      } catch (error) {
+        logger.error('start-work', `start_work failed for ${task.taskId}`, error);
+        return {
+          ...err(
+            `The work could not be started: ${error instanceof Error ? error.message : String(error)}. ` +
+              'Assume nothing is running for this request. Tell the person it did not start and ask them to put the request in a thread.',
+          ),
+          isError: true,
+        };
+      }
+      if (result.outcome === 'refused') {
+        const open = task.metadata.home?.open_ts ?? [];
+        const hint =
+          result.reason === 'unknown_request' || result.reason === 'request_closed'
+            ? ` Messages you can start work for now: ${open.length > 0 ? open.map((ts) => `msg:${ts}`).join(', ') : 'none'}.`
+            : '';
+        return { ...err(START_WORK_REFUSALS[result.reason] + hint), isError: true };
+      }
+      if (result.outcome === 'thread_taken') {
+        return ok(
+          `A task (${result.taskId}) already works in the thread under that message, so nothing new was started. It has the request. Do not answer the request in the stream.`,
+        );
+      }
+      if (result.outcome === 'started') {
+        logger.agentAction(agent.def.id, 'Started work', `${result.taskId} for ${args.request}`);
+      }
+      task.touch();
+      return ok(
+        (result.outcome === 'started'
+          ? `Work started (task ${result.taskId}) in the thread under that message. `
+          : `Work for that message was already started (task ${result.taskId}); nothing new was started. `) +
+          'It answers there, so do not answer this request in the stream. Finish with report_completion() and no message, unless another message still needs a reply from you.',
+      );
+    },
+  );
+}
+
+/** What the home is told for each way `forward_to_work` declines. */
+const FORWARD_REFUSALS: Record<ForwardRefusal, string> = {
+  not_a_home: "Only a conversation's home can pass a message on. Nothing was passed on.",
+  unknown_request:
+    'That is not a message you were woken with. Pass the `msg:<ts>` id of the message to pass on, exactly as it appeared on the message when it reached you.',
+  request_closed:
+    'That message reached you in an earlier turn, and a message can be passed on only in the turn it woke you in. If the person is asking again now, pass on the message in which they ask.',
+  request_unreadable:
+    'Slack did not return that message; it may have been deleted. Nothing was passed on.',
+  not_a_person:
+    'Only a message written by a person from this workspace can be passed on, and that one was written by a bot, an app or someone external. Nothing was passed on.',
+  unknown_work:
+    'No work answers to that. Give the `thread_ts` of a row in `other_tasks`, or the task id from a work report. Nothing was passed on.',
+  not_here: 'That work is not in this conversation. Nothing was passed on.',
+  muted:
+    'That work was asked to step out of its thread. Nothing was passed on. If the request still needs work, hand it over with start_work.',
+  not_ready: 'That work has not started yet. Nothing was passed on.',
+};
+
+function createForwardToWorkTool(agent: Agent, task: Task) {
+  return tool(
+    'forward_to_work',
+    'Pass a stream message on to work that already has a thread in this conversation, when the message continues that work ("also handle Android"). The work task receives the message as the person wrote it, with your note if you add one, and answers in its thread. ' +
+      '`request` is the `msg:<ts>` id of the message, one that woke you in this turn. `work` names the work: the `thread_ts` of its row in `other_tasks`. Use it instead of starting a second task for work that is already under way.',
+    {
+      request: z
+        .string()
+        .describe(
+          'The `msg:<ts>` id of the stream message to pass on, as shown on the message when it reached you',
+        ),
+      work: z
+        .string()
+        .describe(
+          'The work to pass it to: the `thread_ts` of its row in `other_tasks`, or its task id from a work report',
+        ),
+      note: z
+        .string()
+        .max(HOME_NOTE_MAX_CHARS)
+        .optional()
+        .describe(
+          "Optional. What the work task needs from the conversation to read the message rightly, in a sentence or two. It is given as your reading, not as the person's words.",
+        ),
+    },
+    async (args) => {
+      let result: ForwardResult;
+      try {
+        result = await task.forwardToWork(args);
+      } catch (error) {
+        logger.error('forward-work', `forward_to_work failed for ${task.taskId}`, error);
+        return {
+          ...err(
+            `The message could not be passed on: ${error instanceof Error ? error.message : String(error)}. ` +
+              'Assume the work does not have it. Tell the person it did not reach the thread and ask them to reply there.',
+          ),
+          isError: true,
+        };
+      }
+      if (result.outcome === 'refused') {
+        const open = task.metadata.home?.open_ts ?? [];
+        const hint =
+          result.reason === 'unknown_request' || result.reason === 'request_closed'
+            ? ` Messages you can pass on now: ${open.length > 0 ? open.map((ts) => `msg:${ts}`).join(', ') : 'none'}.`
+            : '';
+        return { ...err(FORWARD_REFUSALS[result.reason] + hint), isError: true };
+      }
+      if (result.outcome === 'forwarded') {
+        logger.agentAction(agent.def.id, 'Passed on', `${args.request} to ${result.taskId}`);
+      }
+      task.touch();
+      const where = result.url ? ` (${result.url})` : '';
+      return ok(
+        (result.outcome === 'forwarded'
+          ? `Passed to the work in its thread${where}. It has the message as the person wrote it and answers there. `
+          : `That message was already passed to that work${where}; nothing was sent again. `) +
+          'Tell the person in one line that their message went to that thread, with its link, and do not answer the message yourself.',
+      );
+    },
+  );
+}
+
+function createSaveNotesTool(agent: Agent, task: Task) {
+  return tool(
+    'save_notes',
+    'Replace the notes you keep for this conversation. They are what you still know once your session is replaced, and every work task in this conversation is shown them. ' +
+      'Pass the whole text as it should stand: what you leave out is gone. An empty text clears the notes.',
+    {
+      // No schema bound: a text over the limit gets an answer that says how far over it is.
+      notes: z
+        .string()
+        .describe(`The notes in full, at most ${CONVERSATION_NOTES_MAX_CHARS} characters`),
+    },
+    async (args) => {
+      const result = await task.saveNotes(args.notes);
+      if (!result) {
+        return {
+          ...err("Only a conversation's home keeps notes. Nothing was saved."),
+          isError: true,
+        };
+      }
+      if (result.outcome === 'too_long') {
+        return {
+          ...err(
+            `The notes are ${result.chars} characters and the limit is ${CONVERSATION_NOTES_MAX_CHARS}. Nothing was saved, and the notes stand as they were. ` +
+              'Drop what no longer holds, say the rest in fewer words, and save again.',
+          ),
+          isError: true,
+        };
+      }
+      logger.agentAction(agent.def.id, 'Saved notes', `${result.chars} characters`);
+      task.touch();
+      return ok(
+        result.outcome === 'cleared'
+          ? 'The notes are cleared.'
+          : `Saved: ${result.chars} of ${CONVERSATION_NOTES_MAX_CHARS} characters. Every task of this conversation sees them from its next wake.`,
+      );
+    },
+  );
+}
+
+function createAskHomeTool(agent: Agent, task: Task) {
+  return tool(
+    'ask_home',
+    "Ask the home of this conversation, the Archie task that answers its top-level messages, for something only it can do: say something in the conversation's main stream, or ask the person there whether a separate piece of work should be started. " +
+      'The home decides what to do with the ask, and it cannot start work until the person says so in the main stream. Not for the result of this work or a question about it: those go in your thread, and on report_completion as `outcome`.',
+    {
+      note: z
+        .string()
+        .min(1)
+        .max(WORK_ASK_MAX_CHARS)
+        .describe(
+          'What you ask of the home and why, in a few sentences. The home has not seen this thread.',
+        ),
+    },
+    async (args) => {
+      const asked = await task.askHome(args.note);
+      if (!asked) return ok('There is no home to ask in this conversation. Nothing was sent.');
+      logger.agentAction(agent.def.id, 'Asked the home', '');
+      return ok(
+        'The home has been asked. It decides what to do, and you will not hear back from it: carry on with your work.',
       );
     },
   );
@@ -3754,21 +4046,26 @@ function createDeleteTriggerTool(task: Task) {
  * PM tools, split by concern.
  */
 
-/** User-facing communication (Slack messaging, lookups, channel control, reactions). */
+/**
+ * User-facing communication (Slack messaging, lookups, channel control, reactions).
+ *
+ * A home gets the reply, the read side and reactions only. It has no thread, so the tools that upload into one or mute one have nothing to act on, and posting outside its conversation is work for a task with a thread.
+ */
 export function createCommsMcpServer(agent: Agent, task: Task) {
+  const isHome = !!task.metadata.home;
   return createSdkMcpServer({
     name: 'comms-tools',
     version: '1.0.0',
     tools: [
       createPostToUserTool(agent, task),
-      createPostFilesToUserTool(agent, task),
+      ...(isHome ? [] : [createPostFilesToUserTool(agent, task)]),
       createFindSlackUserTool(),
       createFindSlackChannelTool(),
       createListChannelsTool(task),
       createReadChannelHistoryTool(task),
       createReadThreadTool(task),
-      ...(!task.metadata.approved_start ? [createPostToChannelTool(agent, task)] : []),
-      createMuteChannelTool(agent, task),
+      ...(!task.metadata.approved_start && !isHome ? [createPostToChannelTool(agent, task)] : []),
+      ...(isHome ? [] : [createMuteChannelTool(agent, task)]),
       createReactToMessageTool(agent, task),
       createUnreactFromMessageTool(agent, task),
       createGetMessageReactionsTool(task),
@@ -3921,13 +4218,34 @@ function createMountRepoTool(agent: Agent, task: Task) {
   );
 }
 
-/** Task orchestration (completion, edit mode, max mode, usage, repos, triggers). */
+/**
+ * Task orchestration (completion, edit mode, max mode, usage, repos, triggers).
+ *
+ * A home coordinates and does not work: it can finish its turn, hand a request to a work task (`start_work`) or pass it on to one already under way (`forward_to_work`), both of which only a home is given, keep its notes on the conversation (`save_notes`), see its usage and read which triggers exist. Edit mode, max mode, repositories and every trigger change belong to a work task, which has the thread their approval cards need.
+ */
 export function createOrchestrationMcpServer(agent: Agent, task: Task) {
+  if (task.metadata.home) {
+    return createSdkMcpServer({
+      name: 'orchestration-tools',
+      version: '1.0.0',
+      tools: [
+        createReportCompletionTool(agent, task),
+        createStartWorkTool(agent, task),
+        createForwardToWorkTool(agent, task),
+        createSaveNotesTool(agent, task),
+        createGetTaskUsageTool(task),
+        createListTriggersTool(task),
+        createGetTriggerTool(task),
+      ],
+    });
+  }
   return createSdkMcpServer({
     name: 'orchestration-tools',
     version: '1.0.0',
     tools: [
       createReportCompletionTool(agent, task),
+      // Only work that a home started has a home to ask.
+      ...(task.metadata.started_by ? [createAskHomeTool(agent, task)] : []),
       createRequestEditModeTool(agent, task),
       createRequestMaxModeTool(agent, task),
       createGetTaskUsageTool(task),

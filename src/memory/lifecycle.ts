@@ -109,6 +109,8 @@ async function processExtraction(taskId: string): Promise<void> {
 
   const destination = metadata.memory_destination;
   if (!destination) return;
+  // A home parks after every reply and never finishes, so each park would re-extract its whole growing stream into one task summary. Its work tasks are extracted as usual.
+  if (metadata.home) return;
   if (!mayWriteForItsInput(metadata)) return;
   const classify = async () =>
     scopeForSlackChannel(

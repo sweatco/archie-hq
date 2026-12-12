@@ -25,7 +25,7 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 import type { Agent } from './agent.js';
 import type { Task } from '../tasks/task.js';
-import type { AgentSessionState } from '../types/task.js';
+import type { AgentSessionState, TaskMetadata } from '../types/task.js';
 import { buildCommitAuthorEnv } from './commit-author.js';
 import { resolveAgentModel, resolveAgentEffort } from './model-label.js';
 import { findRefusalCheckpoint } from './refusal-recovery.js';
@@ -55,11 +55,14 @@ import { getPlugins } from '../system/plugin-loader.js';
 import { appendDeploymentContext } from './registry.js';
 import { ensureTriggerDataDir } from '../system/trigger-store.js';
 import { createRecoverableInputGenerator } from './message-queue.js';
-import { buildSessionResetNotice } from './prompts.js';
+import { buildSessionResetNotice, renderWorkBrief } from './prompts.js';
 import { getArchieAttributionIdentity } from '../connectors/github/client.js';
 import { formatConversationLabel } from '../connectors/slack/channel-ids.js';
 import { buildChannelCanvasPromptSection } from '../connectors/slack/channel-canvas.js';
 import { buildChannelPinsPromptSection } from '../connectors/slack/channel-pins.js';
+import { buildConversationRecordPromptSection } from '../connectors/slack/conversation-record.js';
+import { buildConversationNotesPromptSection } from '../connectors/slack/conversation-notes.js';
+import { createHomeContextTracker, type HomeContextTracker } from '../tasks/home-context.js';
 import { resolvePeopleFromTranscript } from '../connectors/slack/client.js';
 import { loadPrompt } from '../utils/prompt-loader.js';
 import { processAgentEventForLogging, logger } from '../system/logger.js';
@@ -174,8 +177,11 @@ function assertPluginsLoaded(
 
 // ---- Prompt generation ----
 
-async function generatePMPrompt(): Promise<string> {
-  return loadPrompt('pm-agent', {});
+/** The PM prompt, and for a home its own section after it: what a home is and which of the rules above do not apply to it. */
+async function generatePMPrompt(metadata: TaskMetadata): Promise<string> {
+  const pmPrompt = await loadPrompt('pm-agent', {});
+  if (!metadata.home) return pmPrompt;
+  return `${pmPrompt}\n\n${await loadPrompt('home-agent', {})}`;
 }
 
 // ---- Workspace setup ----
@@ -361,7 +367,7 @@ export async function spawnAgent(agent: Agent, task: Task): Promise<void> {
   // directory the sandbox could not reach.
   const repoGrants = buildRepoGrants(taskId, editAllowed);
 
-  let systemPrompt = await generatePMPrompt();
+  let systemPrompt = await generatePMPrompt(metadata);
   // Deliberately NOT listing the plugins repo here, even though it is readable:
   // CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD auto-loads a CLAUDE.md from
   // every entry, and the plugins repo root carries one written for people
@@ -380,6 +386,8 @@ export async function spawnAgent(agent: Agent, task: Task): Promise<void> {
     'CronCreate',
     'CronList',
     'CronDelete',
+    // A home stays free for the next message, so it spawns no workers: work that needs one belongs in a thread.
+    ...(metadata.home ? ['Agent', 'Task'] : []),
     ...(def.disallowedTools || []),
     // Edit mode is a per-task, one-way gate: before approval the write side of
     // repo-tools is absent, exactly as it was for repo agents. The sandbox
@@ -429,9 +437,10 @@ export async function spawnAgent(agent: Agent, task: Task): Promise<void> {
       ...(editAllowed ? TRUSTED_PACKAGE_REGISTRY_DOMAINS : []),
     ],
   };
+  // A home gets no research tools: a research budget ends in an approval card, which needs a thread.
   const mcpServers: Record<string, McpServerConfig> = {
     ...(def.mcpServers || {}),
-    'research-tools': researchServer,
+    ...(metadata.home ? {} : { 'research-tools': researchServer }),
   };
 
   // ---- Current Task Context block ----
@@ -461,7 +470,22 @@ export async function spawnAgent(agent: Agent, task: Task): Promise<void> {
         `<triggered_task_brief>${triggeredBriefCopy(metadata.triggered_start.brief).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</triggered_task_brief>`,
       );
     }
-    if (channelEntries.length === 0 && metadata.home_channel) {
+    if (metadata.started_by) {
+      // Rides here for the life of the task, as a triggered start's instruction does: a start interrupted before its first wake leaves only the recovery prompt, and a session that had to start fresh has lost the wake that carried the brief.
+      contextLines.push(
+        `This task was started by the home of its conversation (task ${metadata.started_by.home}), for the message that opens this task's thread.`,
+        renderWorkBrief(metadata.started_by.brief),
+        'The home does not see this thread, and the person may be watching the main conversation instead of it. When a turn ends with the work finished, blocked on the person or stopped short, say so on report_completion with `outcome` and a one-line `summary`. For `done`, `message` is your final answer and is posted in this thread and in the main conversation, so it must stand on its own. For `needs_input` and `failed`, the home tells the main conversation. Leave `outcome` out when nothing changed. An approval you ask for is reported for you.',
+        'For something only the home can do, such as a message in the main conversation or asking the person there whether separate work should start, use ask_home.',
+        'A message the person wrote in the main conversation may be passed on to you by the home; it is theirs, and a note the home adds to it is not.',
+      );
+    }
+    if (metadata.home && metadata.home_channel) {
+      contextLines.push(
+        `Conversation: ${formatConversationLabel(metadata.home_channel.channel_name)} (${metadata.home_channel.channel_id}) — this task is its home and has no thread. ` +
+          `post_to_user posts a new top-level message there.`,
+      );
+    } else if (channelEntries.length === 0 && metadata.home_channel) {
       // A trigger-fired task has no thread yet but does have a home channel, so telling it there is nowhere to reply would be exactly backwards: its first user-facing message is what opens the thread this task then lives in.
       contextLines.push(
         `Channel(s): none yet — this task is homed in ${formatConversationLabel(metadata.home_channel.channel_name)} but has no thread of its own. ` +
@@ -499,9 +523,9 @@ export async function spawnAgent(agent: Agent, task: Task): Promise<void> {
           `${pluginsHead.subject ? ` "${pluginsHead.subject}"` : ''})`,
       );
     }
-    const inSharedChannel = Object.values(metadata.channels).some(
-      (ch) => ch.type === 'slack' && ch.isShared === true,
-    );
+    const inSharedChannel =
+      metadata.home?.isShared === true ||
+      Object.values(metadata.channels).some((ch) => ch.type === 'slack' && ch.isShared === true);
     const repoMode = editAllowed ? 'READ-WRITE' : 'READ-ONLY';
     const repoSection =
       repoMounts.length > 0
@@ -535,12 +559,15 @@ Shared folder: ${sharedPath} [READ-ONLY]
 
   mcpServers['comms-tools'] = createCommsMcpServer(agent, task);
   mcpServers['orchestration-tools'] = createOrchestrationMcpServer(agent, task);
-  mcpServers['scheduling-tools'] = createSchedulingMcpServer(agent, task);
-  // repo-tools is always attached: the PM mounts repos on demand with
-  // `mount_repo`, and reading a clone is allowed before edit mode. The write
-  // side stays withheld until approval — see REPO_WRITE_TOOLS in
-  // `disallowedTools` above, and the read-only clone mount in the sandbox.
-  mcpServers['repo-tools'] = createRepoToolsMcpServer(agent, task);
+  if (!metadata.home) {
+    // A home has neither: a reminder announces itself in a thread, and repositories are work.
+    mcpServers['scheduling-tools'] = createSchedulingMcpServer(agent, task);
+    // repo-tools is always attached to a work task: the PM mounts repos on demand with
+    // `mount_repo`, and reading a clone is allowed before edit mode. The write
+    // side stays withheld until approval — see REPO_WRITE_TOOLS in
+    // `disallowedTools` above, and the read-only clone mount in the sandbox.
+    mcpServers['repo-tools'] = createRepoToolsMcpServer(agent, task);
+  }
 
   // Domain/admin MCP servers sometimes need a local file's bytes (e.g.
   // uploading an image). The file bridge forwards file contents into those
@@ -549,6 +576,20 @@ Shared folder: ${sharedPath} [READ-ONLY]
   // time, so it sees OAuth-bound headers and never reaches servers dropped
   // below.
   mcpServers['file-bridge'] = createFileBridgeMcpServer(agent, mcpServers);
+
+  // ---- Conversation record and notes ----
+  //
+  // The notes are what the conversation's home keeps across its sessions. Both are read fresh at every spawn, so what the home saves reaches the next wake of every task in the conversation. A home is given both on its user turn instead (`homeContext` below): a resumed session keeps the system prompt it started with.
+  if (!metadata.home) {
+    const conversationRecordSection = await buildConversationRecordPromptSection(metadata);
+    if (conversationRecordSection) {
+      systemPrompt = `${systemPrompt}\n\n${conversationRecordSection}`;
+    }
+    const conversationNotesSection = await buildConversationNotesPromptSection(metadata);
+    if (conversationNotesSection) {
+      systemPrompt = `${systemPrompt}\n\n${conversationNotesSection}`;
+    }
+  }
 
   // ---- Channel pinned messages ----
   //
@@ -658,6 +699,23 @@ Shared folder: ${sharedPath} [READ-ONLY]
       { editMode: true },
     );
   }
+
+  // ---- A home's record and notes, on the user turn ----
+  //
+  // A session that has been shown nothing gets them in full, ahead of the message it is handed; a resumed one gets only what it has not been shown. Each query attempt has its own tracker (`src/tasks/home-context.ts`).
+  let liveSessionId: string | undefined;
+  let homeContext: HomeContextTracker | undefined;
+  // A turn that ends while the next message is still being prepared does not make the home idle: the idle check would park it with that message in hand. Once the message is ready, the turn's end lands and the message counts as enqueued, as `Task.deliver` marks it.
+  const turnEnded = () => {
+    if (!homeContext?.handingOff) {
+      task.updateAgentState(false);
+      return;
+    }
+    homeContext.afterHandOff(() => {
+      task.updateAgentState(false);
+      task.updateAgentState(true);
+    });
+  };
 
   let refusalRecovery: AgentSessionState['refusal_recovery'];
   let refusalCheckpoint: string | undefined;
@@ -793,7 +851,7 @@ Shared folder: ${sharedPath} [READ-ONLY]
                   );
                 }
               }
-              task.updateAgentState(false);
+              turnEnded();
               return { continue: true };
             },
           ],
@@ -925,14 +983,19 @@ Shared folder: ${sharedPath} [READ-ONLY]
           if (agent.queue.isStopped()) return;
           abortController = new AbortController();
           refusalSettlement = undefined;
+          liveSessionId = sessionId;
+          homeContext = metadata.home
+            ? createHomeContextTracker(task, () => liveSessionId)
+            : undefined;
           agentQuery = query({
-            prompt: recoverable.generator(),
+            prompt: recoverable.generator(homeContext?.prepare),
             options: buildQueryOptions(sessionId),
           });
 
           for await (const event of agentQuery) {
             if (event.type === 'assistant') recordSubagentToolUses(event, subagentToolUseIds);
             if (event.type === 'assistant' && !event.parent_tool_use_id) {
+              task.noteContextUsage(event.message.usage);
               turnInputId ??= event.user_message_uuids?.[0] ?? event.user_message_uuid;
               if (event.message.stop_reason === 'refusal') {
                 refusal = event;
@@ -946,7 +1009,11 @@ Shared folder: ${sharedPath} [READ-ONLY]
                 }
               }
             }
+            if (event.type === 'system' && event.subtype === 'compact_boundary') {
+              homeContext?.forget();
+            }
             if (event.type === 'system' && event.subtype === 'init') {
+              liveSessionId = event.session_id;
               task.updateAgentState(true, event.session_id);
               // Record the concrete model this session resolved the alias to
               // (e.g. opus → claude-opus-5) so the footer shows the real version
@@ -1095,6 +1162,8 @@ Shared folder: ${sharedPath} [READ-ONLY]
               }
               if (!agent.queue.isStopped()) agent.deferTeardown(pauseAfterRefusal);
             }
+            // A refused turn is dropped from the session, and what it carried with it.
+            if (!refusal) homeContext?.noteResult(event);
             if (
               agent.session.refusal_recovery === refusalRecovery &&
               event.stop_reason !== 'refusal' &&
@@ -1124,7 +1193,7 @@ Shared folder: ${sharedPath} [READ-ONLY]
                 def.id,
                 `Turn ended with error result '${event.subtype}' — marking inactive so recovery can run`,
               );
-              task.updateAgentState(false);
+              turnEnded();
             }
             if (refusal) break;
             turnInputId = undefined;
@@ -1180,6 +1249,8 @@ Shared folder: ${sharedPath} [READ-ONLY]
             logger.error(def.id, 'Error', error);
             return;
           }
+        } finally {
+          homeContext?.close();
         }
         if (!refusal || agent.queue.isStopped()) return;
         await runPendingTeardown();
