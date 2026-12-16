@@ -126,6 +126,13 @@ function proposal(conditions: unknown[]) {
   };
 }
 
+function inputsFor(count: number) {
+  return Array.from({ length: count }, (_, index) => ({
+    type: 'incoming_event',
+    new_input: { purpose: `Input ${index + 1}` },
+  }));
+}
+
 function saved(): Trigger {
   expect(saveTrigger).toHaveBeenCalledTimes(1);
   return expectDefined(saveTrigger.mock.calls[0])[0] as Trigger;
@@ -210,12 +217,21 @@ describe('propose_trigger with a new input', () => {
       [{ ...NEW_INPUT, input_id: 'inp-AAAAAAAAAAAAAAAAAAAAAA' }],
       /either `input_id` or `new_input`/,
     ],
-    ['two new inputs', [NEW_INPUT, NEW_INPUT], /takes events from one input/],
+    ['two new inputs with one purpose', [NEW_INPUT, NEW_INPUT], /purpose of its own/],
     [
-      'a new input beside an existing one',
-      [NEW_INPUT, { type: 'incoming_event', input_id: 'inp-AAAAAAAAAAAAAAAAAAAAAA' }],
-      /takes events from one input/,
+      'two new inputs whose purposes differ only in case and spaces',
+      [NEW_INPUT, { type: 'incoming_event', new_input: { purpose: ' meeting RECORDINGS ' } }],
+      /purpose of its own/,
     ],
+    [
+      'one input named twice',
+      [
+        { type: 'incoming_event', input_id: 'inp-AAAAAAAAAAAAAAAAAAAAAA' },
+        { type: 'incoming_event', input_id: 'inp-AAAAAAAAAAAAAAAAAAAAAA' },
+      ],
+      /named twice/,
+    ],
+    ['six inputs', inputsFor(6), /at most 5 inputs/],
     [
       'a schedule beside it',
       [NEW_INPUT, { type: 'schedule', cron: '0 9 * * *', tz: 'UTC' }],
@@ -226,6 +242,36 @@ describe('propose_trigger with a new input', () => {
 
     expect(out).toMatch(message);
     expect(saveTrigger).not.toHaveBeenCalled();
+  });
+
+  it.each([2, 5])('accepts %i new inputs and says the approver owns each', async (count) => {
+    const out = await call('propose_trigger', makeTask(), proposal(inputsFor(count)));
+
+    expect(out).toMatch(new RegExp(`creates its ${count} new inputs`));
+    expect(saved().conditions).toHaveLength(count);
+    expect(saved().conditions.every((c) => c.type === 'new_input_event')).toBe(true);
+  });
+
+  it('accepts a new input beside an existing one', async () => {
+    const out = await call(
+      'propose_trigger',
+      makeTask(),
+      proposal([NEW_INPUT, { type: 'incoming_event', input_id: 'inp-AAAAAAAAAAAAAAAAAAAAAA' }]),
+    );
+
+    expect(out).toMatch(/Trigger proposed/);
+    expect(saved().conditions.map((c) => c.type)).toEqual(['new_input_event', 'incoming_event']);
+  });
+
+  it('shows every new input on the review card', async () => {
+    const task = makeTask();
+
+    await call('propose_trigger', task, proposal(inputsFor(2)));
+
+    const [, blocks] = expectDefined(vi.mocked(task.postInteractiveToUser).mock.calls[0]);
+    const shown = JSON.stringify(blocks);
+    expect(shown).toContain('*Source 1 of 2*\\nNew input “Input 1”');
+    expect(shown).toContain('*Source 2 of 2*\\nNew input “Input 2”');
   });
 
   it('refuses an event routine in a channel shared with another organisation', async () => {

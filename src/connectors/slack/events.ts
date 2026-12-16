@@ -34,7 +34,7 @@ import { Task, activeTasks } from '../../tasks/task.js';
 import { registerMemoryPreferenceHandlers } from '../../memory/slack-approval.js';
 import { inputServices, routineMayUseInput } from '../../incoming/access.js';
 import { registerInputControlHandlers } from '../../system/input-controls.js';
-import { inputControlBlocks } from '../../system/input-panels.js';
+import { inputControlBlocks, type SettingsTarget } from '../../system/input-panels.js';
 import { AGENT_PROMPTS } from '../../agents/prompts.js';
 import { logger } from '../../system/logger.js';
 import { getIsShuttingDown } from '../../system/shutdown.js';
@@ -126,11 +126,19 @@ const agentSessionStoppedSchema = z
 
 let app: AppType | null = null;
 
-/** The input whose Settings button the card of an event routine carries: one a person owns and the routine is linked to. */
-function controlledInput(routine: Trigger): string | undefined {
-  const condition = routine.conditions.find((c) => c.type === 'incoming_event');
-  const input = condition ? inputServices()?.store.input(condition.input_id) : null;
-  return input?.owner && routineMayUseInput(input, routine.id) ? input.id : undefined;
+/** The inputs whose Settings buttons the card of an enabled event routine carries: those a person owns and the routine is linked to. */
+function controlledInputs(routine: Trigger): SettingsTarget[] {
+  const store = inputServices()?.store;
+  return routine.conditions.flatMap((condition) => {
+    if (condition.type !== 'incoming_event') return [];
+    const input = store?.input(condition.input_id) ?? null;
+    return input?.owner && routineMayUseInput(input, routine.id) ? [input] : [];
+  });
+}
+
+function linkedInputs(ids: readonly string[]): SettingsTarget[] {
+  const store = inputServices()?.store;
+  return ids.map((id) => ({ id, purpose: store?.input(id)?.purpose ?? '' }));
 }
 
 async function updateTaskApprovalMessage(
@@ -555,8 +563,8 @@ export async function mountSlackApp(
       const taskId = threadId ? await findTaskByThread(threadId) : null;
       let trigger: Trigger | null = null;
       let routineNote = '';
-      // The input an approved event routine is linked to, whose owner gets the next step as a button.
-      let linkedInput: string | undefined;
+      // The inputs an approved event routine is linked to, whose owner gets the next step as buttons.
+      let linked: SettingsTarget[] = [];
       if (taskId && shown !== undefined) {
         const task = await Task.get(taskId);
         const approval = await task.approveEventRoutine(
@@ -577,7 +585,7 @@ export async function mountSlackApp(
         if (approval.status === 'approved') {
           trigger = approval.trigger;
           routineNote = routineApprovalNote(approval, userId);
-          [linkedInput] = approval.linked;
+          linked = linkedInputs(approval.linked);
         }
       } else if (taskId) {
         const task = await Task.get(taskId);
@@ -593,14 +601,14 @@ export async function mountSlackApp(
       let blocks: unknown[] = [];
       if (trigger) {
         text = `✅ Approved by <@${userId}> — *${triggerWhat(trigger)}* is now on.${routineNote}`;
-        if (linkedInput) blocks = inputControlBlocks(text, linkedInput);
+        if (linked.length > 0) blocks = inputControlBlocks(text, linked);
       } else {
         const { loadTrigger } = await import('../../system/trigger-store.js');
         const existing = await loadTrigger(triggerId);
         if (existing?.status === 'enabled') {
           text = `✅ *${triggerWhat(existing)}* is already on — this was an earlier prompt for the same automation, so nothing changed.`;
-          const inputId = controlledInput(existing);
-          if (inputId) blocks = inputControlBlocks(text, inputId);
+          const controlled = controlledInputs(existing);
+          if (controlled.length > 0) blocks = inputControlBlocks(text, controlled);
         } else if (existing?.status === 'paused') {
           text = `ℹ️ *${triggerWhat(existing)}* was already approved and is currently paused — this was an earlier prompt for it, so nothing changed. Ask me to resume it if you want it running.`;
         } else if (!existing) {
@@ -702,14 +710,17 @@ export async function mountSlackApp(
   };
 }
 
-/** What the approval line adds for an event routine: who owns a new input, and what still waits for the operator. */
+/** What the approval line adds for an event routine: who owns its new inputs, and what still waits for the operator. */
 function routineApprovalNote(inputs: RoutineInputs, approverId: string): string {
-  const owner = inputs.created.length > 0 ? ` <@${approverId}> owns its new input.` : '';
-  const operator =
-    inputs.awaitingOperator.length > 0
-      ? ' It receives events once an operator links it to its input.'
-      : '';
-  return owner + operator;
+  const created = inputs.created.length;
+  const awaiting = inputs.awaitingOperator.length;
+  let note = '';
+  if (created === 1) note += ` <@${approverId}> owns its new input.`;
+  else if (created > 1) note += ` <@${approverId}> owns its ${created} new inputs.`;
+  if (awaiting === 1) note += ' It receives events once an operator links it to its input.';
+  else if (awaiting > 1)
+    note += ` It receives events from each of its ${awaiting} operator-made inputs once an operator links it to that input.`;
+  return note;
 }
 
 /** Parse a merge-button value (`<taskId>|<github>#<pr_number>`) into the task id + expected PR identity. */

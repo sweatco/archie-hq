@@ -7,8 +7,14 @@ import {
   isInternalMemoryUser,
 } from '../connectors/slack/client.js';
 import { formatConversationLabel } from '../connectors/slack/channel-ids.js';
-import { inputServices } from '../incoming/access.js';
-import { createInput, discardInput, goneRoutines, linkRoutine } from '../incoming/inputs.js';
+import { inputServices, routineMayUseInput } from '../incoming/access.js';
+import {
+  createInput,
+  deleteInput,
+  discardInput,
+  goneRoutines,
+  linkRoutine,
+} from '../incoming/inputs.js';
 import type { Input, InputActor } from '../incoming/types.js';
 import type { Trigger, TriggerBinding, TriggerCondition } from '../types/trigger.js';
 import {
@@ -27,7 +33,6 @@ export type RoutineRefusalReason =
   | 'inbox_closed'
   | 'input_gone'
   | 'input_taken'
-  | 'several_inputs'
   | 'destination';
 
 /** A refusal leaves the proposal pending. `not_pending` means it was approved or withdrawn meanwhile. */
@@ -69,7 +74,7 @@ export function routineInputRefusal(
 }
 
 /**
- * Checks the approver against the input the proposal names and links the routine to it, or creates the input a new-input condition asks for.
+ * Checks the approver against the inputs the proposal names and links the routine to them, and creates the inputs its new-input conditions ask for.
  * A created input exists before the routine is enabled, so the caller removes it when the routine is not enabled after all: `discardInputs`.
  */
 export async function prepareRoutineInputs(
@@ -82,9 +87,6 @@ export async function prepareRoutineInputs(
     return { status: 'refused', reason: 'not_internal' };
   if (await routineDestinationRefusal(pending.binding))
     return { status: 'refused', reason: 'shared_channel' };
-  // The card shows one source, so more would be approved unseen.
-  if (pending.conditions.filter(isEventCondition).length > 1)
-    return { status: 'refused', reason: 'several_inputs' };
 
   // Every existing input is checked before anything is created.
   const inputs: Input[] = [];
@@ -116,14 +118,19 @@ export async function prepareRoutineInputs(
   }
 
   const created: string[] = [];
-  for (const condition of pending.conditions) {
-    if (condition.type !== 'new_input_event') continue;
-    const { input } = await createInput(services, {
-      purpose: condition.purpose,
-      owner: approver.kind === 'slack_user' ? approver.userId : null,
-      routine: pending.id,
-    });
-    created.push(input.id);
+  try {
+    for (const condition of pending.conditions) {
+      if (condition.type !== 'new_input_event') continue;
+      const { input } = await createInput(services, {
+        purpose: condition.purpose,
+        owner: approver.kind === 'slack_user' ? approver.userId : null,
+        routine: pending.id,
+      });
+      created.push(input.id);
+    }
+  } catch (error) {
+    await discardInputs(created);
+    throw error;
   }
   return { status: 'ready', linked: [...linked, ...created], awaitingOperator, created };
 }
@@ -141,12 +148,43 @@ export async function discardInputs(ids: readonly string[]): Promise<void> {
   }
 }
 
-/** The review card of an event routine, with its input read from the inbox and its audience from Slack as they are now. */
+/** Deletes the Slack-made inputs linked to a routine that was deleted, and returns how many. Operator-made inputs stay. */
+export async function deleteRoutineInputs(routine: Trigger): Promise<number> {
+  const inputIds = routine.conditions.flatMap((c) =>
+    c.type === 'incoming_event' ? [c.input_id] : [],
+  );
+  if (inputIds.length === 0) return 0;
+  const services = inputServices();
+  if (!services) {
+    logger.error(
+      'routine-approval',
+      `Routine ${routine.id} was deleted while the inbox is closed, so its inputs were left`,
+    );
+    return 0;
+  }
+  let deleted = 0;
+  for (const id of inputIds) {
+    try {
+      const input = services.store.input(id);
+      if (!input?.owner || !routineMayUseInput(input, routine.id)) continue;
+      if (await deleteInput(services, id)) deleted++;
+    } catch (error) {
+      logger.error(
+        'routine-approval',
+        `Could not delete input ${id} of deleted routine ${routine.id}`,
+        error,
+      );
+    }
+  }
+  return deleted;
+}
+
+/** The review card of an event routine, with its inputs read from the inbox and its audience from Slack as they are now. */
 export async function routineReviewBlocks(trigger: Trigger): Promise<unknown[]> {
-  const condition = trigger.conditions.find(isEventCondition);
-  if (!condition) throw new Error(`Trigger ${trigger.id} is not an event routine`);
+  const sources = trigger.conditions.filter(isEventCondition).map(reviewSource);
+  if (sources.length === 0) throw new Error(`Trigger ${trigger.id} is not an event routine`);
   return buildRoutineReviewBlocks(trigger, {
-    source: reviewSource(condition),
+    sources,
     audience: await reviewAudience(trigger.binding),
   });
 }
@@ -204,8 +242,6 @@ export function routineRefusalText(
       return 'The input this routine listens to no longer exists, so nothing was set up.';
     case 'input_taken':
       return 'This routine names an input that already belongs to another routine, so nothing was set up. Ask me to set it up with its own input.';
-    case 'several_inputs':
-      return 'This proposal takes events from more than one input, which a routine cannot do. Ask me to propose it again with one input.';
     case 'destination':
       return 'This routine can no longer deliver to its conversation, so it was not enabled.';
   }

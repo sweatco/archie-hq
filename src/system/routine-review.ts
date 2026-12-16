@@ -81,7 +81,8 @@ export interface RoutineSource {
 }
 
 export interface RoutineReview {
-  source: RoutineSource;
+  /** One per event condition, in condition order. */
+  sources: RoutineSource[];
   /** The conversation the results go to and who can read it, e.g. "#notes, a private channel". */
   audience: string;
 }
@@ -141,21 +142,37 @@ function instructionSections(prompt: string): unknown[] {
   return sections;
 }
 
-/** The approval card of an event routine: source, owner, filter, audience and the instructions in full. */
+function sourceFields(source: RoutineSource, title: string): unknown[] {
+  return [
+    field(title, plain(source.label)),
+    field('Owner', describeOwner(source.owner)),
+    field('Filter', describeFilter(source)),
+  ];
+}
+
+/** One source shares a section with what and audience; several get a section each, which a routine's cap on inputs keeps within Slack's 50 blocks. */
+function overviewSections(trigger: Trigger, review: RoutineReview): unknown[] {
+  const overview = [
+    field('What', plain(trigger.summary?.trim() || '(no summary)')),
+    field('Audience', plain(review.audience)),
+  ];
+  const [only] = review.sources;
+  if (only && review.sources.length === 1)
+    return [{ type: 'section', fields: [...overview, ...sourceFields(only, 'Source')] }];
+  return [
+    { type: 'section', fields: overview },
+    ...review.sources.map((source, index) => ({
+      type: 'section',
+      fields: sourceFields(source, `Source ${index + 1} of ${review.sources.length}`),
+    })),
+  ];
+}
+
+/** The approval card of an event routine: each source with its owner and filter, the audience and the instructions in full. */
 export function buildRoutineReviewBlocks(trigger: Trigger, review: RoutineReview): unknown[] {
-  const { source } = review;
   return [
     { type: 'section', text: { type: 'mrkdwn', text: '*Set up this automation?*' } },
-    {
-      type: 'section',
-      fields: [
-        field('What', plain(trigger.summary?.trim() || '(no summary)')),
-        field('Audience', plain(review.audience)),
-        field('Source', plain(source.label)),
-        field('Owner', describeOwner(source.owner)),
-        field('Filter', describeFilter(source)),
-      ],
-    },
+    ...overviewSections(trigger, review),
     { type: 'section', text: { type: 'mrkdwn', text: '*Instructions*' } },
     ...instructionSections(trigger.action.prompt),
     {

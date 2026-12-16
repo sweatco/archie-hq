@@ -47,13 +47,24 @@ vi.mock('../registry.js', () => ({
   getAgentDef: vi.fn().mockReturnValue(undefined),
 }));
 
-const { loadTrigger, saveTrigger } = vi.hoisted(() => ({
-  loadTrigger: vi.fn(),
-  saveTrigger: vi.fn(),
-}));
+const { loadTrigger, saveTrigger, updateLiveTrigger, deleteTrigger, withdrawPendingTrigger } =
+  vi.hoisted(() => ({
+    loadTrigger: vi.fn(),
+    saveTrigger: vi.fn(),
+    updateLiveTrigger: vi.fn(),
+    deleteTrigger: vi.fn(),
+    withdrawPendingTrigger: vi.fn(),
+  }));
 vi.mock('../../system/trigger-store.js', async (importActual) => {
   const actual = await importActual<typeof import('../../system/trigger-store.js')>();
-  return { ...actual, loadTrigger, saveTrigger };
+  return {
+    ...actual,
+    loadTrigger,
+    saveTrigger,
+    updateLiveTrigger,
+    deleteTrigger,
+    withdrawPendingTrigger,
+  };
 });
 
 const { getChannelInfo, getUserInfo } = vi.hoisted(() => ({
@@ -74,6 +85,7 @@ vi.mock('../../connectors/slack/channel-pins.js', () => ({ collectPinnedFileAllo
 
 import { setInputServices } from '../../incoming/access.js';
 import { IncomingStore } from '../../incoming/store.js';
+import type { Input } from '../../incoming/types.js';
 import { createOrchestrationMcpServer } from '../tools.js';
 import type { Agent } from '../agent.js';
 import type { Task } from '../../tasks/task.js';
@@ -147,6 +159,16 @@ beforeEach(() => {
   vi.stubEnv('ARCHIE_INCOMING_EVENTS', 'true');
   loadTrigger.mockResolvedValue(null);
   saveTrigger.mockResolvedValue(undefined);
+  updateLiveTrigger.mockImplementation(
+    async (_id: string, mutate: (stored: Trigger) => void): Promise<Trigger | null> => {
+      const stored = (await loadTrigger()) as Trigger | null;
+      if (!stored) return null;
+      mutate(stored);
+      return stored;
+    },
+  );
+  deleteTrigger.mockResolvedValue(undefined);
+  withdrawPendingTrigger.mockResolvedValue({ outcome: 'withdrawn' });
   getUserInfo.mockResolvedValue({ name: 'dana', realName: 'Dana', tz: 'UTC' });
 });
 afterEach(() => {
@@ -263,21 +285,146 @@ describe('an existing event routine', () => {
     expect(out).toMatch(/cannot share a trigger/);
     expect(saveTrigger).not.toHaveBeenCalled();
   });
+});
 
-  it.each(['enabled', 'pending'] as const)(
-    'cannot gain a second input through an edit while %s',
+function inputRecord(id: string, owner: string | null, routines: string[]): Input {
+  return {
+    id,
+    state: 'enabled',
+    auth: 'standard_webhooks',
+    secretRefs: [`sec-${id}`],
+    filter: [],
+    routines,
+    revision: 1,
+    owner,
+    purpose: owner ? `Input of ${owner}` : '',
+  };
+}
+
+describe('the inputs of an approved event routine', () => {
+  const SECOND_INPUT = 'inp-BBBBBBBBBBBBBBBBBBBBBB';
+  const OPERATOR_INPUT = 'inp-CCCCCCCCCCCCCCCCCCCCCC';
+  let root: string;
+  let store: IncomingStore;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'archie-routine-inputs-'));
+    store = new IncomingStore(join(root, 'state.sqlite'));
+    setInputServices({
+      store,
+      secrets: {
+        create: () => Promise.reject(new Error('unused')),
+        read: () => Promise.reject(new Error('unused')),
+        remove: () => Promise.resolve(),
+      },
+    });
+  });
+  afterEach(() => {
+    setInputServices(null);
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function linkedRoutine(status: Trigger['status'] = 'enabled'): Trigger {
+    return routine({
+      status,
+      conditions: [
+        { type: 'incoming_event', input_id: INPUT_ID },
+        { type: 'incoming_event', input_id: SECOND_INPUT },
+        { type: 'incoming_event', input_id: OPERATOR_INPUT },
+      ],
+    });
+  }
+
+  function insertLinkedInputs(): void {
+    store.insertInput(inputRecord(INPUT_ID, 'U0DANA', [TRIGGER_ID]), 1000);
+    store.insertInput(inputRecord(SECOND_INPUT, 'U0DANA', [TRIGGER_ID]), 1000);
+    store.insertInput(inputRecord(OPERATOR_INPUT, null, [TRIGGER_ID]), 1000);
+  }
+
+  it.each(['enabled', 'paused'] as const)(
+    'can be extended by an edit to an unused operator-made input while %s',
     async (status) => {
+      store.insertInput(inputRecord(OPERATOR_INPUT, null, []), 1000);
       loadTrigger.mockResolvedValue(routine({ status }));
+      const conditions = [ON_EVENT, { type: 'incoming_event', input_id: OPERATOR_INPUT }];
 
-      const out = await call('update_trigger', makeTask(), {
-        id: TRIGGER_ID,
-        conditions: [ON_EVENT, { type: 'incoming_event', input_id: 'inp-BBBBBBBBBBBBBBBBBBBBBB' }],
-      });
+      const out = await call('update_trigger', makeTask(), { id: TRIGGER_ID, conditions });
 
-      expect(out).toMatch(/Could not update the trigger: A trigger takes events from one input/);
-      expect(saveTrigger).not.toHaveBeenCalled();
+      expect(out).not.toMatch(/Could not update/);
+      const edited = (await expectDefined(updateLiveTrigger.mock.results.at(-1)).value) as Trigger;
+      expect(edited.conditions).toEqual([
+        { type: 'incoming_event', input_id: INPUT_ID },
+        { type: 'incoming_event', input_id: OPERATOR_INPUT },
+      ]);
     },
   );
+
+  it('cannot take a new input through an edit', async () => {
+    loadTrigger.mockResolvedValue(routine());
+
+    const out = await call('update_trigger', makeTask(), {
+      id: TRIGGER_ID,
+      conditions: [ON_EVENT, { type: 'incoming_event', new_input: { purpose: 'Builds' } }],
+    });
+
+    expect(out).toMatch(/A new input can only be set up through a proposal/);
+    expect(updateLiveTrigger).not.toHaveBeenCalled();
+  });
+
+  it('are deleted with the routine when set up in Slack; an operator-made one stays', async () => {
+    insertLinkedInputs();
+    loadTrigger.mockResolvedValue(linkedRoutine());
+
+    const out = await call('delete_trigger', makeTask(), { id: TRIGGER_ID });
+
+    expect(deleteTrigger).toHaveBeenCalledWith(TRIGGER_ID);
+    expect(store.input(INPUT_ID)?.state).toBe('deleted');
+    expect(store.input(SECOND_INPUT)?.state).toBe('deleted');
+    expect(store.input(OPERATOR_INPUT)?.state).toBe('enabled');
+    expect(out).toMatch(/deleted, with its 2 inputs set up in Slack/);
+    expect(out).toMatch(/410 Gone/);
+  });
+
+  it('leave the routine deleted when one of them cannot be deleted', async () => {
+    insertLinkedInputs();
+    loadTrigger.mockResolvedValue(linkedRoutine());
+    const markInputDeleted = store.markInputDeleted.bind(store);
+    vi.spyOn(store, 'markInputDeleted').mockImplementation((id, now) => {
+      if (id === INPUT_ID) throw new Error('disk full');
+      return markInputDeleted(id, now);
+    });
+
+    const out = await call('delete_trigger', makeTask(), { id: TRIGGER_ID });
+
+    expect(deleteTrigger).toHaveBeenCalledWith(TRIGGER_ID);
+    expect(store.input(INPUT_ID)?.state).toBe('enabled');
+    expect(store.input(SECOND_INPUT)?.state).toBe('deleted');
+    expect(out).toMatch(/deleted, with its 1 input set up in Slack/);
+  });
+
+  it('are not mentioned when the routine had none set up in Slack', async () => {
+    store.insertInput(inputRecord(OPERATOR_INPUT, null, [TRIGGER_ID]), 1000);
+    loadTrigger.mockResolvedValue(
+      routine({ conditions: [{ type: 'incoming_event', input_id: OPERATOR_INPUT }] }),
+    );
+
+    const out = await call('delete_trigger', makeTask(), { id: TRIGGER_ID });
+
+    expect(out).toBe(`Trigger ${TRIGGER_ID} deleted.`);
+    expect(store.input(OPERATOR_INPUT)?.state).toBe('enabled');
+  });
+
+  it('stay when a pending proposal is withdrawn', async () => {
+    insertLinkedInputs();
+    loadTrigger.mockResolvedValue(linkedRoutine('pending'));
+
+    const out = await call('delete_trigger', makeTask(), { id: TRIGGER_ID });
+
+    expect(out).toMatch(/withdrawn/);
+    expect(store.input(INPUT_ID)?.state).toBe('enabled');
+    expect(store.input(SECOND_INPUT)?.state).toBe('enabled');
+  });
 });
 
 describe('an input that already belongs to a routine', () => {

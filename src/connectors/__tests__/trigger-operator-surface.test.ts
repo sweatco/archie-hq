@@ -14,7 +14,7 @@
  * Drives the real Express handlers captured from the mounted router.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('../slack/client.js', () => ({
   initSlackClient: vi.fn(),
@@ -131,6 +131,12 @@ import { Task } from '../../tasks/task.js';
 import { emitEvent } from '../../system/event-bus.js';
 import type { Trigger } from '../../types/trigger.js';
 import { expectDefined } from '../../test-support/assertions.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setInputServices } from '../../incoming/access.js';
+import { IncomingStore } from '../../incoming/store.js';
+import type { Input } from '../../incoming/types.js';
 
 const TASK_ID = 'task-1';
 
@@ -659,5 +665,69 @@ describe('POST /tasks/:id/approve — an event routine', () => {
     await resolve(false, task);
 
     expect(task.handleTriggerDenial).toHaveBeenCalledWith(TRIGGER_ID);
+  });
+});
+
+describe('DELETE /triggers/:id — an approved event routine', () => {
+  const SLACK_INPUT = 'inp-AAAAAAAAAAAAAAAAAAAAAA';
+  const OPERATOR_INPUT = 'inp-CCCCCCCCCCCCCCCCCCCCCC';
+  let root: string;
+  let store: IncomingStore;
+
+  function input(id: string, owner: string | null): Input {
+    return {
+      id,
+      state: 'enabled',
+      auth: 'standard_webhooks',
+      secretRefs: [`sec-${id}`],
+      filter: [],
+      routines: [TRIGGER_ID],
+      revision: 1,
+      owner,
+      purpose: '',
+    };
+  }
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'archie-route-inputs-'));
+    store = new IncomingStore(join(root, 'state.sqlite'));
+    store.insertInput(input(SLACK_INPUT, 'U1'), 1000);
+    store.insertInput(input(OPERATOR_INPUT, null), 1000);
+    setInputServices({
+      store,
+      secrets: {
+        create: () => Promise.reject(new Error('unused')),
+        read: () => Promise.reject(new Error('unused')),
+        remove: () => Promise.resolve(),
+      },
+    });
+  });
+  afterEach(() => {
+    setInputServices(null);
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('deletes the inputs set up for it in Slack and keeps the operator-made one', async () => {
+    loadTrigger.mockResolvedValue(
+      pending({
+        status: 'enabled',
+        conditions: [
+          { type: 'incoming_event', input_id: SLACK_INPUT },
+          { type: 'incoming_event', input_id: OPERATOR_INPUT },
+        ],
+      }),
+    );
+    const res = makeRes();
+
+    await captureRoute('/triggers/:id', 'delete')(
+      { params: { id: TRIGGER_ID } } as unknown as Request,
+      res,
+    );
+
+    expect(deleteTrigger).toHaveBeenCalledWith(TRIGGER_ID);
+    expect(store.input(SLACK_INPUT)?.state).toBe('deleted');
+    expect(store.input(OPERATOR_INPUT)?.state).toBe('enabled');
+    expect(res.json).toHaveBeenCalledWith({ ok: true });
   });
 });

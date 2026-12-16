@@ -28,19 +28,36 @@ const plainText = (text: string) => ({ type: 'plain_text' as const, text });
 const markdown = (text: string) => ({ type: 'mrkdwn' as const, text });
 
 /** The button carries an id only; who may use it is decided when it is clicked. */
-const settingsButton = (inputId: string) => ({
+const settingsButton = (inputId: string, label = 'Settings') => ({
   type: 'button' as const,
-  text: plainText('Settings'),
+  text: plainText(label),
   action_id: INPUT_ACTIONS.settings,
   value: inputId,
 });
 
-/** The line that replaces an approved routine's card, with its input's Settings button. */
-export function inputControlBlocks(text: string, inputId: string): unknown[] {
-  return [
-    { type: 'section', text: markdown(text) },
-    { type: 'actions', elements: [{ ...settingsButton(inputId), style: 'primary' }] },
-  ];
+export type SettingsTarget = Pick<Input, 'id' | 'purpose'>;
+
+// Slack limits a button's text to 75 characters.
+const BUTTON_TEXT_MAX = 75;
+
+function settingsLabel(input: SettingsTarget): string {
+  const label = `Settings: ${input.purpose || input.id}`;
+  return label.length > BUTTON_TEXT_MAX ? `${label.slice(0, BUTTON_TEXT_MAX - 1)}…` : label;
+}
+
+/** The line that replaces an approved routine's card, with a Settings button per input; several are told apart by their labels. */
+export function inputControlBlocks(text: string, inputs: readonly SettingsTarget[]): unknown[] {
+  // Slack refuses a block whose elements share an action_id, so each button gets its own.
+  const rows = inputs.map((input) => ({
+    type: 'actions',
+    elements: [
+      {
+        ...settingsButton(input.id, inputs.length > 1 ? settingsLabel(input) : undefined),
+        style: 'primary',
+      },
+    ],
+  }));
+  return [{ type: 'section', text: markdown(text) }, ...rows];
 }
 
 /** Slack renders this in the reader's own time zone and shows the fallback where it cannot. */

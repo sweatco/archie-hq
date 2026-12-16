@@ -379,6 +379,20 @@ describe('who may approve', () => {
     expect(refusal(await approve(trigger, DANA)).reason).toBe('input_taken');
   });
 
+  it('links none of its inputs when the second is refused', async () => {
+    const free = await existingInput(null);
+    const used = await existingInput(null);
+    const other = await proposed([{ type: 'incoming_event', input_id: used.id }]);
+    store.linkRoutine(used.id, other.id);
+    const trigger = await proposed([
+      { type: 'incoming_event', input_id: free.id },
+      { type: 'incoming_event', input_id: used.id },
+    ]);
+
+    expect(refusal(await approve(trigger, OPERATOR)).reason).toBe('input_taken');
+    expect(store.input(free.id)?.routines).toEqual([]);
+  });
+
   it('keeps an operator-made input with a routine whose record cannot be read', async () => {
     const input = await existingInput(null);
     const other = await proposed([{ type: 'incoming_event', input_id: input.id }]);
@@ -431,14 +445,60 @@ describe('who may approve', () => {
     });
   });
 
-  it('refuses a stored proposal that names more than one input, and creates nothing', async () => {
+  it('creates a new input and leaves an operator-made one to the operator in one routine', async () => {
     const unused = await existingInput(null);
     const trigger = await proposed([NEW_INPUT, { type: 'incoming_event', input_id: unused.id }]);
 
     const approval = await approve(trigger, DANA);
 
-    expect(refusal(approval).reason).toBe('several_inputs');
-    expect(inputs()).toHaveLength(1);
+    const created = inputs().find((input) => input.id !== unused.id);
+    expect(approval).toMatchObject({
+      status: 'approved',
+      created: [created?.id],
+      linked: [created?.id],
+      awaitingOperator: [unused.id],
+    });
+    expect((await stored(trigger)).status).toBe('enabled');
+  });
+});
+
+describe('a proposal that asks for several new inputs', () => {
+  const BUILDS: TriggerCondition = { type: 'new_input_event', purpose: 'Build finished' };
+
+  it('creates each with the approver as owner and links them all', async () => {
+    const trigger = await proposed([NEW_INPUT, BUILDS]);
+
+    const approval = await approve(trigger, DANA);
+
+    const recordings = inputs().find((input) => input.purpose === 'Meeting recordings');
+    const builds = inputs().find((input) => input.purpose === 'Build finished');
+    expect([recordings, builds]).toMatchObject([
+      { owner: 'U0DANA', purpose: 'Meeting recordings', routines: [trigger.id] },
+      { owner: 'U0DANA', purpose: 'Build finished', routines: [trigger.id] },
+    ]);
+    expect(approval).toMatchObject({
+      status: 'approved',
+      created: [recordings?.id, builds?.id],
+      linked: [recordings?.id, builds?.id],
+      awaitingOperator: [],
+    });
+    expect((await stored(trigger)).conditions).toEqual([
+      { type: 'incoming_event', input_id: recordings?.id, filter: [ENDED] },
+      { type: 'incoming_event', input_id: builds?.id },
+    ]);
+  });
+
+  it('leaves no input behind when creating the second fails', async () => {
+    const trigger = await proposed([NEW_INPUT, BUILDS]);
+    const create = secrets.create.bind(secrets);
+    vi.spyOn(secrets, 'create')
+      .mockImplementationOnce(create)
+      .mockRejectedValueOnce(new Error('disk is full'));
+
+    await expect(approve(trigger, DANA)).rejects.toThrow('disk is full');
+
+    expect(inputs()).toEqual([]);
+    expect(readdirSync(join(root, 'secrets'))).toEqual([]);
     expect((await stored(trigger)).status).toBe('pending');
   });
 });

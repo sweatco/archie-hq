@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from 'vitest';
+import { expectDefined } from '../../test-support/assertions.js';
 import type { Trigger, TriggerCondition } from '../../types/trigger.js';
 import {
   approvalReference,
@@ -33,12 +34,14 @@ function proposal(over: Partial<Trigger> = {}): Trigger {
 }
 
 const REVIEW: RoutineReview = {
-  source: {
-    label: 'New input “Meeting recordings”',
-    owner: { kind: 'approver' },
-    inputFilter: [],
-    routineFilter: [ENDED],
-  },
+  sources: [
+    {
+      label: 'New input “Meeting recordings”',
+      owner: { kind: 'approver' },
+      inputFilter: [],
+      routineFilter: [ENDED],
+    },
+  ],
   audience: '#notes, a private channel',
 };
 
@@ -104,6 +107,77 @@ describe('the review card', () => {
     expect(shown).toContain('`/type` is \\"meeting.ended\\"');
     expect(shown).toContain('#notes, a private channel');
     expect(shown).toContain('Summarize the meeting.');
+  });
+
+  it('shows one input beside what and audience, as one section', () => {
+    const [, overview, next] = buildRoutineReviewBlocks(proposal(), REVIEW) as Array<{
+      fields?: Array<{ text: string }>;
+    }>;
+
+    expect(overview?.fields?.map((f) => f.text.split('\n')[0])).toEqual([
+      '*What*',
+      '*Audience*',
+      '*Source*',
+      '*Owner*',
+      '*Filter*',
+    ]);
+    expect(next?.fields).toBeUndefined();
+  });
+
+  it('shows every input with its label, owner and filter, in order', () => {
+    const several: RoutineReview = {
+      sources: [
+        expectDefined(REVIEW.sources[0]),
+        {
+          label: 'Input “Build finished” (`inp-BBBBBBBBBBBBBBBBBBBBBB`)',
+          owner: { kind: 'user', userId: 'U0DANA' },
+          inputFilter: [{ pointer: '/status', op: 'equals', value: 'ok' }],
+          routineFilter: [],
+        },
+        {
+          label: 'Input `inp-CCCCCCCCCCCCCCCCCCCCCC`',
+          owner: { kind: 'operator' },
+          inputFilter: [],
+          routineFilter: [],
+        },
+      ],
+      audience: REVIEW.audience,
+    };
+
+    const blocks = buildRoutineReviewBlocks(proposal(), several) as Array<{
+      fields?: Array<{ text: string }>;
+    }>;
+
+    const sections = blocks.filter((block) => block.fields).map((block) => block.fields ?? []);
+    expect(sections.map((fields) => fields.map((f) => f.text.split('\n')[0]))).toEqual([
+      ['*What*', '*Audience*'],
+      ['*Source 1 of 3*', '*Owner*', '*Filter*'],
+      ['*Source 2 of 3*', '*Owner*', '*Filter*'],
+      ['*Source 3 of 3*', '*Owner*', '*Filter*'],
+    ]);
+    const shown = text(blocks);
+    expect(shown).toContain('New input “Meeting recordings”');
+    expect(shown).toContain('whoever approves this');
+    expect(shown).toContain('`/type` is \\"meeting.ended\\"');
+    expect(shown).toContain('Input “Build finished” (`inp-BBBBBBBBBBBBBBBBBBBBBB`)');
+    expect(shown).toContain('<@U0DANA>');
+    expect(shown).toContain('`/status` is \\"ok\\"');
+    expect(shown).toContain('the operator');
+    expect(shown).toContain('every event the input receives');
+  });
+
+  it('stays within a message with five inputs and the longest instructions', () => {
+    const source = expectDefined(REVIEW.sources[0]);
+    const blocks = buildRoutineReviewBlocks(proposal({ action: { prompt: 'x'.repeat(40_000) } }), {
+      sources: Array.from({ length: 5 }, () => ({ ...source, label: 'l'.repeat(3000) })),
+      audience: REVIEW.audience,
+    }) as Array<{ fields?: Array<{ text: string }> }>;
+
+    expect(blocks.length).toBeLessThanOrEqual(50);
+    for (const block of blocks) {
+      expect(block.fields?.length ?? 0).toBeLessThanOrEqual(10);
+      for (const field of block.fields ?? []) expect(field.text.length).toBeLessThanOrEqual(2000);
+    }
   });
 
   it('shows long instructions in full, over several sections', () => {

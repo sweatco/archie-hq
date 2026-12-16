@@ -17,7 +17,7 @@
  * the app the way `subtype-sweep.test.ts` does and captures `app.action`.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Application } from 'express';
 import type { Trigger } from '../../../types/trigger.js';
 
@@ -539,6 +539,91 @@ describe('approve_trigger — an event routine is approved from the card that wa
     expect(cardText()).toMatch(/is already on/);
     const [, controls] = cardBlocks() as [unknown, { elements: Array<{ action_id: string }> }];
     expect(controls.elements.map((button) => button.action_id)).toEqual(['input_settings']);
+  });
+
+  describe('with two inputs', () => {
+    const A = 'inp-AAAAAAAAAAAAAAAAAAAAAA';
+    const B = 'inp-BBBBBBBBBBBBBBBBBBBBBB';
+    const twoInputs = (): Trigger => ({
+      ...eventRoutine(),
+      status: 'enabled',
+      conditions: [
+        { type: 'incoming_event', input_id: A },
+        { type: 'incoming_event', input_id: B },
+      ],
+    });
+    const inbox = new Map([
+      [A, { id: A, state: 'enabled', owner: 'U_CLICKER', purpose: 'Meeting recordings' }],
+      [B, { id: B, state: 'enabled', owner: 'U_CLICKER', purpose: 'Build finished' }],
+    ]);
+    const settingsButtons = () => {
+      const [, ...rows] = cardBlocks() as [
+        unknown,
+        ...Array<{ elements: Array<{ action_id: string; value: string; text: { text: string } }> }>,
+      ];
+      return rows
+        .flatMap((row) => row.elements)
+        .map((button) => [button.action_id, button.value, button.text.text]);
+    };
+
+    beforeEach(() => {
+      setInputServices({
+        store: { input: (id: string) => ({ ...inbox.get(id), routines: [TRIGGER_ID] }) },
+      } as never);
+    });
+    afterEach(() => {
+      setInputServices(null);
+    });
+
+    it('gives each new input its own labelled Settings button and says who owns them', async () => {
+      taskThatAnswers({
+        status: 'approved',
+        trigger: twoInputs(),
+        created: [A, B],
+        linked: [A, B],
+        awaitingOperator: [],
+      });
+
+      await clickCard(`${TRIGGER_ID}|${DIGEST}`);
+
+      expect(cardText()).toBe(
+        '✅ Approved by <@U_CLICKER> — *the standup digest* is now on. <@U_CLICKER> owns its 2 new inputs.',
+      );
+      expect(settingsButtons()).toEqual([
+        ['input_settings', A, 'Settings: Meeting recordings'],
+        ['input_settings', B, 'Settings: Build finished'],
+      ]);
+    });
+
+    it('says what waits for the operator on several operator-made inputs', async () => {
+      taskThatAnswers({
+        status: 'approved',
+        trigger: twoInputs(),
+        created: [],
+        linked: [],
+        awaitingOperator: [A, B],
+      });
+
+      await clickCard(`${TRIGGER_ID}|${DIGEST}`);
+
+      expect(cardText()).toMatch(
+        /is now on\. It receives events from each of its 2 operator-made inputs once an operator links it to that input\.$/,
+      );
+      expect(cardBlocks()).toEqual([]);
+    });
+
+    it('keeps both Settings buttons when the card of a routine that is already on is clicked again', async () => {
+      taskThatAnswers({ status: 'not_pending' });
+      loadTrigger.mockResolvedValue(twoInputs());
+
+      await clickCard(`${TRIGGER_ID}|${DIGEST}`);
+
+      expect(cardText()).toMatch(/is already on/);
+      expect(settingsButtons()).toEqual([
+        ['input_settings', A, 'Settings: Meeting recordings'],
+        ['input_settings', B, 'Settings: Build finished'],
+      ]);
+    });
   });
 
   it('reports the approval, not a failure, when the card cannot be rewritten', async () => {

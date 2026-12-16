@@ -39,13 +39,50 @@ const text = (value: unknown) => JSON.stringify(value);
 
 describe('the button under an approved routine', () => {
   it('carries an id only', () => {
-    const blocks = inputControlBlocks('Approved.', INPUT.id);
+    const blocks = inputControlBlocks('Approved.', [INPUT]);
 
     const actions = blocks.at(-1) as { elements: Array<{ action_id: string; value: string }> };
     expect(actions.elements.map((button) => [button.action_id, button.value])).toEqual([
       ['input_settings', INPUT.id],
     ]);
     expect(text(blocks)).toContain('Approved.');
+  });
+
+  it('reads Settings for one input', () => {
+    const actions = inputControlBlocks('Approved.', [INPUT]).at(-1) as {
+      elements: Array<{ text: { text: string } }>;
+    };
+    expect(actions.elements.map((button) => button.text.text)).toEqual(['Settings']);
+  });
+
+  it('labels each input of several, within the button limit', () => {
+    const long = { id: 'inp-CCCCCCCCCCCCCCCCCCCCCC', purpose: 'x'.repeat(80) };
+    const unnamed = { id: 'inp-DDDDDDDDDDDDDDDDDDDDDD', purpose: '' };
+    const rows = inputControlBlocks('Approved.', [INPUT, long, unnamed]).slice(1) as Array<{
+      elements: Array<{ text: { text: string }; value: string }>;
+    }>;
+    const buttons = rows.flatMap((row) => row.elements);
+
+    const labels = buttons.map((button) => button.text.text);
+    expect(labels[0]).toBe('Settings: Meeting recordings');
+    expect(labels[1]).toHaveLength(75);
+    expect(labels[1]).toMatch(/^Settings: x+…$/);
+    expect(labels[2]).toBe(`Settings: ${unnamed.id}`);
+    expect(buttons.map((button) => button.value)).toEqual([INPUT.id, long.id, unnamed.id]);
+  });
+
+  it('gives each of several inputs a block of its own, so no block repeats an action id', () => {
+    const other = { id: 'inp-BBBBBBBBBBBBBBBBBBBBBB', purpose: 'Build finished' };
+    const blocks = inputControlBlocks('Approved.', [INPUT, other]) as Array<{
+      type: string;
+      elements?: Array<{ action_id: string }>;
+    }>;
+
+    for (const block of blocks.filter((each) => each.type === 'actions')) {
+      const ids = (block.elements ?? []).map((element) => element.action_id);
+      expect(new Set(ids).size).toBe(ids.length);
+    }
+    expect(blocks.filter((each) => each.type === 'actions')).toHaveLength(2);
   });
 });
 
@@ -389,13 +426,22 @@ describe('a panel row after its input is paused', () => {
 
 describe('a message that outlives its input', () => {
   it('loses the button under an approved routine and keeps its line', () => {
-    const after = withInputDeleted(inputControlBlocks('Approved.', INPUT.id), INPUT.id);
+    const after = withInputDeleted(inputControlBlocks('Approved.', [INPUT]), INPUT.id);
 
     expect(after).toEqual([{ type: 'section', text: { type: 'mrkdwn', text: 'Approved.' } }]);
   });
 
+  it('loses only the button of the deleted input when the routine has several', () => {
+    const other = { id: 'inp-BBBBBBBBBBBBBBBBBBBBBB', purpose: 'Build finished' };
+    const third = { id: 'inp-CCCCCCCCCCCCCCCCCCCCCC', purpose: 'Deploy done' };
+    const before = inputControlBlocks('Approved.', [INPUT, other, third]);
+    const after = expectDefined(withInputDeleted(before, INPUT.id));
+
+    expect(after).toEqual([before[0], before[2], before[3]]);
+  });
+
   it('is left as it is when it offers nothing for that input', () => {
-    expect(withInputDeleted(inputControlBlocks('Approved.', INPUT.id), 'inp-other')).toBeNull();
+    expect(withInputDeleted(inputControlBlocks('Approved.', [INPUT]), 'inp-other')).toBeNull();
     expect(withInputDeleted([{ type: 'divider' }, 'not a block'], INPUT.id)).toBeNull();
   });
 });

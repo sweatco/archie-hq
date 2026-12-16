@@ -183,6 +183,7 @@ import {
 import { inputsPanelBlocks } from '../system/input-panels.js';
 import { INPUT_ID_PATTERN, inputFilterSchema, inputPurposeSchema } from '../incoming/types.js';
 import {
+  deleteRoutineInputs,
   routineDestinationRefusal,
   routineInputRefusal,
   routineRefusalText,
@@ -2790,6 +2791,9 @@ function createFetchSlackReferenceTool(agent: Agent, task: Task) {
 // Trigger tools (PM-only) — propose / list / update / delete persistent triggers
 // ============================================================================
 
+/** A routine's inputs each show on its review card, which this keeps within one Slack message. */
+const ROUTINE_INPUTS_MAX = 5;
+
 const eventValue = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 
 /** Zod shape for one tool-supplied trigger condition (shared by propose/update). */
@@ -2826,7 +2830,7 @@ const triggerConditionObject = z.object({
     .string()
     .optional()
     .describe(
-      'An input the operator made, whose events fire the trigger (incoming_event), as `inp-…`. The operator links the trigger after approval. An input set up in Slack belongs to its one routine and cannot be named here: use `new_input`. Pass this or `new_input`, not both. Cannot be combined with schedule or channel_message conditions.',
+      `An input the operator made, whose events fire the trigger (incoming_event), as \`inp-…\`. The operator links the trigger after approval. An input set up in Slack belongs to its one routine and cannot be named here: use \`new_input\`. Pass this or \`new_input\`, not both. A trigger takes up to ${ROUTINE_INPUTS_MAX} incoming_event conditions, each on a different input, and cannot combine them with schedule or channel_message conditions.`,
     ),
   new_input: z
     .object({
@@ -2838,7 +2842,7 @@ const triggerConditionObject = z.object({
     })
     .optional()
     .describe(
-      'Set up a new input for this trigger (incoming_event) instead of naming an existing one. Nothing is created until a person approves the proposal; that person becomes the owner of the input. Only on a proposal, never on an approved trigger.',
+      'Set up a new input for this trigger (incoming_event) instead of naming an existing one. Nothing is created until a person approves the proposal; that person becomes the owner of the input. Only on a proposal, never on an approved trigger. Several new inputs on one trigger each need their own purpose.',
     ),
   event_filter: z
     .array(
@@ -3040,11 +3044,31 @@ function buildConditions(
         'An incoming_event condition cannot share a trigger with a schedule or channel_message condition. Propose a separate trigger for each.',
     };
   }
-  if (conditions.filter(isEventCondition).length > 1)
+  if (onEvents > ROUTINE_INPUTS_MAX)
     return {
-      error: 'A trigger takes events from one input. Propose a separate trigger for each.',
+      error: `A trigger takes events from at most ${ROUTINE_INPUTS_MAX} inputs. Propose a separate trigger for the rest.`,
     };
-  return { conditions };
+  return duplicateInputRefusal(conditions) ?? { conditions };
+}
+
+function duplicateInputRefusal(conditions: readonly TriggerCondition[]): { error: string } | null {
+  const inputIds = new Set<string>();
+  const purposes = new Set<string>();
+  for (const condition of conditions) {
+    if (condition.type === 'incoming_event') {
+      if (inputIds.has(condition.input_id))
+        return { error: `Input ${condition.input_id} is named twice. Name each input once.` };
+      inputIds.add(condition.input_id);
+    } else if (condition.type === 'new_input_event') {
+      const purpose = condition.purpose.trim().toLowerCase();
+      if (purposes.has(purpose))
+        return {
+          error: `Two new inputs have the purpose "${condition.purpose}". Give each new input a purpose of its own.`,
+        };
+      purposes.add(purpose);
+    }
+  }
+  return null;
 }
 
 async function authorizeTriggerBinding(
@@ -3124,17 +3148,20 @@ async function replaceReviewCard(
 
 /** What the proposer is told about who can approve an event routine and what approval does. */
 function eventApprovalNote(conditions: readonly TriggerCondition[]): string {
-  const notes = new Set<string>();
-  for (const condition of conditions) {
-    if (condition.type === 'new_input_event') {
-      notes.add(
-        ' Approving it creates the input, and the person who approves becomes the owner of that input.',
-      );
-    } else if (condition.type === 'incoming_event') {
-      notes.add(' After approval it receives events only once an operator links it to the input.');
-    }
-  }
-  return [...notes].join('');
+  const newInputs = conditions.filter((c) => c.type === 'new_input_event').length;
+  const operatorInputs = conditions.filter((c) => c.type === 'incoming_event').length;
+  let note = '';
+  if (newInputs === 1)
+    note +=
+      ' Approving it creates the input, and the person who approves becomes the owner of that input.';
+  else if (newInputs > 1)
+    note += ` Approving it creates its ${newInputs} new inputs, and the person who approves becomes the owner of each.`;
+  if (operatorInputs === 1)
+    note += ' After approval it receives events only once an operator links it to the input.';
+  else if (operatorInputs > 1)
+    note +=
+      ' After approval it receives events from each input only once an operator links it to that input.';
+  return note;
 }
 
 function createProposeTriggerTool(task: Task) {
@@ -3701,7 +3728,7 @@ function createUpdateTriggerTool(task: Task) {
 function createDeleteTriggerTool(task: Task) {
   return tool(
     'delete_trigger',
-    'Delete a trigger permanently, or withdraw a proposal the user has not approved yet (same call — pass its id). You can only delete triggers visible from this conversation, and only withdraw a proposal this conversation made. A channel-bound trigger posts a one-line notice to its bound channel; a DM trigger and a pending proposal announce nothing. An already-posted Approve/Deny card stays on screen after a withdrawal with inert buttons, so tell the user the proposal is gone.',
+    'Delete a trigger permanently, or withdraw a proposal the user has not approved yet (same call — pass its id). You can only delete triggers visible from this conversation, and only withdraw a proposal this conversation made. A channel-bound trigger posts a one-line notice to its bound channel; a DM trigger and a pending proposal announce nothing. Deleting an approved event routine also deletes the inputs set up for it in Slack. An already-posted Approve/Deny card stays on screen after a withdrawal with inert buttons, so tell the user the proposal is gone.',
     {
       id: z.string().describe('Trigger ID (from list_triggers).'),
     },
@@ -3741,9 +3768,14 @@ function createDeleteTriggerTool(task: Task) {
       }
       deindexTrigger(trigger.id);
       await deleteTrigger(trigger.id);
+      const deletedInputs = await deleteRoutineInputs(trigger);
       emitEvent('trigger:deleted', task.taskId, { trigger_id: trigger.id });
       await announceTriggerChange(trigger, 'deleted');
-      return ok(`Trigger ${trigger.id} deleted.`);
+      if (deletedInputs === 0) return ok(`Trigger ${trigger.id} deleted.`);
+      const inputs = deletedInputs === 1 ? 'its 1 input' : `its ${deletedInputs} inputs`;
+      return ok(
+        `Trigger ${trigger.id} deleted, with ${inputs} set up in Slack. Tell the person that anything still sending to those inputs now gets 410 Gone.`,
+      );
     },
   );
 }
