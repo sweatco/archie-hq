@@ -58,12 +58,10 @@ Use `gh api` to create issues. This supports all parameters including issue type
 gh api repos/{owner}/{repo}/issues \
   -X POST \
   -f title="Issue title" \
-  -F body=@issue-body.md \
+  -f body="Issue body in markdown" \
   -f type="Bug" \
   --jq '{number, html_url}'
 ```
-
-Write a multi-line body to a file and pass it with `-F body=@<file>`. Inside a quoted argument the shell executes anything in backticks.
 
 ### Optional Parameters
 
@@ -130,10 +128,13 @@ Only include fields you want to change. Available fields: `title`, `body`, `stat
 
 **User**: "Create a bug issue - the login page crashes when using SSO"
 
-**Action**: write the body to `issue-body.md`, then create the issue from it.
-
-```markdown
-## Description
+**Action**: 
+```bash
+gh api repos/github/awesome-copilot/issues \
+  -X POST \
+  -f title="Login page crashes when using SSO" \
+  -f type="Bug" \
+  -f body="## Description
 The login page crashes when users attempt to authenticate using SSO.
 
 ## Steps to Reproduce
@@ -145,15 +146,7 @@ The login page crashes when users attempt to authenticate using SSO.
 SSO authentication should complete and redirect to dashboard.
 
 ## Actual Behavior
-Page becomes unresponsive and displays error.
-```
-
-```bash
-gh api repos/github/awesome-copilot/issues \
-  -X POST \
-  -f title="Login page crashes when using SSO" \
-  -f type="Bug" \
-  -F body=@issue-body.md \
+Page becomes unresponsive and displays error." \
   --jq '{number, html_url}'
 ```
 
@@ -161,10 +154,14 @@ gh api repos/github/awesome-copilot/issues \
 
 **User**: "Create a feature request for dark mode with high priority"
 
-**Action**: write the body to `issue-body.md`, then create the issue from it.
-
-```markdown
-## Summary
+**Action**:
+```bash
+gh api repos/github/awesome-copilot/issues \
+  -X POST \
+  -f title="Add dark mode support" \
+  -f type="Feature" \
+  -f 'labels[]=high-priority' \
+  -f body="## Summary
 Add dark mode theme option for improved user experience and accessibility.
 
 ## Motivation
@@ -177,16 +174,7 @@ Implement theme toggle with system preference detection.
 ## Acceptance Criteria
 - [ ] Toggle switch in settings
 - [ ] Persists user preference
-- [ ] Respects system preference by default
-```
-
-```bash
-gh api repos/github/awesome-copilot/issues \
-  -X POST \
-  -f title="Add dark mode support" \
-  -f type="Feature" \
-  -f 'labels[]=high-priority' \
-  -F body=@issue-body.md \
+- [ ] Respects system preference by default" \
   --jq '{number, html_url}'
 ```
 
