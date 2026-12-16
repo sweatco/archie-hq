@@ -27,9 +27,6 @@ export function routineDigest(trigger: Trigger): string {
         return [condition.type, condition.purpose, condition.filter ?? []];
       if (condition.type === 'incoming_event')
         return [condition.type, condition.input_id, condition.filter ?? []];
-      // A recurring schedule's next run is derived from its cron and moves with every fire.
-      if (condition.type === 'schedule' && condition.cron)
-        return { type: condition.type, tz: condition.tz, cron: condition.cron };
       return condition;
     }),
   };

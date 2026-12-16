@@ -249,11 +249,6 @@ export type PendingUpdate =
   | { outcome: 'resolved'; status: Trigger['status'] }
   | { outcome: 'gone' };
 
-export type LiveUpdate<Refusal extends string> =
-  | { outcome: 'updated'; trigger: Trigger }
-  | { outcome: 'refused'; reason: Refusal }
-  | { outcome: 'gone' };
-
 /**
  * Changes an approved trigger by re-reading its record inside the lock, so a concurrent writer's change is kept.
  * Returns null when the record is gone or still pending. `mutate` must be synchronous.
@@ -262,26 +257,13 @@ export async function updateLiveTrigger(
   id: string,
   mutate: (trigger: Trigger) => void,
 ): Promise<Trigger | null> {
-  const update = await updateLiveTriggerUnless(id, (trigger) => {
-    mutate(trigger);
-    return undefined;
-  });
-  return update.outcome === 'updated' ? update.trigger : null;
-}
-
-/** {@link updateLiveTrigger} for a change that depends on what the record holds: when `mutate` returns why it does not apply, nothing is written. */
-export async function updateLiveTriggerUnless<Refusal extends string>(
-  id: string,
-  mutate: (trigger: Trigger) => Refusal | undefined,
-): Promise<LiveUpdate<Refusal>> {
-  if (!isValidTriggerId(id)) return { outcome: 'gone' };
+  if (!isValidTriggerId(id)) return null;
   return triggerLock(id, async () => {
     const trigger = await loadTrigger(id);
-    if (!trigger || trigger.status === 'pending') return { outcome: 'gone' } as const;
-    const reason = mutate(trigger);
-    if (reason !== undefined) return { outcome: 'refused', reason } as const;
+    if (!trigger || trigger.status === 'pending') return null;
+    mutate(trigger);
     await saveTrigger(trigger);
-    return { outcome: 'updated', trigger } as const;
+    return trigger;
   });
 }
 

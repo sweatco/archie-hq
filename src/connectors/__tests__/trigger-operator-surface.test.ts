@@ -371,8 +371,9 @@ describe('POST /tasks/:id/approve — trigger resolutions report the truth', () 
 
   it('approves a pending proposal with the plain approval, never an edit', async () => {
     const task = {
-      handleTriggerApproval: vi.fn().mockResolvedValue(pending({ status: 'enabled' })),
-      approveTriggerWithEdit: vi.fn(),
+      handleTriggerApproval: vi
+        .fn()
+        .mockResolvedValue({ status: 'approved', trigger: pending({ status: 'enabled' }) }),
     };
     vi.mocked(Task.get).mockResolvedValue(task as unknown as Task);
     const res = makeRes();
@@ -385,13 +386,15 @@ describe('POST /tasks/:id/approve — trigger resolutions report the truth', () 
       res,
     );
 
-    expect(task.handleTriggerApproval).toHaveBeenCalledExactlyOnceWith('cli', TRIGGER_ID);
-    expect(task.approveTriggerWithEdit).not.toHaveBeenCalled();
+    expect(task.handleTriggerApproval).toHaveBeenCalledExactlyOnceWith(
+      { kind: 'operator' },
+      TRIGGER_ID,
+    );
     expect(res.json).toHaveBeenCalledWith({ ok: true });
   });
 
   it('answers 409 when an approval enabled nothing', async () => {
-    const task = { handleTriggerApproval: vi.fn().mockResolvedValue(null) };
+    const task = { handleTriggerApproval: vi.fn().mockResolvedValue({ status: 'not_pending' }) };
     vi.mocked(Task.get).mockResolvedValue(task as unknown as Task);
     const route = captureRoute('/tasks/:id/approve', 'post');
     const res = makeRes();
@@ -414,7 +417,7 @@ describe('POST /tasks/:id/approve — trigger resolutions report the truth', () 
     // same error on every further keypress — on main this path answered ok and
     // cleared.
     vi.mocked(Task.get).mockResolvedValue({
-      handleTriggerApproval: vi.fn().mockResolvedValue(null),
+      handleTriggerApproval: vi.fn().mockResolvedValue({ status: 'not_pending' }),
     } as unknown as Task);
     loadTrigger.mockResolvedValue(pending({ status: 'enabled' }));
     const route = captureRoute('/tasks/:id/approve', 'post');
@@ -438,7 +441,9 @@ describe('POST /tasks/:id/approve — trigger resolutions report the truth', () 
   it('KEEPS the CLI prompt when the proposal is still pending — the operator can retry', async () => {
     // Opposite of the case above: clearing the prompt would remove the way to approve it later.
     vi.mocked(Task.get).mockResolvedValue({
-      handleTriggerApproval: vi.fn().mockResolvedValue(null),
+      handleTriggerApproval: vi
+        .fn()
+        .mockResolvedValue({ status: 'refused', reason: 'destination' }),
     } as unknown as Task);
     loadTrigger.mockResolvedValue(pending());
     const route = captureRoute('/tasks/:id/approve', 'post');
@@ -606,22 +611,25 @@ describe('POST /tasks/:id/approve — an event routine', () => {
   }
 
   it('approves as the operator, with the digest the reference carried', async () => {
-    const task = { approveEventRoutine: vi.fn().mockResolvedValue({ status: 'approved' }) };
+    const task = { handleTriggerApproval: vi.fn().mockResolvedValue({ status: 'approved' }) };
 
     const res = await resolve(true, task);
 
-    expect(task.approveEventRoutine).toHaveBeenCalledWith(
+    expect(task.handleTriggerApproval).toHaveBeenCalledExactlyOnceWith(
       { kind: 'operator' },
       TRIGGER_ID,
-      'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+      { shown: 'a1b2c3d4e5f60718293a4b5c6d7e8f90' },
     );
     expect(res.json).toHaveBeenCalledWith({ ok: true });
   });
 
   it('answers 409 with the reason and keeps the prompt when the approval is refused', async () => {
     const task = {
-      approveEventRoutine: vi.fn().mockResolvedValue({ status: 'refused', reason: 'stale_card' }),
+      handleTriggerApproval: vi.fn().mockResolvedValue({ status: 'refused', reason: 'stale_card' }),
     };
+    loadTrigger.mockResolvedValue(
+      pending({ conditions: [{ type: 'incoming_event', input_id: 'inp-AAAAAAAAAAAAAAAAAAAAAA' }] }),
+    );
 
     const res = await resolve(true, task);
 
@@ -634,12 +642,15 @@ describe('POST /tasks/:id/approve — an event routine', () => {
   });
 
   it('calls a reference out of date when its proposal is pending as another kind of trigger', async () => {
-    const task = { approveEventRoutine: vi.fn().mockResolvedValue({ status: 'not_pending' }) };
+    const task = {
+      handleTriggerApproval: vi.fn().mockResolvedValue({ status: 'refused', reason: 'stale_card' }),
+    };
     loadTrigger.mockResolvedValue(pending());
 
     const res = await resolve(true, task);
 
     expect(res.status).toHaveBeenCalledWith(409);
+    expect(res.json.mock.calls[0][0]).toMatchObject({ ok: false, stillPending: false });
     expect(res.json.mock.calls[0][0]).toHaveProperty(
       'error',
       expect.stringMatching(/was not enabled — This card is out of date/),
@@ -648,7 +659,7 @@ describe('POST /tasks/:id/approve — an event routine', () => {
 
   it('asks for the reference of the approval event when given the trigger id alone', async () => {
     vi.mocked(Task.get).mockResolvedValue({
-      handleTriggerApproval: vi.fn().mockResolvedValue(null),
+      handleTriggerApproval: vi.fn().mockResolvedValue({ status: 'refused', reason: 'stale_card' }),
     } as unknown as Task);
     loadTrigger.mockResolvedValue(
       pending({ conditions: [{ type: 'incoming_event', input_id: 'inp-AAAAAAAAAAAAAAAAAAAAAA' }] }),

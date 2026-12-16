@@ -17,13 +17,13 @@ import { inputControlBlocks } from '../../system/input-panels.js';
 import {
   routineRefusalText,
   type RoutineInputs,
+  type TriggerApproval,
   type TriggerDenial,
 } from '../../system/routine-approval.js';
 import { routineDigest, type NothingApproved } from '../../system/routine-review.js';
 import {
   MAX_EDITABLE_PROMPT,
   shownSummary,
-  type EditOpening,
   type LiveTriggerEdit,
   type TriggerEdit,
 } from '../../system/trigger-edit.js';
@@ -35,6 +35,7 @@ import {
   triggerWhere,
 } from '../../system/trigger-scheduler.js';
 import type { Trigger } from '../../types/trigger.js';
+import type { EditOpening } from './trigger-edit-window.js';
 
 /** Each is a button's action id and the callback id of the window it opens. */
 export const APPROVE_TOOL_CALL = 'approve_tool_call';
@@ -257,6 +258,15 @@ export const TRIGGER_NOT_APPROVED_TEXT =
 
 export const APPROVAL_FAILED_TEXT = 'The approval could not be processed. Please try again.';
 
+/** What the person whose approval of a proposal was refused is told. */
+export function triggerRefusalText(
+  refusal: Extract<TriggerApproval, { status: 'refused' }>,
+): string {
+  return refusal.reason === 'may_not_change'
+    ? CHANGE_NEEDS_MEMBER_TEXT
+    : routineRefusalText(refusal);
+}
+
 export const EDIT_WINDOW_NOT_OPENED_TEXT =
   '⚠️ The window could not open, so nothing was changed. Click Edit again.';
 
@@ -266,11 +276,12 @@ export const EDIT_NOT_SAVED_TEXT = '⚠️ The change could not be saved. Click 
 const NOT_VISIBLE_TEXT = "This automation can't be edited from this conversation.";
 
 /** What an Edit window's submitter is told when nothing was saved. */
-export const NOT_CHANGED_TEXT: Record<Exclude<LiveTriggerEdit['status'], 'changed'>, string> = {
+export const NOT_CHANGED_TEXT: Record<
+  Exclude<LiveTriggerEdit['status'], 'changed'> | Exclude<EditOpening['status'], 'open'>,
+  string
+> = {
   unchanged: 'Nothing was changed.',
   refused: 'Only a member of this workspace can change an automation, so nothing was changed.',
-  changed_since:
-    '⚠️ Nothing was changed — this automation was changed after you opened the window. Click Edit again.',
   not_visible: NOT_VISIBLE_TEXT,
   gone: 'ℹ️ Nothing was changed — this automation no longer exists.',
 };
@@ -289,15 +300,19 @@ const TRIGGER_PROMPT_BLOCK = 'instructions';
 
 export const BLANK_INSTRUCTIONS_ERROR = { [TRIGGER_PROMPT_BLOCK]: 'Instructions cannot be empty.' };
 
-const triggerOriginSchema = z.object({
-  trigger_id: z.string(),
-  digest: z.string(),
-  ...cardPlaceSchema,
-});
+const triggerOriginSchema = z.object({ trigger_id: z.string(), ...cardPlaceSchema });
 export type TriggerWindowOrigin = z.infer<typeof triggerOriginSchema>;
 
 export function triggerWindowOrigin(privateMetadata: string): TriggerWindowOrigin | undefined {
   return decoded(triggerOriginSchema, privateMetadata);
+}
+
+/** An approval is checked against what its window showed; a save to a running trigger is not. */
+const proposalOriginSchema = triggerOriginSchema.extend({ digest: z.string() });
+export type ProposalWindowOrigin = z.infer<typeof proposalOriginSchema>;
+
+export function proposalWindowOrigin(privateMetadata: string): ProposalWindowOrigin | undefined {
+  return decoded(proposalOriginSchema, privateMetadata);
 }
 
 const TRIGGER_WINDOWS = {
@@ -322,9 +337,9 @@ export function triggerWindowView(
   place: CardPlace,
 ): ModalView {
   const { callbackId, title, submit, hint } = TRIGGER_WINDOWS[mode];
-  const origin: TriggerWindowOrigin = {
+  const origin: TriggerWindowOrigin | ProposalWindowOrigin = {
     trigger_id: trigger.id,
-    digest: routineDigest(trigger),
+    ...(mode === 'approve' ? { digest: routineDigest(trigger) } : {}),
     ...place,
   };
   const prompt = shownText(trigger.action.prompt);

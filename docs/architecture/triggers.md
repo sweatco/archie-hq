@@ -88,7 +88,7 @@ Six consequences worth knowing:
 
 The approver can **edit before approving**: Approve on a card that still shows the pending proposal opens a window with the summary and the instructions (instructions over 3,000 characters are shown read-only). Submitting saves any edit and enables the proposal in one write under the store's lock, guarded by the digest of what the window showed, so a proposal changed since is refused rather than approved unseen. When and Where are not editable there; the approver asks Archie in the thread. An unchanged submission is a plain approval. Only members of this workspace may change a value: an external or guest user, one Slack cannot look up, or anyone while the home workspace is unknown is told so and nothing is approved.
 
-A **running** trigger is edited through the same window, from the panel `show_triggers` posts: the triggers visible from the conversation, each with what it does, when it runs and where it delivers, and an **Edit** button on every approved one. The window opens wherever that list may show the trigger (`triggerVisibleFrom`, checked on the click and again on the submission); anywhere else the clicker is told it can't be edited from there, without naming where it runs. Saving writes the summary and instructions under the store's lock, guarded by the digest of what the window showed, then re-indexes the trigger and announces the edit. When that notice is posted in another conversation, or nowhere for a DM-bound trigger, the submitter alone is told. The row in the panel the Edit was clicked in is rewritten with the new name; any other panel keeps what it showed. A paused trigger stays paused, and only members of this workspace may save a change.
+A **running** trigger is edited through the same window, from the panel `show_triggers` posts: the triggers visible from the conversation, each with what it does, when it runs and where it delivers, and an **Edit** button on every approved one. The window opens wherever that list may show the trigger (`triggerVisibleFrom`, checked on the click and again on the submission); anywhere else the clicker is told it can't be edited from there, without naming where it runs. Saving writes the summary and instructions under the store's lock (the last save wins), then re-indexes the trigger and announces the edit. When that notice is posted in another conversation, or nowhere for a DM-bound trigger, the submitter alone is told. The row in the panel the Edit was clicked in is rewritten with the new name; any other panel keeps what it showed. A paused trigger stays paused, and only members of this workspace may save a change.
 
 A one-off schedule auto-pauses after it fires (its condition is consumed). **Rescheduling a paused trigger auto-resumes it:** `update_trigger` treats new conditions on a paused trigger as intent to make it live again — it re-enables and reports the resume back to the PM so the user is told. Editing only the prompt/summary of a paused trigger does *not* resume it (a deliberate pause is respected). An explicit `status: 'paused'` in the same call always wins.
 
@@ -211,7 +211,7 @@ Trigger creation reuses the edit-mode approval mechanism, which is already chann
 
 There is **no operator bypass** — approving from the CLI is exactly equivalent to clicking Approve in Slack.
 
-An event routine differs in two ways. Its `ref` is the trigger id and a digest of its review, and both surfaces resolve it through `Task.approveEventRoutine`, which reports why nothing was enabled. `handleTriggerApproval` refuses an event routine, because a bare id cannot say which review was shown.
+An event routine differs in two ways. Its `ref` is the trigger id and a digest of its review, and both surfaces pass the digest to `handleTriggerApproval`, which reports why nothing was enabled. Without the digest it refuses an event routine, because a bare id cannot say which review was shown.
 
 ## Visibility & privacy
 
@@ -260,7 +260,7 @@ Every **configuration change** to a **channel**-bound trigger — created/enable
 | `src/system/routine-consumer.ts` | Event routines: the snapshot at receipt, and one Task per handoff |
 | `src/system/routine-review.ts` | An event routine's review card, its digest, and the approval reference |
 | `src/system/routine-approval.ts` | Who may approve an event routine; creating and linking its input |
-| `src/system/trigger-edit.ts` | The summary and instructions edit from the window: what it changes, where the Edit window opens, and the guarded save to a running trigger |
+| `src/system/trigger-edit.ts` | The summary and instructions edit from the window: what it changes, and the save to a running trigger |
 | `src/system/trigger-panels.ts` | The panel that lists triggers, and the **Edit** button of an approved one |
 | `src/system/input-panels.ts`, `input-controls.ts` | The inputs panel, the owner's **Settings** button, and the window it opens |
 | `src/system/trigger-visibility.ts` | Pure visibility decision (privacy injected) |
@@ -271,6 +271,7 @@ Every **configuration change** to a **channel**-bound trigger — created/enable
 | `src/connectors/slack/events.ts` | Channel-message dispatch hook |
 | `src/connectors/slack/approval-views.ts` | The approval and Edit window, the card once a click resolved it, and their texts (presentation only) |
 | `src/connectors/slack/trigger-approval-handlers.ts` | Approve/Deny buttons, opening that window, its submissions, and the Edit button |
+| `src/connectors/slack/trigger-edit-window.ts` | Where the Edit window opens |
 | `src/connectors/api/routes.ts` | `/triggers` endpoints + the `trigger` approval branch |
 | `core-plugin/skills/triggers/SKILL.md` | Engine-owned PM skill (the orchestration playbook), loaded via the `Skill` tool |
 | `skills/trigger-task/SKILL.md` | Conventions for the per-trigger directory. Mounted on **all three** agent tracks, so it is written track-neutrally rather than in the PM's voice |

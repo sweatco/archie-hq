@@ -73,7 +73,11 @@ function pending(): Trigger {
 }
 
 const approve = (task: ReturnType<typeof makeFakeTask>) =>
-  Task.prototype.handleTriggerApproval.call(task as unknown as Task, 'U9', TRIGGER_ID);
+  Task.prototype.handleTriggerApproval.call(
+    task as unknown as Task,
+    { kind: 'slack_user', userId: 'U9' },
+    TRIGGER_ID,
+  );
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -87,7 +91,7 @@ describe('handleTriggerApproval', () => {
     const task = makeFakeTask();
     task.prepareTriggerDelivery.mockRejectedValue(new Error('delivery blocked'));
 
-    await expect(approve(task)).resolves.toBeNull();
+    await expect(approve(task)).resolves.toEqual({ status: 'refused', reason: 'destination' });
 
     expect(deleteTrigger).not.toHaveBeenCalled();
     expect(enableProposedTrigger).not.toHaveBeenCalled();
@@ -103,7 +107,7 @@ describe('handleTriggerApproval', () => {
     enableProposedTrigger.mockResolvedValue(enabled);
     const task = makeFakeTask();
 
-    await expect(approve(task)).resolves.toEqual(enabled);
+    await expect(approve(task)).resolves.toMatchObject({ status: 'approved', trigger: enabled });
 
     expect(indexTrigger).toHaveBeenCalledOnce();
     expect(announceTriggerChange).toHaveBeenCalledOnce();

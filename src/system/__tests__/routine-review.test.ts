@@ -19,16 +19,10 @@ const NEW_INPUT: TriggerCondition = {
   purpose: 'Meeting recordings',
   filter: [ENDED],
 };
-type Schedule = Extract<TriggerCondition, { type: 'schedule' }>;
-const SCHEDULE: Schedule = {
+const SCHEDULE: TriggerCondition = {
   type: 'schedule',
   tz: 'UTC',
   cron: '0 9 * * 1',
-  next_run_at: '2026-11-30T09:00:00.000Z',
-};
-const ONE_OFF: Schedule = {
-  type: 'schedule',
-  tz: 'UTC',
   next_run_at: '2026-11-30T09:00:00.000Z',
 };
 
@@ -71,27 +65,6 @@ describe('routineDigest', () => {
     ],
   ])('changes with %s', (_what, change) => {
     expect(routineDigest(proposal(change))).not.toBe(routineDigest(proposal()));
-  });
-
-  const scheduled = (condition: Schedule) => routineDigest(proposal({ conditions: [condition] }));
-
-  it('stays the same when a recurring schedule moves on to its next run', () => {
-    expect(scheduled({ ...SCHEDULE, next_run_at: '2026-12-07T09:00:00.000Z' })).toBe(
-      scheduled(SCHEDULE),
-    );
-  });
-
-  it.each<[string, Partial<Schedule>]>([
-    ['cadence', { cron: '0 10 * * 1' }],
-    ['time zone', { tz: 'Europe/London' }],
-  ])('changes with the %s of a recurring schedule', (_what, change) => {
-    expect(scheduled({ ...SCHEDULE, ...change })).not.toBe(scheduled(SCHEDULE));
-  });
-
-  it('changes with the time of a one-off schedule', () => {
-    expect(scheduled({ ...ONE_OFF, next_run_at: '2026-12-07T09:00:00.000Z' })).not.toBe(
-      scheduled(ONE_OFF),
-    );
   });
 });
 

@@ -95,7 +95,9 @@ describe('trigger approval destination check', () => {
     const value = task();
     vi.mocked(value.prepareTriggerDelivery).mockRejectedValue(new Error('delivery blocked'));
 
-    await expect(value.handleTriggerApproval('U07APPROVER')).resolves.toBeNull();
+    await expect(
+      value.handleTriggerApproval({ kind: 'slack_user', userId: 'U07APPROVER' }),
+    ).resolves.toEqual({ status: 'refused', reason: 'destination' });
 
     expect(value.prepareTriggerDelivery).toHaveBeenCalledWith(expectDefined(state.trigger).binding);
     expect(state.enable).not.toHaveBeenCalled();

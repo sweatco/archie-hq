@@ -23,44 +23,43 @@ vi.mock('../logger.js', () => ({
 const scheduler = vi.hoisted(() => ({ indexTrigger: vi.fn(), deindexTrigger: vi.fn() }));
 vi.mock('../trigger-scheduler.js', () => scheduler);
 
+/** Runs once right after a record is read, standing in for whatever lands between an edit's read and its write. */
+const afterRead = vi.hoisted(() => ({ run: null as null | (() => Promise<unknown>) }));
+vi.mock('../trigger-store.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../trigger-store.js')>();
+  return {
+    ...actual,
+    loadTrigger: async (id: string) => {
+      const trigger = await actual.loadTrigger(id);
+      const run = afterRead.run;
+      afterRead.run = null;
+      if (run) await run();
+      return trigger;
+    },
+  };
+});
+
 import type { Trigger } from '../../types/trigger.js';
-import { routineDigest } from '../routine-review.js';
 import {
   applyTriggerEdit,
   blanksInstructions,
   editLiveTrigger,
-  editOpening,
-  noticeLandsIn,
   triggerEditChanges,
-  type EditPlace,
 } from '../trigger-edit.js';
 import { loadTrigger, saveTrigger, updateLiveTrigger } from '../trigger-store.js';
 
 const EDIT = { summary: 'Meeting digest', prompt: 'Summarize the meeting in three bullets.' };
 const UNCHANGED = { summary: 'Meeting notes', prompt: 'Summarize the meeting.' };
 
-const DANA_DM: Trigger['binding'] = {
-  type: 'user',
-  user_id: 'U0DANA',
-  channel_id: 'D0DANA',
-  channel_name: 'DM with Dana',
-};
-
-/** True for a private channel. */
-const resolvePrivacy = vi.fn<(channelId: string) => Promise<boolean>>();
-const from = (origin: EditPlace['origin']): EditPlace => ({ origin, resolvePrivacy });
-const HERE = from({ kind: 'channel', channelId: 'C0NOTES' });
-const ELSEWHERE = from({ kind: 'channel', channelId: 'C0OTHER' });
-
 let saved = 0;
 
-function trigger(status: Trigger['status'] = 'enabled', binding?: Trigger['binding']): Trigger {
+function trigger(status: Trigger['status'] = 'enabled'): Trigger {
   return {
     id: `trg-20261208-0900-edit${String(++saved).padStart(2, '0')}`,
     status,
     created_by: 'U0DANA',
     created_at: '2026-12-08T09:00:00.000Z',
-    binding: binding ?? { type: 'channel', channel_id: 'C0NOTES', channel_name: 'notes' },
+    binding: { type: 'channel', channel_id: 'C0NOTES', channel_name: 'notes' },
     conditions: [
       { type: 'schedule', tz: 'UTC', cron: '0 9 * * 1', next_run_at: '2026-12-14T09:00:00.000Z' },
     ],
@@ -69,18 +68,15 @@ function trigger(status: Trigger['status'] = 'enabled', binding?: Trigger['bindi
   };
 }
 
-async function running(
-  status: Trigger['status'] = 'enabled',
-  binding?: Trigger['binding'],
-): Promise<Trigger> {
-  const stored = trigger(status, binding);
+async function running(status: Trigger['status'] = 'enabled'): Promise<Trigger> {
+  const stored = trigger(status);
   await saveTrigger(stored);
   return stored;
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
-  resolvePrivacy.mockResolvedValue(false);
+  afterRead.run = null;
 });
 afterAll(() => {
   rmSync(WORK, { recursive: true, force: true });
@@ -90,7 +86,7 @@ describe('saving an edit to a running trigger', () => {
   it('writes the edit, says what changed, and gives the scheduler the new record', async () => {
     const shown = await running();
 
-    const result = await editLiveTrigger(shown.id, routineDigest(shown), EDIT, true, HERE);
+    const result = await editLiveTrigger(shown.id, EDIT, true);
 
     const stored = await loadTrigger(shown.id);
     expect(stored).toMatchObject({
@@ -110,13 +106,7 @@ describe('saving an edit to a running trigger', () => {
   it('keeps the instructions when only the summary was editable', async () => {
     const shown = await running();
 
-    await editLiveTrigger(
-      shown.id,
-      routineDigest(shown),
-      { summary: 'Meeting digest' },
-      true,
-      HERE,
-    );
+    await editLiveTrigger(shown.id, { summary: 'Meeting digest' }, true);
 
     expect(await loadTrigger(shown.id)).toMatchObject({
       summary: 'Meeting digest',
@@ -127,7 +117,7 @@ describe('saving an edit to a running trigger', () => {
   it('keeps a paused trigger paused and out of the scheduler', async () => {
     const shown = await running('paused');
 
-    const result = await editLiveTrigger(shown.id, routineDigest(shown), EDIT, true, HERE);
+    const result = await editLiveTrigger(shown.id, EDIT, true);
 
     expect(result.status).toBe('changed');
     expect(await loadTrigger(shown.id)).toMatchObject({
@@ -144,13 +134,7 @@ describe('saving an edit to a running trigger', () => {
   ])('writes nothing when %s saves it as it was shown', async (_case, mayChange) => {
     const shown = await running();
 
-    const result = await editLiveTrigger(
-      shown.id,
-      routineDigest(shown),
-      UNCHANGED,
-      mayChange,
-      HERE,
-    );
+    const result = await editLiveTrigger(shown.id, UNCHANGED, mayChange);
 
     expect(result).toEqual({ status: 'unchanged' });
     expect(scheduler.indexTrigger).not.toHaveBeenCalled();
@@ -160,9 +144,7 @@ describe('saving an edit to a running trigger', () => {
   it('refuses an edit from whoever may not change it, writing nothing', async () => {
     const shown = await running();
 
-    expect(await editLiveTrigger(shown.id, routineDigest(shown), EDIT, false, HERE)).toEqual({
-      status: 'refused',
-    });
+    expect(await editLiveTrigger(shown.id, EDIT, false)).toEqual({ status: 'refused' });
     expect(await loadTrigger(shown.id)).toMatchObject({
       summary: 'Meeting notes',
       action: { prompt: 'Summarize the meeting.' },
@@ -170,43 +152,29 @@ describe('saving an edit to a running trigger', () => {
     expect(scheduler.indexTrigger).not.toHaveBeenCalled();
   });
 
-  // Gone and changed-since come before unchanged and before who may change it.
-  it.each([
-    ['an edit', EDIT, true],
-    ['an edit from whoever may not change it', EDIT, false],
-    ['an unchanged window', UNCHANGED, false],
-  ])(
-    'writes nothing for %s when the trigger was changed after the window opened',
-    async (_case, edit, mayChange) => {
-      const shown = await running();
-      await updateLiveTrigger(shown.id, (stored) => {
-        stored.action.prompt = 'Archie changed this.';
-      });
-
-      const result = await editLiveTrigger(shown.id, routineDigest(shown), edit, mayChange, HERE);
-
-      expect(result).toEqual({ status: 'changed_since' });
-      expect(await loadTrigger(shown.id)).toMatchObject({
-        summary: 'Meeting notes',
-        action: { prompt: 'Archie changed this.' },
-      });
-      expect(scheduler.indexTrigger).not.toHaveBeenCalled();
-    },
-  );
-
-  it('saves when only the next run moved since the window opened', async () => {
+  it('lets the last save win: a summary and instructions changed since it read the record are overwritten, another field is kept', async () => {
     const shown = await running();
-    await updateLiveTrigger(shown.id, (stored) => {
-      stored.conditions = [
-        { type: 'schedule', tz: 'UTC', cron: '0 9 * * 1', next_run_at: '2026-12-21T09:00:00.000Z' },
-      ];
-    });
+    afterRead.run = () =>
+      updateLiveTrigger(shown.id, (stored) => {
+        stored.summary = 'Archie renamed this.';
+        stored.action.prompt = 'Archie changed this.';
+        stored.conditions = [
+          {
+            type: 'schedule',
+            tz: 'UTC',
+            cron: '0 9 * * 1',
+            next_run_at: '2026-12-21T09:00:00.000Z',
+          },
+        ];
+      });
 
-    const result = await editLiveTrigger(shown.id, routineDigest(shown), EDIT, true, HERE);
+    const result = await editLiveTrigger(shown.id, EDIT, true);
 
-    expect(result.status).toBe('changed');
-    expect(await loadTrigger(shown.id)).toMatchObject({
+    const stored = await loadTrigger(shown.id);
+    expect(result).toMatchObject({ status: 'changed', trigger: stored });
+    expect(stored).toMatchObject({
       summary: 'Meeting digest',
+      action: { prompt: EDIT.prompt },
       conditions: [{ next_run_at: '2026-12-21T09:00:00.000Z' }],
     });
   });
@@ -217,7 +185,7 @@ describe('saving an edit to a running trigger', () => {
       stored.last_fired_at = '2026-12-08T09:00:05.000Z';
     });
 
-    await editLiveTrigger(shown.id, routineDigest(shown), EDIT, true, HERE);
+    await editLiveTrigger(shown.id, EDIT, true);
 
     expect(await loadTrigger(shown.id)).toMatchObject({
       summary: 'Meeting digest',
@@ -229,113 +197,15 @@ describe('saving an edit to a running trigger', () => {
     'reports a trigger that is gone or back to a proposal, writing nothing (may change: %s)',
     async (mayChange) => {
       const proposal = await running('pending');
-      const digest = routineDigest(proposal);
 
-      expect(await editLiveTrigger(proposal.id, digest, EDIT, mayChange, HERE)).toEqual({
-        status: 'gone',
-      });
-      expect(
-        await editLiveTrigger('trg-20261208-0900-nosuch', digest, EDIT, mayChange, HERE),
-      ).toEqual({
+      expect(await editLiveTrigger(proposal.id, EDIT, mayChange)).toEqual({ status: 'gone' });
+      expect(await editLiveTrigger('trg-20261208-0900-nosuch', EDIT, mayChange)).toEqual({
         status: 'gone',
       });
       expect((await loadTrigger(proposal.id))?.summary).toBe('Meeting notes');
       expect(scheduler.indexTrigger).not.toHaveBeenCalled();
     },
   );
-});
-
-describe('saving an edit from a conversation that may not list the trigger', () => {
-  // Not visible comes before changed-since, unchanged and who may change it.
-  it.each([
-    ['an edit', EDIT, true],
-    ['an edit from whoever may not change it', EDIT, false],
-    ['an unchanged window', UNCHANGED, true],
-  ])('writes nothing for %s', async (_case, edit, mayChange) => {
-    const shown = await running();
-    resolvePrivacy.mockResolvedValue(true);
-
-    const result = await editLiveTrigger(shown.id, 'an earlier digest', edit, mayChange, ELSEWHERE);
-
-    expect(result).toEqual({ status: 'not_visible' });
-    expect((await loadTrigger(shown.id))?.summary).toBe('Meeting notes');
-    expect(scheduler.indexTrigger).not.toHaveBeenCalled();
-  });
-
-  it('saves from another conversation while the channel it runs in is public', async () => {
-    const shown = await running();
-
-    const result = await editLiveTrigger(shown.id, routineDigest(shown), EDIT, true, ELSEWHERE);
-
-    expect(result.status).toBe('changed');
-    expect(resolvePrivacy).toHaveBeenCalledExactlyOnceWith('C0NOTES');
-  });
-});
-
-describe('where the window that edits a trigger opens', () => {
-  it.each(['enabled', 'paused'] as const)(
-    'opens for an %s trigger where it runs, without asking whether the channel is private',
-    async (status) => {
-      const stored = await running(status);
-
-      expect(await editOpening(stored.id, HERE)).toEqual({ status: 'open', trigger: stored });
-      expect(resolvePrivacy).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each([
-    ['another channel', ELSEWHERE],
-    ["someone's DM", from({ kind: 'dm', userId: 'U0EVE', channelId: 'D0EVE' })],
-  ])('opens from %s for a trigger in a public channel', async (_case, place) => {
-    const stored = await running();
-
-    expect(await editOpening(stored.id, place)).toEqual({ status: 'open', trigger: stored });
-  });
-
-  it.each([
-    ['another channel', ELSEWHERE],
-    ["someone's DM", from({ kind: 'dm', userId: 'U0EVE', channelId: 'D0EVE' })],
-    ['no conversation', from({ kind: 'channel' })],
-  ])('does not open from %s for a trigger in a private channel', async (_case, place) => {
-    const stored = await running();
-    resolvePrivacy.mockResolvedValue(true);
-
-    expect(await editOpening(stored.id, place)).toEqual({ status: 'not_visible' });
-  });
-
-  it("opens for a DM's trigger in that DM alone", async () => {
-    const stored = await running('enabled', DANA_DM);
-
-    expect(
-      await editOpening(stored.id, from({ kind: 'dm', userId: 'U0DANA', channelId: 'D0DANA' })),
-    ).toEqual({ status: 'open', trigger: stored });
-    expect(
-      await editOpening(stored.id, from({ kind: 'dm', userId: 'U0EVE', channelId: 'D0EVE' })),
-    ).toEqual({ status: 'not_visible' });
-    expect(await editOpening(stored.id, HERE)).toEqual({ status: 'not_visible' });
-    expect(resolvePrivacy).not.toHaveBeenCalled();
-  });
-
-  it('does not open for a trigger that is gone or still a proposal', async () => {
-    const proposal = await running('pending');
-
-    expect(await editOpening('trg-20261208-0900-nosuch', HERE)).toEqual({ status: 'gone' });
-    expect(await editOpening(proposal.id, HERE)).toEqual({ status: 'gone' });
-  });
-});
-
-describe('whether the notice of a change is posted in a conversation', () => {
-  it('is, in the channel the trigger runs in', () => {
-    expect(noticeLandsIn(trigger(), 'C0NOTES')).toBe(true);
-  });
-
-  it.each([
-    ['another channel', trigger(), 'C0OTHER'],
-    ['no channel', trigger(), undefined],
-    ["a DM's trigger, which posts none", trigger('enabled', DANA_DM), 'D0DANA'],
-  ])('is not, for %s', (_case, stored, channelId) => {
-    expect(noticeLandsIn(stored, channelId)).toBe(false);
-  });
 });
 
 describe('an edit to a trigger stored with other line breaks than the window shows', () => {

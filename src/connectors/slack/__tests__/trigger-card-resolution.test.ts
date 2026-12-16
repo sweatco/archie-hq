@@ -125,6 +125,7 @@ vi.mock('../../../system/logger.js', () => ({
 import { registerTriggerApprovalHandlers } from '../trigger-approval-handlers.js';
 import { getSlackClient, isInternalMemoryUser, postEphemeral } from '../client.js';
 import type { ModalView } from '@slack/web-api';
+import type { TriggerApproval } from '../../../system/routine-approval.js';
 import { routineDigest } from '../../../system/routine-review.js';
 import { setInputServices } from '../../../incoming/access.js';
 import { expectDefined } from '../../../test-support/assertions.js';
@@ -280,23 +281,33 @@ describe('approve_trigger — the card reads the real state instead of guessing'
   //
   // A proposal the card still shows opens the approval window instead, so a click
   // is resolved here only when the pre-read found the card out of date.
-  function withTask(returned: Trigger | null) {
+  function withTask(approval: TriggerApproval) {
     findTaskByThread.mockResolvedValue('task-20260729-1054-e0dc5w');
     taskGet.mockResolvedValue({
-      handleTriggerApproval: vi.fn().mockResolvedValue(returned),
+      handleTriggerApproval: vi.fn().mockResolvedValue(approval),
       updateSlackMessageSafely,
     });
   }
+  const approved = (trigger: Trigger): TriggerApproval => ({
+    status: 'approved',
+    trigger,
+    linked: [],
+    awaitingOperator: [],
+    created: [],
+    edited: false,
+  });
+  const NOT_PENDING: TriggerApproval = { status: 'not_pending' };
+  const CANNOT_DELIVER: TriggerApproval = { status: 'refused', reason: 'destination' };
 
   it('confirms the automation when the approval really enabled it', async () => {
-    withTask(makeTrigger('enabled'));
+    withTask(approved(makeTrigger('enabled')));
     await click('approve_trigger');
     expect(cardText()).toContain('Approved by <@U_CLICKER>');
     expect(cardText()).toContain('is now on');
   });
 
   it('treats a second click on an earlier card as a no-op, not a failure', async () => {
-    withTask(null);
+    withTask(NOT_PENDING);
     loadTrigger.mockResolvedValue(makeTrigger('enabled'));
     await click('approve_trigger');
     expect(cardText()).toContain('is already on');
@@ -304,7 +315,7 @@ describe('approve_trigger — the card reads the real state instead of guessing'
   });
 
   it('reports a trigger that was approved earlier and then paused', async () => {
-    withTask(null);
+    withTask(NOT_PENDING);
     loadTrigger.mockResolvedValue(makeTrigger('paused'));
     await click('approve_trigger');
     expect(cardText()).toContain('currently paused');
@@ -312,7 +323,7 @@ describe('approve_trigger — the card reads the real state instead of guessing'
   });
 
   it('reports a withdrawn proposal as gone rather than as a limit problem', async () => {
-    withTask(null);
+    withTask(NOT_PENDING);
     loadTrigger.mockResolvedValue(null);
     await click('approve_trigger');
     expect(cardText()).toContain('no longer around');
@@ -324,7 +335,7 @@ describe('approve_trigger — the card reads the real state instead of guessing'
   }
 
   it('says a proposal that is still pending could not be enabled', async () => {
-    withTask(null);
+    withTask(CANNOT_DELIVER);
     editedIntoPlainTriggerAfterTheClick();
     await click('approve_trigger');
     expect(cardText()).toContain('could not confirm it can deliver');
@@ -334,7 +345,7 @@ describe('approve_trigger — the card reads the real state instead of guessing'
     // Passing an empty blocks array here strips the action block from the card,
     // which left a proposal every listing called "awaiting approval" and nothing
     // left to click.
-    withTask(null);
+    withTask(CANNOT_DELIVER);
     editedIntoPlainTriggerAfterTheClick();
     await click('approve_trigger');
 
@@ -350,20 +361,20 @@ describe('approve_trigger — the card reads the real state instead of guessing'
     // clickable, or an old prompt keeps offering a choice that no longer exists.
     for (const state of ['enabled', 'paused'] as const) {
       vi.clearAllMocks();
-      withTask(null);
+      withTask(NOT_PENDING);
       loadTrigger.mockResolvedValue(makeTrigger(state));
       await click('approve_trigger');
       expect(cardBlocks(), `${state} is terminal`).toEqual([]);
     }
     vi.clearAllMocks();
-    withTask(null);
+    withTask(NOT_PENDING);
     loadTrigger.mockResolvedValue(null);
     await click('approve_trigger');
     expect(cardBlocks(), 'a withdrawn proposal is terminal').toEqual([]);
   });
 
   it('retires the buttons when the approval really enabled the trigger', async () => {
-    withTask(makeTrigger('enabled'));
+    withTask(approved(makeTrigger('enabled')));
     await click('approve_trigger');
     expect(cardBlocks()).toEqual([]);
   });
@@ -382,8 +393,7 @@ describe('approve_trigger — an event routine is approved from the card that wa
 
   function taskThatAnswers(approval: unknown) {
     const task = {
-      approveEventRoutine: vi.fn().mockResolvedValue(approval),
-      handleTriggerApproval: vi.fn().mockResolvedValue(null),
+      handleTriggerApproval: vi.fn().mockResolvedValue(approval),
       updateSlackMessageSafely,
     };
     findTaskByThread.mockResolvedValue('task-1');
@@ -397,12 +407,11 @@ describe('approve_trigger — an event routine is approved from the card that wa
 
     await clickCard(`${TRIGGER_ID}|${DIGEST}`);
 
-    expect(task.approveEventRoutine).toHaveBeenCalledWith(
+    expect(task.handleTriggerApproval).toHaveBeenCalledExactlyOnceWith(
       { kind: 'slack_user', userId: 'U_CLICKER' },
       TRIGGER_ID,
-      DIGEST,
+      { shown: DIGEST },
     );
-    expect(task.handleTriggerApproval).not.toHaveBeenCalled();
   });
 
   it('tells only the clicker about a refusal and leaves the card as it is', async () => {
@@ -518,13 +527,17 @@ describe('approve_trigger — an event routine is approved from the card that wa
   });
 
   it('retires a card that carries no digest', async () => {
-    const task = taskThatAnswers({ status: 'not_pending' });
+    const task = taskThatAnswers({ status: 'refused', reason: 'stale_card' });
     loadTrigger.mockResolvedValue(eventRoutine());
 
     await clickCard(TRIGGER_ID);
 
     expect(openView).not.toHaveBeenCalled();
-    expect(task.approveEventRoutine).not.toHaveBeenCalled();
+    expect(task.handleTriggerApproval).toHaveBeenCalledExactlyOnceWith(
+      { kind: 'slack_user', userId: 'U_CLICKER' },
+      TRIGGER_ID,
+      { shown: undefined },
+    );
     expect(cardText()).toMatch(/This card is out of date, so nothing was set up/);
     expect(cardBlocks()).toEqual([]);
   });
@@ -549,8 +562,7 @@ describe('approve_trigger — the approval window', () => {
 
   function cardTask() {
     const task = {
-      approveEventRoutine: vi.fn().mockResolvedValue({ status: 'refused', reason: 'stale_card' }),
-      handleTriggerApproval: vi.fn().mockResolvedValue(null),
+      handleTriggerApproval: vi.fn().mockResolvedValue({ status: 'refused', reason: 'stale_card' }),
       updateSlackMessageSafely,
     };
     findTaskByThread.mockResolvedValue('task-1');
@@ -607,7 +619,7 @@ describe('approve_trigger — the approval window', () => {
       '⚠️ The approval window could not open, so nothing was approved. Click Approve again.',
       '1722249000.000100',
     );
-    expect(task.approveEventRoutine).not.toHaveBeenCalled();
+    expect(task.handleTriggerApproval).not.toHaveBeenCalled();
     expect(updateSlackMessageSafely).not.toHaveBeenCalled();
   });
 
@@ -618,10 +630,10 @@ describe('approve_trigger — the approval window', () => {
     await clickApprove();
 
     expect(openView).not.toHaveBeenCalled();
-    expect(task.approveEventRoutine).toHaveBeenCalledWith(
+    expect(task.handleTriggerApproval).toHaveBeenCalledWith(
       { kind: 'slack_user', userId: 'U_CLICKER' },
       TRIGGER_ID,
-      routineDigest(pending),
+      { shown: routineDigest(pending) },
     );
     expect(cardText()).toMatch(/This card is out of date/);
   });

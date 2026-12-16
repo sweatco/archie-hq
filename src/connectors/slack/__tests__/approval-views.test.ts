@@ -17,11 +17,13 @@ import {
   enteredArguments,
   enteredTriggerEdit,
   nothingApprovedCard,
+  proposalWindowOrigin,
   toolCallApprovedText,
   toolCallDeniedText,
   toolCallWindowOrigin,
   toolCallWindowView,
   triggerDenialText,
+  triggerRefusalText,
   triggerWindowOrigin,
   triggerWindowView,
 } from '../approval-views.js';
@@ -312,14 +314,28 @@ describe('the automation window', () => {
     expect(blocks[0]).not.toHaveProperty('element.initial_value');
   });
 
-  it('remembers the trigger, what it showed and the card, and reads them back', () => {
-    const view = triggerWindowView('edit', trigger, { channel: 'C0NOTES' });
-    expect(triggerWindowOrigin(expectDefined(view.private_metadata))).toEqual({
+  it('remembers the trigger, what it showed and the card in approve mode, and reads them back', () => {
+    const view = triggerWindowView('approve', trigger, { channel: 'C0NOTES' });
+    expect(proposalWindowOrigin(expectDefined(view.private_metadata))).toEqual({
       trigger_id: trigger.id,
       digest: routineDigest(trigger),
       channel: 'C0NOTES',
     });
-    expect(triggerWindowOrigin('{"digest":"d"}')).toBeUndefined();
+    expect(proposalWindowOrigin('{"digest":"d"}')).toBeUndefined();
+    expect(proposalWindowOrigin(`{"trigger_id":"${trigger.id}"}`)).toBeUndefined();
+  });
+
+  it('remembers the trigger and the card in edit mode, not what it showed', () => {
+    const view = triggerWindowView('edit', trigger, { channel: 'C0NOTES' });
+    expect(JSON.parse(expectDefined(view.private_metadata))).toEqual({
+      trigger_id: trigger.id,
+      channel: 'C0NOTES',
+    });
+    expect(triggerWindowOrigin(expectDefined(view.private_metadata))).toEqual({
+      trigger_id: trigger.id,
+      channel: 'C0NOTES',
+    });
+    expect(triggerWindowOrigin('{"channel":"C0NOTES"}')).toBeUndefined();
   });
 
   it('reads back what was entered', () => {
@@ -444,6 +460,23 @@ describe('the card of an Approve click that approved nothing', () => {
   });
 });
 
+describe('what the person whose approval was refused is told', () => {
+  it.each([
+    [
+      'they may not change the proposal',
+      'may_not_change',
+      'Only a member of this workspace can change the values, so nothing was approved. Click Approve again and leave them as they are.',
+    ],
+    [
+      'the routine can no longer deliver',
+      'destination',
+      'This routine can no longer deliver to its conversation, so it was not enabled.',
+    ],
+  ] as const)('says that %s', (_case, reason, text) => {
+    expect(triggerRefusalText({ status: 'refused', reason })).toBe(text);
+  });
+});
+
 describe('the card of a Decline click', () => {
   it.each([
     [
@@ -486,8 +519,6 @@ describe('what editing a running automation tells its author', () => {
     expect(NOT_CHANGED_TEXT).toEqual({
       unchanged: 'Nothing was changed.',
       refused: 'Only a member of this workspace can change an automation, so nothing was changed.',
-      changed_since:
-        '⚠️ Nothing was changed — this automation was changed after you opened the window. Click Edit again.',
       not_visible: "This automation can't be edited from this conversation.",
       gone: 'ℹ️ Nothing was changed — this automation no longer exists.',
     });

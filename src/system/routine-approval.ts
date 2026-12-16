@@ -34,15 +34,12 @@ export type RoutineRefusalReason =
 export type RoutineRefusal =
   { status: 'refused'; reason: RoutineRefusalReason } | { status: 'not_pending' };
 
-export type RoutineApproval =
-  ({ status: 'approved'; trigger: Trigger } & RoutineInputs) | RoutineRefusal;
-
-/** An approval from the approval window; `edited` is false when the submission changed nothing. */
-export type EditedApproval =
+/** What approving a proposed trigger came to; `edited` is false when its approver changed nothing. */
+export type TriggerApproval =
   | RoutineRefusal
-  /** The submission changed the proposal, and its approver may not change it. */
+  /** The approver changed the proposal, and may not change it. */
   | { status: 'refused'; reason: 'may_not_change' }
-  | (Extract<RoutineApproval, { status: 'approved' }> & { edited: boolean });
+  | ({ status: 'approved'; trigger: Trigger; edited: boolean } & RoutineInputs);
 
 export interface RoutineInputs {
   /** Inputs the routine now receives events from. */

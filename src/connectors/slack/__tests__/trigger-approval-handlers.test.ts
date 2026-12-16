@@ -26,6 +26,9 @@ vi.mock('../../../system/trigger-scheduler.js', async (importOriginal) => ({
 vi.mock('../../../system/trigger-edit.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../system/trigger-edit.js')>()),
   editLiveTrigger: vi.fn(),
+}));
+vi.mock('../trigger-edit-window.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../trigger-edit-window.js')>()),
   editOpening: vi.fn(),
 }));
 vi.mock('../../../system/logger.js', () => ({
@@ -44,9 +47,9 @@ import {
   updateMessage,
 } from '../client.js';
 import { logger } from '../../../system/logger.js';
-import type { EditedApproval } from '../../../system/routine-approval.js';
+import type { TriggerApproval } from '../../../system/routine-approval.js';
 import { routineDigest } from '../../../system/routine-review.js';
-import { editLiveTrigger, editOpening } from '../../../system/trigger-edit.js';
+import { editLiveTrigger } from '../../../system/trigger-edit.js';
 import { triggersPanelBlocks } from '../../../system/trigger-panels.js';
 import { announceTriggerChange } from '../../../system/trigger-scheduler.js';
 import { loadTrigger } from '../../../system/trigger-store.js';
@@ -54,6 +57,7 @@ import { findTaskByThread } from '../../../tasks/persistence.js';
 import { Task } from '../../../tasks/task.js';
 import { expectDefined } from '../../../test-support/assertions.js';
 import type { Trigger } from '../../../types/trigger.js';
+import { editOpening } from '../trigger-edit-window.js';
 
 type Field = { value?: string | null; selected_options?: unknown[] };
 type ClickBody = {
@@ -90,7 +94,7 @@ const CARD: ClickBody = {
 };
 
 const task = {
-  approveTriggerWithEdit: vi.fn<(...args: unknown[]) => Promise<EditedApproval>>(),
+  handleTriggerApproval: vi.fn<(...args: unknown[]) => Promise<TriggerApproval>>(),
   updateSlackMessageSafely: vi
     .fn<(channel: string, ts: string, text: string, blocks: unknown[]) => Promise<void>>()
     .mockResolvedValue(undefined),
@@ -170,7 +174,7 @@ const blank = (instructions: string) => ({
 describe('a proposed automation', () => {
   const pending = makeTrigger('pending');
   const ORIGIN = { trigger_id: TRIGGER_ID, digest: routineDigest(pending), ...PLACE };
-  const APPROVED: EditedApproval = {
+  const APPROVED: TriggerApproval = {
     status: 'approved',
     trigger: { ...pending, status: 'enabled', summary: 'the weekly digest' },
     linked: [],
@@ -180,7 +184,7 @@ describe('a proposed automation', () => {
   };
 
   beforeEach(() => {
-    task.approveTriggerWithEdit.mockResolvedValue(APPROVED);
+    task.handleTriggerApproval.mockResolvedValue(APPROVED);
   });
 
   describe('its window submitted', () => {
@@ -191,12 +195,10 @@ describe('a proposed automation', () => {
       await submitApproval();
 
       expect(findTaskByThread).toHaveBeenCalledWith(THREAD_TS);
-      expect(task.approveTriggerWithEdit).toHaveBeenCalledExactlyOnceWith(
+      expect(task.handleTriggerApproval).toHaveBeenCalledExactlyOnceWith(
         { kind: 'slack_user', userId: 'U_CLICKER' },
         TRIGGER_ID,
-        ORIGIN.digest,
-        EDIT,
-        true,
+        { shown: ORIGIN.digest, edit: EDIT, mayChange: true },
       );
     });
 
@@ -207,14 +209,16 @@ describe('a proposed automation', () => {
       arrange();
       await submitApproval();
 
-      expect(expectDefined(task.approveTriggerWithEdit.mock.calls[0])[4]).toBe(false);
+      expect(expectDefined(task.handleTriggerApproval.mock.calls[0])[2]).toMatchObject({
+        mayChange: false,
+      });
     });
 
     it.each([
       [true, '✅ Approved with edits by <@U_CLICKER> — *the weekly digest* is now on.'],
       [false, '✅ Approved by <@U_CLICKER> — *the weekly digest* is now on.'],
     ])('rewrites the card of an approval (edited: %s)', async (edited, text) => {
-      task.approveTriggerWithEdit.mockResolvedValue({ ...APPROVED, edited });
+      task.handleTriggerApproval.mockResolvedValue({ ...APPROVED, edited });
       await submitApproval();
 
       expect(task.updateSlackMessageSafely.mock.calls).toEqual([['C_THREAD', PLACE.ts, text, []]]);
@@ -225,13 +229,13 @@ describe('a proposed automation', () => {
       const trigger = makeTrigger('enabled', {
         binding: { type: 'channel', channel_id: 'C_THREAD', channel_name: 'thread-home' },
       });
-      task.approveTriggerWithEdit.mockResolvedValue({ ...APPROVED, trigger });
+      task.handleTriggerApproval.mockResolvedValue({ ...APPROVED, trigger });
       await submitApproval();
 
       expect(card()[3]).toEqual([]);
     });
 
-    it.each<[string, EditedApproval, RegExp]>([
+    it.each<[string, TriggerApproval, RegExp]>([
       [
         'its approver may not change it',
         { status: 'refused', reason: 'may_not_change' },
@@ -255,7 +259,7 @@ describe('a proposed automation', () => {
     ])(
       'tells only the submitter when nothing was approved because %s',
       async (_case, approval, text) => {
-        task.approveTriggerWithEdit.mockResolvedValue(approval);
+        task.handleTriggerApproval.mockResolvedValue(approval);
         await submitApproval();
 
         expect(task.updateSlackMessageSafely).not.toHaveBeenCalled();
@@ -278,7 +282,7 @@ describe('a proposed automation', () => {
         response_action: 'errors',
         errors: { instructions: 'Instructions cannot be empty.' },
       });
-      expect(task.approveTriggerWithEdit).not.toHaveBeenCalled();
+      expect(task.handleTriggerApproval).not.toHaveBeenCalled();
     });
 
     it('reports the approval, not a failure, when the card cannot be rewritten', async () => {
@@ -289,7 +293,7 @@ describe('a proposed automation', () => {
     });
 
     it('says the approval could not be processed when it fails', async () => {
-      task.approveTriggerWithEdit.mockRejectedValueOnce(new Error('disk is full'));
+      task.handleTriggerApproval.mockRejectedValueOnce(new Error('disk is full'));
       await submitApproval();
 
       expect(task.updateSlackMessageSafely).not.toHaveBeenCalled();
@@ -314,12 +318,7 @@ describe('a running automation', () => {
     message: { ts: PLACE.ts },
     trigger_id: 'trigger-1',
   };
-  const ORIGIN = {
-    trigger_id: TRIGGER_ID,
-    digest: routineDigest(running),
-    channel: 'C_STANDUP',
-    ts: PLACE.ts,
-  };
+  const ORIGIN = { trigger_id: TRIGGER_ID, channel: 'C_STANDUP', ts: PLACE.ts };
   const resolvePrivacy: unknown = expect.any(Function);
   const FROM_STANDUP = { origin: { kind: 'channel', channelId: 'C_STANDUP' }, resolvePrivacy };
   const FROM_DM = {
@@ -406,10 +405,10 @@ describe('a running automation', () => {
 
     describe('decided for real, over what the handler asks Slack', () => {
       beforeEach(async () => {
-        const decisions = await vi.importActual<typeof import('../../../system/trigger-edit.js')>(
-          '../../../system/trigger-edit.js',
+        const actual = await vi.importActual<typeof import('../trigger-edit-window.js')>(
+          '../trigger-edit-window.js',
         );
-        vi.mocked(editOpening).mockImplementation(decisions.editOpening);
+        vi.mocked(editOpening).mockImplementation(actual.editOpening);
         vi.mocked(loadTrigger).mockResolvedValue(running);
         vi.mocked(fetchChannelIsPrivate).mockResolvedValue(false);
       });
@@ -449,18 +448,13 @@ describe('a running automation', () => {
       ['a channel', ORIGIN, FROM_STANDUP],
       ['a DM', { ...ORIGIN, channel: 'D_CLICKER' }, FROM_DM],
     ])(
-      'hands the decision the edit, what the window showed, whether it may be changed and that it came from %s',
+      'asks whether the window still opens from %s, then hands the decision the edit and whether it may be changed',
       async (_case, metadata, from) => {
         const ack = await submitEdit(ENTERED, metadata);
 
         expect(ack).toHaveBeenCalledWith();
-        expect(editLiveTrigger).toHaveBeenCalledExactlyOnceWith(
-          TRIGGER_ID,
-          ORIGIN.digest,
-          EDIT,
-          true,
-          from,
-        );
+        expect(editOpening).toHaveBeenCalledExactlyOnceWith(TRIGGER_ID, from);
+        expect(editLiveTrigger).toHaveBeenCalledExactlyOnceWith(TRIGGER_ID, EDIT, true);
       },
     );
 
@@ -471,7 +465,7 @@ describe('a running automation', () => {
       arrange();
       await submitEdit();
 
-      expect(expectDefined(vi.mocked(editLiveTrigger).mock.calls[0])[3]).toBe(false);
+      expect(expectDefined(vi.mocked(editLiveTrigger).mock.calls[0])[2]).toBe(false);
     });
 
     it('announces a saved edit with who made it, and records what changed', async () => {
@@ -561,7 +555,7 @@ describe('a running automation', () => {
       },
     );
 
-    it.each(['unchanged', 'refused', 'changed_since', 'not_visible', 'gone'] as const)(
+    it.each(['unchanged', 'refused', 'gone'] as const)(
       'tells only the submitter why nothing was saved, and leaves the panel as it is, when the outcome is %s',
       async (status) => {
         vi.mocked(editLiveTrigger).mockResolvedValue({ status });
@@ -571,6 +565,20 @@ describe('a running automation', () => {
         expect(toldTexts()).toEqual([NOT_CHANGED_TEXT[status]]);
         expect(announceTriggerChange).not.toHaveBeenCalled();
         expect(fetchMessage).not.toHaveBeenCalled();
+        expect(updateMessage).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['not_visible', 'gone'] as const)(
+      'saves nothing and tells only the submitter when the window would no longer open: %s',
+      async (status) => {
+        vi.mocked(editOpening).mockResolvedValue({ status });
+
+        await submitEdit();
+
+        expect(editLiveTrigger).not.toHaveBeenCalled();
+        expect(toldTexts()).toEqual([NOT_CHANGED_TEXT[status]]);
+        expect(announceTriggerChange).not.toHaveBeenCalled();
         expect(updateMessage).not.toHaveBeenCalled();
       },
     );

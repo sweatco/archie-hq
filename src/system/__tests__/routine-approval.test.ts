@@ -86,8 +86,7 @@ import type { Trigger, TriggerCondition } from '../../types/trigger.js';
 import {
   denyPendingTrigger,
   routineInputRefusal,
-  type EditedApproval,
-  type RoutineApproval,
+  type TriggerApproval,
 } from '../routine-approval.js';
 import { routineDigest } from '../routine-review.js';
 import {
@@ -143,11 +142,11 @@ async function proposed(conditions: TriggerCondition[], over: Partial<Trigger> =
 
 /** Approves from the card that shows `card`, which is the proposal itself unless a test shows an older one. */
 function approve(trigger: Trigger, approver: InputActor, card: Trigger = trigger) {
-  return Task.prototype.approveEventRoutine.call(
+  return Task.prototype.handleTriggerApproval.call(
     fakeTask(trigger.id) as unknown as Task,
     approver,
     trigger.id,
-    routineDigest(card),
+    { shown: routineDigest(card) },
   );
 }
 
@@ -162,7 +161,7 @@ const stored = async (trigger: Trigger) => {
   if (!record) throw new Error(`Trigger ${trigger.id} has no record`);
   return record;
 };
-function refusal(approval: RoutineApproval | EditedApproval) {
+function refusal(approval: TriggerApproval) {
   if (approval.status !== 'refused') throw new Error(`Expected a refusal, got ${approval.status}`);
   return approval;
 }
@@ -481,11 +480,11 @@ describe('what stops an approval', () => {
     const task = fakeTask(trigger.id);
     task.prepareTriggerDelivery.mockRejectedValue(new Error('delivery blocked'));
 
-    const approval = await Task.prototype.approveEventRoutine.call(
+    const approval = await Task.prototype.handleTriggerApproval.call(
       task as unknown as Task,
       DANA,
       trigger.id,
-      routineDigest(trigger),
+      { shown: routineDigest(trigger) },
     );
 
     expect(refusal(approval).reason).toBe('destination');
@@ -497,13 +496,13 @@ describe('what stops an approval', () => {
     const trigger = await proposed([NEW_INPUT]);
     const task = fakeTask(trigger.id);
 
-    const enabled = await Task.prototype.handleTriggerApproval.call(
+    const approval = await Task.prototype.handleTriggerApproval.call(
       task as unknown as Task,
-      'U0DANA',
+      DANA,
       trigger.id,
     );
 
-    expect(enabled).toBeNull();
+    expect(refusal(approval).reason).toBe('stale_card');
     expect(inputs()).toEqual([]);
     expect((await stored(trigger)).status).toBe('pending');
     expect(task.metadata.pending_trigger_id).toBe(trigger.id);
@@ -519,36 +518,25 @@ describe('approving with an edit from the card', () => {
   };
   const EDIT = { summary: 'Meeting digest', prompt: 'Summarize the meeting in three bullets.' };
 
-  function editTask(triggerId: string) {
-    return {
-      ...fakeTask(triggerId),
-      approveEventRoutine: Task.prototype.approveEventRoutine,
-      handleTriggerApproval: Task.prototype.handleTriggerApproval,
-    };
-  }
-
   function approveEdited(
     trigger: Trigger,
     edit: { summary: string; prompt?: string },
     card: Trigger = trigger,
-    task = editTask(trigger.id),
+    task = fakeTask(trigger.id),
     mayChange = true,
   ) {
-    return Task.prototype.approveTriggerWithEdit.call(
-      task as unknown as Task,
-      DANA,
-      trigger.id,
-      routineDigest(card),
+    return Task.prototype.handleTriggerApproval.call(task as unknown as Task, DANA, trigger.id, {
+      shown: routineDigest(card),
       edit,
       mayChange,
-    );
+    });
   }
 
   const mayNotChange = (
     trigger: Trigger,
     edit: { summary: string; prompt?: string },
     card = trigger,
-  ) => approveEdited(trigger, edit, card, editTask(trigger.id), false);
+  ) => approveEdited(trigger, edit, card, fakeTask(trigger.id), false);
 
   const findings = () => vi.mocked(appendAgentFinding).mock.calls.map((call) => call[2]);
 
@@ -710,7 +698,7 @@ describe('approving with an edit from the card', () => {
 
   it('leaves a proposal that can no longer deliver pending and unedited', async () => {
     const trigger = await proposed([SCHEDULE]);
-    const task = editTask(trigger.id);
+    const task = fakeTask(trigger.id);
     task.prepareTriggerDelivery.mockRejectedValue(new Error('delivery blocked'));
 
     expect(refusal(await approveEdited(trigger, EDIT, trigger, task)).reason).toBe('destination');

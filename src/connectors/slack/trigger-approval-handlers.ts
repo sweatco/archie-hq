@@ -9,7 +9,6 @@ import { inputServices, routineMayUseInput } from '../../incoming/access.js';
 import { logger } from '../../system/logger.js';
 import {
   denyPendingTrigger,
-  routineRefusalText,
   type RoutineInputs,
   type TriggerDenial,
 } from '../../system/routine-approval.js';
@@ -21,9 +20,6 @@ import {
 import {
   blanksInstructions,
   editLiveTrigger,
-  editOpening,
-  noticeLandsIn,
-  type EditPlace,
   type TriggerEdit,
 } from '../../system/trigger-edit.js';
 import { EDIT_TRIGGER, withTriggerTitle } from '../../system/trigger-panels.js';
@@ -45,7 +41,6 @@ import {
   APPROVAL_FAILED_TEXT,
   APPROVE_TRIGGER,
   BLANK_INSTRUCTIONS_ERROR,
-  CHANGE_NEEDS_MEMBER_TEXT,
   EDIT_NOT_OPENED_TEXT,
   EDIT_NOT_SAVED_TEXT,
   EDIT_WINDOW_NOT_OPENED_TEXT,
@@ -55,26 +50,18 @@ import {
   editedText,
   enteredTriggerEdit,
   nothingApprovedCard,
+  proposalWindowOrigin,
   triggerDenialText,
+  triggerRefusalText,
   triggerWindowOrigin,
   triggerWindowView,
   type ResolvedCard,
   type TriggerWindowOrigin,
 } from './approval-views.js';
-import { fetchChannelIsPrivate, fetchMessage, updateMessage } from './client.js';
+import { fetchMessage, updateMessage } from './client.js';
+import { editOpening, editPlace, noticeLandsIn } from './trigger-edit-window.js';
 
 type WindowSubmission = Pick<SlackViewMiddlewareArgs<ViewSubmitAction>, 'ack' | 'body' | 'view'>;
-
-/** The conversation an Edit window is opened from, as trigger visibility reads it: a DM with whoever clicked, or a channel. */
-function editPlace(channelId: string | undefined, userId: string): EditPlace {
-  return {
-    origin: channelId?.startsWith('D')
-      ? { kind: 'dm', userId, channelId }
-      : { kind: 'channel', channelId },
-    // One channel, not the workspace list: refreshing that can outlast the three seconds Slack gives a click.
-    resolvePrivacy: (id) => fetchChannelIsPrivate(id).catch(() => true),
-  };
-}
 
 /** The input whose Settings button the card of an event routine carries: one a person owns and the routine is linked to. */
 function controlledInput(routine: Trigger): string | undefined {
@@ -98,19 +85,18 @@ async function openTriggerApprovalWindow(
   return true;
 }
 
-interface TriggerWindowSubmission {
-  origin: TriggerWindowOrigin;
+interface TriggerWindowSubmission<Origin> {
+  origin: Origin;
   userId: string;
   edit: TriggerEdit;
   tellSubmitter: Tell;
 }
 
 /** Acknowledges a trigger window's submission and reads it. Undefined when it was answered with a field error, or names no trigger. */
-async function receiveTriggerWindow({
-  ack,
-  body,
-  view,
-}: WindowSubmission): Promise<TriggerWindowSubmission | undefined> {
+async function receiveTriggerWindow<Origin extends TriggerWindowOrigin>(
+  { ack, body, view }: WindowSubmission,
+  readOrigin: (privateMetadata: string) => Origin | undefined,
+): Promise<TriggerWindowSubmission<Origin> | undefined> {
   const edit = enteredTriggerEdit(view.state.values);
   if (blanksInstructions(edit)) {
     await ack({ response_action: 'errors', errors: BLANK_INSTRUCTIONS_ERROR });
@@ -118,7 +104,7 @@ async function receiveTriggerWindow({
   }
   await ack();
 
-  const origin = triggerWindowOrigin(view.private_metadata);
+  const origin = readOrigin(view.private_metadata);
   if (!origin) {
     logger.warn('Slack', 'Ignoring a trigger window submission without its trigger');
     return undefined;
@@ -161,31 +147,29 @@ export function registerTriggerApprovalHandlers(boltApp: Pick<App, 'action' | 'v
       const taskId = threadId ? await findTaskByThread(threadId) : null;
       let trigger: Trigger | null = null;
       let inputs: RoutineInputs | undefined;
-      if (taskId && shown !== undefined) {
+      if (taskId) {
         const task = await Task.get(taskId);
-        const approval = await task.approveEventRoutine(
+        const approval = await task.handleTriggerApproval(
           { kind: 'slack_user', userId },
           triggerId,
-          shown,
+          { shown },
         );
-        if (approval.status === 'refused' && approval.reason === 'stale_card') {
-          // An outdated card can never approve anything again, so it says so where it stands and loses its buttons.
-          const stale = nothingApprovedCard({ reason: 'stale_card' }, userId);
-          await updateTaskApprovalMessage(taskId, body, stale.text, stale.blocks);
-          return;
-        }
-        if (approval.status === 'refused') {
+        // A refusal from a card without a digest is read from the proposal as it is now, below.
+        if (shown !== undefined && approval.status === 'refused') {
+          if (approval.reason === 'stale_card') {
+            // An outdated card can never approve anything again, so it says so where it stands and loses its buttons.
+            const stale = nothingApprovedCard({ reason: 'stale_card' }, userId);
+            await updateTaskApprovalMessage(taskId, body, stale.text, stale.blocks);
+            return;
+          }
           // The card stays: the proposal is still pending, and the right person may yet approve it.
-          await tell(routineRefusalText(approval));
+          await tell(triggerRefusalText(approval));
           return;
         }
         if (approval.status === 'approved') {
           trigger = approval.trigger;
           inputs = approval;
         }
-      } else if (taskId) {
-        const task = await Task.get(taskId);
-        trigger = await task.handleTriggerApproval(userId, triggerId);
       } else {
         logger.warn(
           'Server',
@@ -249,7 +233,7 @@ export function registerTriggerApprovalHandlers(boltApp: Pick<App, 'action' | 'v
   });
 
   boltApp.view<ViewSubmitAction>(APPROVE_TRIGGER, async (args) => {
-    const submission = await receiveTriggerWindow(args);
+    const submission = await receiveTriggerWindow(args, proposalWindowOrigin);
     if (!submission) return;
     const { origin, userId, edit, tellSubmitter } = submission;
     logger.server(`Trigger ${origin.trigger_id} approval submitted by ${userId}`);
@@ -265,19 +249,13 @@ export function registerTriggerApprovalHandlers(boltApp: Pick<App, 'action' | 'v
       }
       const mayChange = await isInternalEditor(userId);
       task = await Task.get(taskId);
-      const approval = await task.approveTriggerWithEdit(
+      const approval = await task.handleTriggerApproval(
         { kind: 'slack_user', userId },
         origin.trigger_id,
-        origin.digest,
-        edit,
-        mayChange,
+        { shown: origin.digest, edit, mayChange },
       );
       if (approval.status === 'refused') {
-        await tellSubmitter(
-          approval.reason === 'may_not_change'
-            ? CHANGE_NEEDS_MEMBER_TEXT
-            : routineRefusalText(approval),
-        );
+        await tellSubmitter(triggerRefusalText(approval));
         return;
       }
       if (approval.status === 'not_pending') {
@@ -335,19 +313,18 @@ export function registerTriggerApprovalHandlers(boltApp: Pick<App, 'action' | 'v
   });
 
   boltApp.view<ViewSubmitAction>(EDIT_TRIGGER, async (args) => {
-    const submission = await receiveTriggerWindow(args);
+    const submission = await receiveTriggerWindow(args, triggerWindowOrigin);
     if (!submission) return;
     const { origin, userId, edit, tellSubmitter } = submission;
 
     try {
+      const opening = await editOpening(origin.trigger_id, editPlace(origin.channel, userId));
+      if (opening.status !== 'open') {
+        await tellSubmitter(NOT_CHANGED_TEXT[opening.status]);
+        return;
+      }
       const mayChange = await isInternalEditor(userId);
-      const result = await editLiveTrigger(
-        origin.trigger_id,
-        origin.digest,
-        edit,
-        mayChange,
-        editPlace(origin.channel, userId),
-      );
+      const result = await editLiveTrigger(origin.trigger_id, edit, mayChange);
       if (result.status !== 'changed') {
         await tellSubmitter(NOT_CHANGED_TEXT[result.status]);
         return;
