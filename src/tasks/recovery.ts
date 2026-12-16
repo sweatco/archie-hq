@@ -22,6 +22,7 @@ import { findTaskIdsByStatus } from './persistence.js';
 import { logger } from '../system/logger.js';
 import { getIsShuttingDown } from '../system/shutdown.js';
 import { AGENT_PROMPTS } from '../agents/prompts.js';
+import { PAUSE_OUTCOMES } from './outcomes.js';
 import type { Task } from './task.js';
 
 // ============================================================================
@@ -182,6 +183,7 @@ async function triggerRecovery(task: Task): Promise<void> {
         cancelReminder(task);
       }
       await task.stop();
+      await task.reportOutcome('failed', PAUSE_OUTCOMES.stalled);
     } else {
       // Nuclear: reset recovery counter before stop
       task.recoveryAttempts = 0;

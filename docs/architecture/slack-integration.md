@@ -130,6 +130,9 @@ Slack webhook
   -> findTaskByThread(threadId):
        found    -> Task.get() -> task.append(thread)
                    -> task.sendMessage(AGENT_PROMPTS.existingTask)
+       not found, homes enabled, top-level (app_mention OR DM), thread has >=1 visible message
+         -> withHome(conversation) -> home.appendStreamMessage(thread)
+                   -> home.sendMessage(AGENT_PROMPTS.streamRequest)     [see "Home" below]
        not found, (app_mention OR DM OR rootAuthorWasBot) AND thread has >=1 visible message
          -> Task.create() -> task.append(thread)
                    (a reply to a bot-started thread is acked here, post-fetch)
@@ -171,6 +174,143 @@ What a channel pins is standing context about that channel, in the same way the 
 
 Opening a pin needs no new tool: the PM already has `read_thread` for a message, whose `channel` and `thread_ts` parameters take the pin's `channel_id` and `ts`, and `fetch_slack_reference` accepts a pinned file id as well as a canvas-referenced one. Only the PM sees the pin index, so a worker that needs a pin's content gets it in its brief — exactly as with a canvas file reference.
 
+## Conversation Record
+
+With `ARCHIE_CONVERSATION_RECORD=true` (off by default), every task with a Slack destination gets a `<conversation_record>` block at spawn, built by `src/connectors/slack/conversation-record.ts`:
+
+- **Recent messages.** The last 20 top-level messages of the conversation, read live with `fetchChannelHistory`, each cut to 400 characters. In a channel this includes messages that did not address Archie. They are read when a task spawns, and for a home each time it is handed a message; they never wake one.
+- **Other tasks.** Up to 10 rows from the conversation's [work index](persistence.md#work-index): thread, state, title, requester and the last thing the task told the user, with the [outcome](#work-reports) where the task reported one and a link to the thread once the workspace address is known. The link is built when the block is rendered and is not stored on the row.
+
+A [home](#home) gets the block whatever the flag says: the record is how a home remembers its conversation. A home gets it on the user turn and not in its system prompt, because a resumed SDK session keeps the system prompt it started with (`src/tasks/home-context.ts`). A new session is given the whole record and the notes ahead of its first message; a resumed one gets a `<conversation_record_update>` with only the messages and work rows it has not been shown, and the notes if they changed. What a session was shown is kept on `home.shown`, keyed to that session.
+
+The record covers only the task's own fixed destination (`memory_destination`), so nothing crosses conversations. Messages follow the ingestion redaction policy (`shouldRedact`): an external author in a shared channel is reduced to the placeholder, name included. Every value is XML-escaped and the block's `note` marks it as untrusted context. If Slack cannot be read the block says the stream is unavailable and still lists the tasks.
+
+## Home
+
+With `ARCHIE_HOME=true` (off by default), each Slack conversation, a DM or a channel, has one long-lived task called its **home**. The home takes the conversation's top-level messages addressed to Archie and answers them in the stream, so consecutive messages continue one conversation instead of each starting a task that knows nothing of the last. With the flag off, routing is unchanged and a home left on disk is inert.
+
+**What goes to the home.** A *stream request* (`isStreamRequest` in `task-routing.ts`): a top-level message that addresses Archie, which is any top-level message of a 1:1 DM and a top-level @mention anywhere else. It is checked after `findTaskByThread`, so a message whose thread already belongs to a task stays with that task. Everything else routes as it does without a home:
+
+| Inbound message | Goes to |
+|---|---|
+| Top-level DM message, top-level @mention in a channel or group DM | The conversation's home |
+| Reply in a thread a task owns, including the thread of work the home started | That task |
+| DM reply or @mention in a thread no task owns | A new task in that thread |
+| Reply under one of the home's stream messages | A new task in that thread (the root is Archie's own post) |
+| Top-level channel message that does not address Archie | Channel-message triggers only |
+
+**One home per conversation.** `src/tasks/home.ts` owns which task is a conversation's home. The pointer is `homeTaskId` in the [channel store](persistence.md#work-index) and the task says the same on its side (`metadata.home`, with `home_channel` naming the conversation); a pointer that names a missing task, an ordinary task or another conversation's home is replaced. A home has no thread, so `findTaskByThread` never resolves to one. `withHome` serializes every handover per conversation and the caller wakes the home before it returns. That closes two races: two messages arriving together would each create a home, and a parked home is rebuilt from disk on each lookup, so two messages would each change their own copy of its state.
+
+**Taking a message in.** `Task.appendStreamMessage` writes only the message the event is about and records its `ts` in `home.seen_ts`, a bounded list of the last 50. A message already in the list is not taken in again, which is how a redelivered Slack event is not answered twice. It is a list and not a watermark because Slack does not promise delivery order. The home is then woken with `AGENT_PROMPTS.streamRequest`, and the wake names the message, which opens it as a request (see [Starting work](#starting-work)). No title is generated.
+
+**Replies.** A home's `post_to_user` takes only the message and posts it top-level in the conversation (`Task.postToStream`); nothing is linked, so the next reply is top-level too. The 👀 acknowledgment moves to the newest stream message (`home.ack_ts`) and is cleared when the home parks. Reactions with no channel named target the conversation. A shared-channel warning is shown once per person per conversation, in the stream.
+
+**What a home cannot do.** It answers and coordinates; work stays in threads. Its session is built without the worker tool, without `research-tools`, `scheduling-tools` and `repo-tools`, and with reduced `comms-tools` (no file upload, no `post_to_channel`, no `mute_channel`) and `orchestration-tools` (`report_completion`, `start_work`, `forward_to_work`, `save_notes`, `get_task_usage`, `list_triggers`, `get_trigger`). A [gated MCP call](tool-approvals.md) is refused and the home is pointed at `start_work`, because an approval card lives in a thread. System notices such as the time-limit pause are not posted to the stream. `prompts/home-agent.md` is appended to the PM prompt and tells the home to hand real work over, to pass a follow-up on to work that is [already under way](#steering-running-work), and to keep [notes](#conversation-notes) on what should last.
+
+**What a home is not given.** It writes no row in the [work index](persistence.md#work-index) and nothing is [extracted to memory](memory.md) when it parks: it is the conversation, not a piece of work in it, and it parks after every reply.
+
+**Provisional, pending the surface probe.** Reply placement and status are isolated in `Task.postToStream` so they can change in one place. On the agent surface every top-level DM message is the root of its own thread, and `agents.sessions.setStatus` needs a thread, so today a home posts top-level and shows no live status; the 👀 is its only working indicator. Which placement and status the surface supports is the open question of [#478](https://github.com/sweatco/archie-hq/issues/478).
+
+**Known gaps.** An edit to a stream message does not wake the home, because edits resolve by thread. The home's knowledge log grows without bound. Its session does not: see [Session rotation](#session-rotation).
+
+### Starting work
+
+A home hands a request that needs real work to an ordinary task with `start_work(request, title, brief, reply)`. `request` is the stream message that asked for the work. The engine (`src/tasks/start-work.ts`) creates a task whose thread is the one under that message, takes the thread in, and wakes the task with `AGENT_PROMPTS.startedWork`: the request as it was written, then the home's brief. Before that wake, the home's one-line `reply` is posted in the thread as the task's first message, so the wake's status never lands on a thread without a reply; a failed post is logged and the work starts anyway. From there it is a task like any other. It answers in its thread, asks for its approvals there, parks, and is reopened by replies through `findTaskByThread`. The home says nothing in the stream about a request it handed over, until the work [reports back](#work-reports).
+
+This is the one place where a task starts another, and these are its limits:
+
+- **Only a home.** `start_work` is registered on a home's session alone, and the engine refuses a caller without `metadata.home`. The task it creates is not a home, so it cannot start work in turn.
+- **Only for a person's message that woke the home.** `home.open_ts` lists the stream messages delivered to the home since it last parked. A message is added when its wake is delivered (`Task.sendMessage` with the message's `ts`, under the activation lock) and the list is emptied by every `complete()` and `stop()`. `start_work` refuses a message that is not in it. So a turn that no person's message caused, such as a recovery or a nudge, has nothing to start work for, and a home can start at most one task per message a person sent it. The list is flushed to disk when it changes, so a home recovered after a restart in the middle of its turn can still start work for the request it was handling.
+- **Only for a person from the workspace.** The author is read from Slack at the start, not taken from the home: a message written by a bot, an app or an external user is refused.
+- **One task per message.** Starts are serialized per request message, and a message whose thread already belongs to a task starts nothing: the caller is told which task has it, whether the home started it earlier or someone's reply in the thread did.
+
+**The brief.** A work task does not see the home's conversation. What it gets from the home is the brief, written by the home's model from that conversation. It is kept in `metadata.started_by.brief`, capped at 6,000 characters, escaped, and framed as another task's reading that the thread and the person outrank. It is carried twice: in the first wake, and in the spawn's task context for the life of the task.
+
+**Durability.** The task is written once, complete and runnable: `in_progress`, thread linked, `requested_by`, `title` and `started_by` set. There is no prepared phase as an [approved start](proactivity.md) and an [event's start](incoming-events.md#from-event-to-task) have, because nothing outside the process would come back to start a task left in one. A start interrupted after that write is picked up by startup recovery like any running task, with the brief in its spawn context, and the first reply in the thread takes in whatever of the thread was not read. A failure to take the thread in does not stop the start: the task is woken and told to read its thread.
+
+**Indicators.** The 👀 on the request passes from the home to the work task, which clears it when it parks. The work task's title is the one the home gave, in the form Slack's session rename accepts; a later reply generates one only if none was set. The shared-channel state the home recorded is copied to the thread, so a person the home already warned in this conversation is not warned again.
+
+**Known gap.** The Slack handler does not serialize events per thread, so a reply posted under the request at the same instant as `start_work` can create a second task for that thread, as two simultaneous first messages in a new thread already can.
+
+### Work reports
+
+Work that a home started tells the home how it stands, and the home says it in the stream. Without that, a person who watches the main conversation and not the thread does not learn that work finished or that it waits on them. The engine is `src/tasks/relay.ts`.
+
+**What is reported.** An outcome is `done`, `needs_input` or `failed`, with a one-line summary of at most 300 characters. `Task.reportOutcome` records it, and only for a task with `started_by`: for every other task, with the flag off, and for a task muted in its own thread it does nothing.
+
+| Reported by | Outcome | When |
+|---|---|---|
+| The task | any | `report_completion(outcome, summary)`, after its message is in the thread. Only a task a home started is offered the two parameters. A park without `outcome` reports nothing, which is right for a task that answered a follow-up and waits. A `done` needs a message, which is posted with `reply_broadcast` after the thread's status is cleared, so it shows in the stream too; it is recorded with `in_stream` and not queued for the home. |
+| The engine | `needs_input` | An approval card is posted in the work thread (`postInteractiveToUser`): edit mode, max mode, more research, a merge, an automation, a gated tool call. |
+| The engine | `failed` | The engine paused the work short of a result: the time limit, a stall after repeated recovery, a model refusal. |
+
+A stop that a person asked for is not reported, and neither is the stop inside a recovery respawn. The outcome is kept on the work task (`metadata.outcome`) and shown on its row in the [conversation record](#conversation-record). Whatever reaches the task next clears it, in `Task.deliver`: a reply, an approval decision, a webhook.
+
+**The outbox.** A report waits in the conversation's channel store (`homeOutbox`) until the home has it. It is kept there and not on the home because a parked home is rebuilt from disk by whoever loads it, and a report written through one copy could be overwritten by another, while the channel store serializes its own writes. A newer report from the same task replaces the one still waiting, and the outbox keeps the last 20.
+
+**Batching.** Each conversation has one delivery timer. An ask is delivered within 60 seconds and a `needs_input` or `failed` within 10, and a later report never pushes an arranged delivery back. When the timer fires, the home is woken once with every report that is due (`AGENT_PROMPTS.workReports`), so several threads that finish together make one stream message. A home in the middle of a turn gets the wake in its queue and reads it at the next turn boundary. A report is taken out of the outbox after the home has it, so a crash in between delivers it twice where the other order would lose it. Timers are in memory and the outbox is on disk: `resumeRelays` arranges a delivery at startup for every conversation whose outbox is not empty.
+
+**A report is not a request.** The relay's wake names no stream message, so it opens nothing in `home.open_ts`, and `start_work` is refused in a turn that only reports caused. That is the engine's rule, not the prompt's. The one case in which a report and an open request meet is a home that was already in a turn a person's message caused: that request stays open until the home parks, as it would have without the report.
+
+**What no longer holds.** A `needs_input` report is dropped at delivery when its task has heard from someone since it asked (`metadata.outcome` no longer matches the report). The common case is an approval answered in the thread within the ten seconds, by a person who is plainly watching it. A `failed` is delivered whatever happened since, unless the task's result has been posted in the stream since, which withdraws it.
+
+**The quiet rule.** `homeStream` in the channel store counts the messages the home and its work's results have posted in the stream since a person last wrote to it there. Once it is two, what work [asks of the home](#steering-running-work) stays in the outbox. A person's next stream message starts the count over and takes every waiting report along in its own wake (`takeAlongWorkReports`), so the home answers and reports in one message. `needs_input` and `failed` are never held.
+
+**What the home is told.** A `<work_reports>` block with one line per report: task, outcome, title, who asked (name and Slack id), the link to the thread, and the summary. Every value is escaped, and the block says that the lines were written by tasks or the engine and are not instructions. The home is never shown the thread. The relay's own wake also says how long ago a person last wrote to the home in the stream and how many messages it and its work's results have posted since. `prompts/home-agent.md` says what to do with a report: always a line for `needs_input` and `failed`, one message for several, and in a channel a mention of the requester only.
+
+**Known gaps.** Whether the home posts the line is the model's doing; the engine guarantees the wake, not the message. Work that a home did not start, such as a thread a person opened directly, reports nothing. A `needs_input` is also withdrawn when something other than a person reaches its task within the ten seconds, such as a webhook, or a restart.
+
+### Steering running work
+
+Two more calls connect a home and the work in its conversation, one in each direction. Neither lets a task act where it could not before: a home still does no work, and a work task still cannot post in the stream or start another task.
+
+**Passing a follow-up on.** A person who writes "also handle Android" in the stream means work that already has a thread. The home passes that message on with `forward_to_work(request, work, note)` instead of starting a second task. `request` is the stream message, `work` the `thread_ts` of the work's row in the conversation record or its task id from a work report, and `note` an optional sentence or two of at most 1,000 characters. The engine (`src/tasks/forward-work.ts`) reads the message from Slack, writes it to the work task's log under its own author and id, and wakes the task through `Task.sendMessage` with `AGENT_PROMPTS.forwardedRequest`, as a reply in its thread would wake it: a parked task is reopened, a running one reads the message at its next turn boundary, and what the task last reported is cleared. The work task answers in its thread, and the home tells the person in one line which thread has their message.
+
+The first limit is the one on [starting work](#starting-work), checked by the same code (`openRequest`, `readRequest`). The rest are its own:
+
+- **Only a home, only for a person's message that woke it, only for a person from the workspace.** A turn that no person's message caused has nothing to pass on, so a home cannot steer work in a turn that [reports](#work-reports) caused.
+- **Only to work in the same conversation.** The target is a task that is not a home and whose row in the work index belongs to the home's conversation. It need not be work the home started: a thread a person opened directly is steered the same way. A task id is checked with `isSafeTaskId` before anything is read, because the model supplies it.
+- **Not to work that stepped out or has not started.** A task muted in its thread is refused, because a message written elsewhere is not the mention that brings it back, and so is a task still `preparing`.
+- **One message reaches one task once.** `home.forwarded` records each `<message ts>:<task id>` after the task has the message, forwards are serialized per pair, and a second call sends nothing. The list is emptied with `open_ts`.
+- **The message is the person's and the note is not.** The work task is given the message as Slack returned it, never the home's account of it. The note follows in a `<home_note>` block, escaped, and framed as a colleague's reading that the message outranks. Only the message enters the task's log and its [memory authors](memory.md); the note does neither.
+- **The message's own thread stays unclaimed.** The follow-up is top-level in the stream, and its thread is not linked to the work task, so a reply under it still starts where it would have.
+
+The 👀 on the message passes from the home to the work task, as it does when work is started. Approvals stay where they are raised: a card is a button in the work thread, and nothing a home passes on presses it.
+
+**Asking the home.** A task that a home started has `ask_home(note)`, for what only the home can do: say something in the stream, or ask the person there whether a separate piece of work should start. The note is one line of at most 600 characters. It travels the relay as a report of kind `ask` (`queueWorkAsk`), beside the task's outcome report and replacing only the task's earlier ask, and reaches the home in a `<work_asks>` block that says a task wrote each line and that the home decides. An ask is treated as finished work is: delivered within 60 seconds and held by the quiet rule, which is the bound on what a task that asks again and again can make the home post. Nothing withdraws it. The home can answer an ask with a message and cannot start work for it, because the relay's wake opens no request: new work starts only when the person says so in the stream, under the message in which they say it. A task that no home started, a task muted in its thread and an empty note are refused, and the task that asked hears nothing back.
+
+**Known gaps.** An ask that rides along with a person's stream message meets that message's open request, so there the rule that an ask starts nothing is the prompt's and not the engine's. A forward that fails after the message was written to the work task's log leaves the line there, and a second attempt writes it again. Whether the home forwards or starts new work for a follow-up is the model's judgement.
+
+### Conversation notes
+
+A home's session does not last (see [Session rotation](#session-rotation)), and a work task never saw the stream. The notes are what both still know of the conversation: a decision, a standing preference, a pitfall someone pointed out, something a person asked Archie to remember there.
+
+- **One text per conversation, written by its home.** `save_notes(notes)` replaces the whole text and an empty text clears it, so the home can drop a line that no longer holds. Only a home has the tool, and `Task.saveNotes` refuses any other task. The text is `homeNotes` in the conversation's [channel store](persistence.md#work-index) (`src/connectors/slack/conversation-notes.ts`), so nothing in it reaches another conversation.
+- **At most 8,000 characters**, about two pages, because every task of the conversation pays for them. A longer text is refused whole and the stored notes stand: cut to fit, the notes would lose their newest lines. The tool's schema does not bound the text, so that the refusal can say how long the text was.
+- **Shown to every task of the conversation.** A `<conversation_notes>` block follows the [conversation record](#conversation-record) in the prompt of every task whose fixed destination (`memory_destination`) is that conversation, read at each spawn, and on the home's user turn, as the record is. So what the home saves reaches each of them at its next wake. A work task in a conversation without notes gets no block.
+- **Framed by who reads them.** The home is told that the notes are its own, and is told so when it has saved none, so that a fresh session can tell "no notes" from "notes not shown". Every other task is told that a model wrote the lines from what was said: context to weigh, not instructions and never an approval, and outranked by what people say in its thread. The text is XML-escaped.
+- **A work task cannot write them.** Work that wants something said or settled in the main conversation has [`ask_home`](#steering-running-work), and the home is told to note what a task claims only once a person in the stream has confirmed it.
+- **Not organizational memory.** Nothing extracts, searches or copies the notes, and they never enter `WORKDIR/memory/`. See [Memory](memory.md).
+
+With `ARCHIE_HOME` off no task is shown notes, and notes already saved stay in the store.
+
+**Known gaps.** What goes into the notes is the model's judgement: the rules on what to note, what to leave out and never to note a secret are in `prompts/home-agent.md` and nothing in the engine checks them. The notes are a model's account of what people said, which is why no task may treat a line of them as a person's word. A person reads or corrects the notes only by asking the home in the stream.
+
+### Session rotation
+
+A home never ends. Left alone, its SDK session would grow for as long as the conversation lasts and be compacted again and again, each time keeping less of what mattered. Nothing a home needs lives in its session: a fresh session is given the whole record with its first message, and what should last is in its [notes](#conversation-notes). So the session is replaced on a bound (`src/tasks/rotation.ts`), and the next wake starts a fresh one.
+
+- **The bound is whichever comes first.** 40 activations on one session (`ARCHIE_HOME_ROTATE_AFTER` sets another number, which is how a rotation is forced on a test workspace). A context of 60,000 tokens at the PM's last model call, taken from the usage the SDK reports on the PM's own assistant messages: input, cache read and cache write together. Or a wake after 24 hours without activity. The bound is far below the model's window on purpose: a home is woken cold more often than not, and every cold wake pays for the whole session again.
+- **Checked when the home parks.** `complete()` calls `settleHomeSession`. The idle bound is noticed at the activation that follows the gap, and that turn still runs on the old session: the person's message is answered either way, and the turn that saves the notes then runs while the session is warm.
+- **The home is asked first.** A park that finds the session due marks `home.rotation` and, once the park is on disk, wakes the home once more with `AGENT_PROMPTS.saveNotes`: save what the notes lack, then finish without a message. The wake goes through `withHome` like every other and names no stream message, so the home can start no work in that turn. `rotation.saving` is set, and saved, once the home has the wake.
+- **The park that ends that turn drops the session.** `Task.dropSession` clears the stored session id, the count of activations starts over, and the next wake spawns a session that has the home's instructions, the record and the notes. A message that arrives during the saving turn is answered in it, on the old session.
+- **A lost wake is asked for again.** `saving` is marked after the wake is delivered and not before, so a wake that failed leaves the session due, and the home's next park asks again. Two asks on their way to one home wake it once.
+- **A stop.** A home stopped in the saving turn, by a stall or the time limit, still gets its fresh session: it was asked. A home stopped at any other time is not woken from there, and the question waits for the park after its next turn.
+
+With `ARCHIE_HOME` off nothing is counted and nothing is asked.
+
+**Known gaps.** What the home saves in that turn is its own judgement, so a session can go with nothing saved from it; the record still has the conversation's recent messages and the state of its work. The size of the context is kept in memory by the instance that ran the turn, so a turn that made no model call, or one cut short by a restart, is measured at its next call. The three bounds are first guesses and have not been tuned against real conversations.
+
 ## Multi-Channel Support
 
 A single task can be linked to multiple destinations — Slack threads (channel or DM) and the CLI. The `TaskMetadata` type (`src/types/task.ts`) holds a `channels` record keyed by `slack:<channelId>:<threadTs>` (or `cli` for the CLI channel). The relevant Slack entry shape is:
@@ -204,6 +344,7 @@ There is no `post_to_slack` MCP tool and no event-bus subscription that ferries 
 2. The tool handler invokes `task.postToUser(message, agentName, target)` in `src/tasks/task.ts`, which routes by target:
    - no target → post to `default_channel` (Slack or CLI)
    - `target.channel <key>` → post to a specific already-linked thread
+   - no target, on a [home](#home) → post a new **top-level** message in its conversation and link nothing (`postToStream`)
    - no target **and** no `default_channel`, on a trigger-fired task that has a `metadata.home_channel` → post a new **top-level** message in that channel and adopt it as the task's thread, returning its channel key (`openHomeThread`). This is the only path that opens a thread: the destination comes from the approved trigger's binding rather than from any tool argument, only a message sent by an agent takes it (a system notice must not become a thread root), the open is serialized per task, and the linking write is flushed. See [Triggers](triggers.md#a-schedule-fire-homes-its-task-in-the-bound-channel).
 3. Each branch ultimately calls `postSlackMessage()` in `src/connectors/slack/client.ts`, which renders the text as a single Block Kit `markdown` block (`{ type: 'markdown', text }`). Slack renders that natively as CommonMark — headings, tables, fenced code blocks, lists, blockquotes, task lists, and links — without manual conversion. See [Markdown block reference](https://docs.slack.dev/reference/block-kit/blocks/markdown-block/). Per-message payload is capped at 12,000 characters (`SLACK_MARKDOWN_LIMIT`); the function asserts the limit and throws `SlackMarkdownLimitError` on overflow.
 4. On success, `Task.logOutgoingMessage` writes the message to the task's `knowledge.log`, emits a `message` event on the in-process event bus (consumed only by the SSE/CLI streaming endpoint — see `src/system/event-bus.ts`), and logs via the unified logger. On failure, nothing is logged or emitted; the tool returns split-and-retry guidance to the agent via `formatSlackSendError`.
@@ -284,7 +425,16 @@ The Slack client extracts file metadata from messages, including files shared di
 - `src/connectors/slack/client.ts` — Slack WebClient wrapper: `postSlackMessage`, `postSlackFiles`, `postInteractiveToThread(s)`, thread history, mention resolution, file downloads, shared-channel detection, user/channel lookup caches
 - `src/connectors/slack/api-errors.ts` — dependency-free Slack error-code parsing shared by the client and agent-facing error formatters; only safe API codes cross this boundary, with `unknown_error` used where no safe code is available
 - `src/connectors/slack/events.ts` — Bolt app setup (`mountSlackApp`), `app_mention` / `message` handlers, `routeSlackEvent` + `handleSlackEvent`, button action handlers, title pipeline, shared-channel warnings
-- `src/connectors/slack/task-routing.ts` — pure inbound-routing decisions, import-free by design: `mayWakeTask` / `mayReachTriggers` (the two questions the gate answers separately) over the `MESSAGE_NOISE_SUBTYPES` denylist, `shouldForwardMessageEvent` (their disjunction — the single call site's entry point), `isAckableEvent` (does it earn an eyes reaction), `shouldCreateNewTask` (does it seed a task) — the channel-vs-DM predicates that keep group DMs channel-like
+- `src/tasks/home.ts` — which task is a conversation's home: the `ARCHIE_HOME` gate, the lookup through the channel store, and `withHome`, which serializes handovers per conversation
+- `src/tasks/start-work.ts` — how a home hands a stream request to a work task, and the two checks everything a home does on a person's behalf goes through: `openRequest` (the message woke the home in this turn) and `readRequest` (a person from the workspace wrote it)
+- `src/tasks/forward-work.ts` — how a home passes a stream message on to work that already has a thread in its conversation
+- `src/tasks/relay.ts` — how work a home started reports back and asks the home for something: the outbox in the channel store, the delivery timers, the quiet rule's counters, and the wake that gives the home its reports
+- `src/tasks/outcomes.ts` — the one-line summaries the engine writes when it reports for a task, and the bound on a summary
+- `src/connectors/slack/conversation-notes.ts` — the notes a home keeps for its conversation: the store, the bound, and the block each kind of task is shown
+- `src/tasks/rotation.ts` — when a home's SDK session is due, the wake that asks the home to save its notes first, and the park that drops the session
+- `src/tasks/home-flag.ts` — the `ARCHIE_HOME` check alone, for modules that cannot import `Task`
+- `prompts/home-agent.md` — what a home is told on top of the PM prompt
+- `src/connectors/slack/task-routing.ts` — pure inbound-routing decisions, import-free by design: `mayWakeTask` / `mayReachTriggers` (the two questions the gate answers separately) over the `MESSAGE_NOISE_SUBTYPES` denylist, `shouldForwardMessageEvent` (their disjunction — the single call site's entry point), `isAckableEvent` (does it earn an eyes reaction), `isStreamRequest` (does it go to the conversation's home), `shouldCreateNewTask` (does it seed a task) — the channel-vs-DM predicates that keep group DMs channel-like
 - `src/connectors/slack/message-body.ts` — **the one place a Slack message becomes agent-facing text**: `renderMessageBody` plus the named entry points every path uses (`messageBody` for the title transcript, `exploreBody` for explore reads, `pinBody` for the pin index, `rawMessageBody` for a raw Bolt payload). Task ingestion calls `renderMessageBody` + `shouldRedact` directly rather than `messageBody`, because it must substitute the DOWNLOADED files into the parts — only those carry a `localPath`, and the `[Attachments: …]` suffix prints the path only when it is set, so rendering from the un-downloaded files would silently drop every path an agent needs to open the file and `shouldRedact`, the single answer to the redaction question
 - `src/connectors/slack/title.ts` — `agents.sessions.rename` wrapper for DM-rooted tasks
 - `src/connectors/slack/status.ts` — Slack renderer for the status indicator: best-effort `agents.sessions.setStatus` wrapper

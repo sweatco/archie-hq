@@ -195,8 +195,14 @@ export interface RecoverableInputGenerator {
    * After refusal, `replayUuids` limits replay to SDK-confirmed cancellations.
    */
   reset(prefix?: string, replayUuids?: readonly string[]): void;
-  /** Create a new generator instance (call for each attempt) */
-  generator(): AsyncGenerator<SDKUserMessageInput, void, void>;
+  /**
+   * Create a new generator instance (call for each attempt).
+   *
+   * `prepare`, when given, rewrites each message as it is handed over, knowing the uuid it goes out under. It must not throw. A replay after `reset` starts again from the message as it was queued.
+   */
+  generator(
+    prepare?: (content: string, uuid: string) => Promise<string>,
+  ): AsyncGenerator<SDKUserMessageInput, void, void>;
 }
 
 /**
@@ -236,13 +242,20 @@ export function createRecoverableInputGenerator(
       }
     },
 
-    async *generator(): AsyncGenerator<SDKUserMessageInput, void, void> {
+    async *generator(
+      prepare?: (content: string, uuid: string) => Promise<string>,
+    ): AsyncGenerator<SDKUserMessageInput, void, void> {
       while (!queue.isStopped()) {
         try {
           const msg = await queue.nextMessage();
           const input = formatMessageAsInput(msg, sessionId);
           consumed.push(input);
-          yield input;
+          yield prepare
+            ? {
+                ...input,
+                message: { ...input.message, content: await prepare(msg.content, input.uuid) },
+              }
+            : input;
         } catch (error) {
           // Queue was stopped, exit the generator
           if (queue.isStopped()) {

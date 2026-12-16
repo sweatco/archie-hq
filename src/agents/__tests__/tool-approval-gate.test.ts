@@ -310,6 +310,20 @@ describe('createToolApprovalHooks', () => {
     expect(denialReason(result)).toContain('already waiting for approval');
   });
 
+  // A home has no thread for the card. The call must fail closed, and the agent must not be told a request was posted or that it will be reactivated: nothing will ever wake it for this.
+  it('denies an ask-tier call from a task that cannot hold an approval', async () => {
+    const result = await runGate(
+      { requestApproval: async () => 'unavailable' },
+      tool('retry_workflow_run'),
+      {},
+    );
+    expect(isDeny(result)).toBe(true);
+    expect(denialReason(result)).toContain('only be requested from a work thread');
+    expect(denialReason(result)).toContain('Nothing ran and nothing was posted');
+    expect(denialReason(result)).toContain('start_work');
+    expect(denialReason(result)).not.toContain('reactivated');
+  });
+
   // Server and tool names reach the gate as model-supplied strings, so a
   // prototype hit must not be mistaken for a policy.
   it('does not treat inherited properties as policy', async () => {

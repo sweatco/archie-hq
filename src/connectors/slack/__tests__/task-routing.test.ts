@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   shouldCreateNewTask,
   isAckableEvent,
+  isStreamRequest,
   shouldForwardMessageEvent,
   isContentBearingSubtype,
   mayWakeTask,
@@ -33,6 +34,39 @@ describe('shouldCreateNewTask', () => {
     expect(shouldCreateNewTask('message', 'C123', true, true)).toBe(false);
     expect(shouldCreateNewTask('app_mention', 'C123', true, true)).toBe(true);
     expect(shouldCreateNewTask('message', 'D123', true, true)).toBe(true);
+  });
+});
+
+describe('isStreamRequest', () => {
+  it('is any top-level message of a 1:1 DM', () => {
+    expect(isStreamRequest({ type: 'message', channel: 'D123', ts: '1' })).toBe(true);
+  });
+
+  it('is a top-level @mention in a channel or a group DM', () => {
+    expect(isStreamRequest({ type: 'app_mention', channel: 'C123', ts: '1' })).toBe(true);
+    expect(isStreamRequest({ type: 'app_mention', channel: 'G0ABC', ts: '1' })).toBe(true);
+  });
+
+  // Slack sets `thread_ts` equal to `ts` on a thread's root once it has replies: still the top-level message, not a reply to itself.
+  it('is a root message that carries its own ts as thread_ts', () => {
+    expect(isStreamRequest({ type: 'message', channel: 'D123', ts: '1', thread_ts: '1' })).toBe(
+      true,
+    );
+  });
+
+  // A reply inside a thread is work: it goes to the task that owns the thread, or starts one there.
+  it('is not a reply inside a thread, addressed or not', () => {
+    expect(isStreamRequest({ type: 'message', channel: 'D123', ts: '2', thread_ts: '1' })).toBe(
+      false,
+    );
+    expect(isStreamRequest({ type: 'app_mention', channel: 'C123', ts: '2', thread_ts: '1' })).toBe(
+      false,
+    );
+  });
+
+  it('is not a top-level channel message that does not address Archie', () => {
+    expect(isStreamRequest({ type: 'message', channel: 'C123', ts: '1' })).toBe(false);
+    expect(isStreamRequest({ type: 'message', channel: 'G0ABC', ts: '1' })).toBe(false);
   });
 });
 

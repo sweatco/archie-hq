@@ -12,6 +12,8 @@ export type TestToolHandler = (args: unknown, extra?: unknown) => Promise<TestTo
 interface RegisteredTestTool {
   description?: string;
   inputKeys: string[];
+  /** Whether the tool's input schema takes `args`: for a rule that lives in the schema, which `callback` goes around. */
+  accepts: (args: unknown) => boolean;
   callback: TestToolHandler;
 }
 
@@ -40,6 +42,8 @@ export function registeredMcpTools(
         name,
         {
           inputKeys,
+          accepts: (args: unknown) =>
+            z.object((shape ?? {}) as z.ZodRawShape).safeParse(args).success,
           description: typeof description === 'string' ? description : undefined,
           callback: async (args: unknown, extra: unknown = {}) =>
             toolResultSchema.parse(await invoke(args, extra)),

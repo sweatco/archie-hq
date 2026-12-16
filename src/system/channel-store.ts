@@ -19,6 +19,7 @@ import { existsSync } from 'fs';
 import { mkdir, readFile, writeFile, rename } from 'fs/promises';
 import { WORKDIR } from './workdir.js';
 import { logger } from './logger.js';
+import type { WorkOutcome } from '../types/task.js';
 
 /** Directory holding per-channel JSON stores for Slack. */
 export const SLACK_CHANNELS_DIR = join(WORKDIR, 'slack', 'channels');
@@ -55,6 +56,49 @@ export interface ChannelPinEntry {
   permalink?: string;
 }
 
+/** One task of this conversation. Derived from task metadata by `src/tasks/work-index.ts`, which is its only writer. */
+export interface ChannelWorkRow {
+  taskId: string;
+  threadTs: string;
+  title?: string;
+  /** `waiting` is parked after a reply and waiting on a person, not "finished". */
+  state: 'working' | 'waiting' | 'stopped';
+  requestedBy?: string;
+  updatedAt: string;
+  lastReply?: string;
+  /** How the work stands, while the task's last report still holds. Only on work a home started. */
+  outcome?: WorkOutcome;
+  /** The outcome is a result the task posted in the main conversation itself. */
+  outcomeInStream?: true;
+}
+
+/**
+ * What a work task sent to the conversation's home and the home has not been given yet. `taskId` and `at` identify it.
+ *
+ * `state` is the outcome of the task's work, or `ask` when the task asks the home for something only the home can do; `summary` is then the ask.
+ */
+export interface ChannelWorkReport {
+  taskId: string;
+  state: WorkOutcome | 'ask';
+  summary: string;
+  at: string;
+}
+
+/** What the relay counts about a conversation's stream, to keep the home quiet when nobody is answering it. */
+export interface ChannelStreamCounters {
+  /** ISO time of the last stream message a person addressed to the home. */
+  lastRequestAt?: string;
+  /** Messages the home has posted in the stream since then. */
+  postsSince: number;
+}
+
+/** The notes a conversation's home keeps about it, as one text. `src/connectors/slack/conversation-notes.ts` is the only writer. */
+export interface ChannelNotes {
+  text: string;
+  /** ISO time of the last save. */
+  updatedAt: string;
+}
+
 export interface ChannelStore {
   canvases: ChannelCanvasEntry[];
   /** file_id → true once an adopt/ignore announcement has been posted. */
@@ -67,6 +111,17 @@ export interface ChannelStore {
   pinsCheckedAt?: number;
   /** How many pins passed the trust gate before the display cap, so the prompt block can disclose what the CAP hid — never what the gate refused. */
   pinsEligible?: number;
+  /** Work index: the conversation's tasks, newest first. */
+  work?: ChannelWorkRow[];
+  /** Epoch ms of the last rebuild of `work` from task metadata. Absent until the first one. */
+  workRebuiltAt?: number;
+  /** Task id of this conversation's home. `src/tasks/home.ts` is its only writer. */
+  homeTaskId?: string;
+  /** Reports from work tasks that the home has not been given yet, oldest first. `src/tasks/relay.ts` is the only writer of this and of `homeStream`. */
+  homeOutbox?: ChannelWorkReport[];
+  homeStream?: ChannelStreamCounters;
+  /** What the home keeps about the conversation across its sessions. Absent until the home saves something. */
+  homeNotes?: ChannelNotes;
 }
 
 function emptyStore(): ChannelStore {
