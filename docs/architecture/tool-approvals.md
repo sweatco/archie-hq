@@ -121,13 +121,11 @@ agent calls mcp__tramline__retry_workflow_run { id: "226284f5…" }
 
 ## Editing before approving
 
-**Approve** opens a window instead of approving at once when the call's input is an object of 1–25 arguments, at most 20,000 characters as JSON, with at least one editable argument. Only then is the raw input stored in the pending slot. No plugin config is involved. Any other call is approved by the click itself.
+**Approve** opens a window when the call's input can be edited: an object of 1–25 arguments, at most 20,000 characters as JSON, with at least one editable value (text or JSON up to 3,000 characters, a number or a boolean); the rest are shown read-only. Only then is the raw input stored in the pending slot. Any other call is approved by the click itself.
 
-The window has one field per top-level argument: text up to 3000 characters, plain decimal numbers, booleans, and arrays or objects as JSON up to 3000 characters. Anything else is shown read-only. A submission changes values only, never which arguments exist, and is validated before the window closes.
+A submission changes values, never which arguments exist. Unchanged, it is a plain approval. Changed, it grants the edited call's digest only: the agent is woken with the edited arguments and its retry passes the unchanged hook. Only a confirmed member of this workspace may change a value, and the finding records the editor and each changed argument.
 
-Submitting with nothing changed is a plain approval. Submitting a change grants the edited call's digest only; the original stays ungranted. The hook is unchanged: the agent is woken with the full edited arguments and retries, and the retry passes because its digest has a grant. The finding records the editor and each changed argument. Only members of this workspace may change a value: an external or guest user, one Slack cannot look up, or anyone while the home workspace is unknown is told so and nothing is granted.
-
-The window is Slack's alone. The CLI/API path keeps plain approve and deny for an editable call: it calls the same `handleToolCallApproval` without an edit, which grants exactly the call as requested.
+The CLI/API path has no window: it calls the same `handleToolCallApproval` without an edit.
 
 ## Who may approve
 
@@ -145,12 +143,12 @@ Resolution has the same surfaces as every other gate: Slack buttons, and the CLI
 ## Relevant source files
 
 - `src/agents/tool-approval-gate.ts` — tiers, classification, digest, rendering/sanitization, hook factory
-- `src/agents/tool-call-edit.ts` — which arguments are editable, parsing the entered values, describing an edit
+- `src/agents/tool-call-edit.ts` — the editable arguments and the values entered for them
 - `src/system/plugin-loader.ts` — `loadMcpJson` / `parseServerPolicy` (strict validation, throws on a malformed policy)
 - `src/agents/registry.ts` — `buildPmDef` (unions every server's policy onto the session; `deny` → `disallowedTools` via `deniedToolNames`)
-- `src/tasks/task.ts` — `requestToolApproval`, `consumeToolApproval`, `handleToolCallApproval` (plain, or with the window's edit) / `…Denial`
+- `src/tasks/task.ts` — `requestToolApproval`, `consumeToolApproval`, `handleToolCallApproval` / `…Denial`
 - `src/types/task.ts` — `pending_tool_approval`, `approved_tool_calls`, `ApprovedToolCall`
-- `src/connectors/slack/tool-approval-handlers.ts` — `registerToolApprovalHandlers`: the buttons, and the handlers that open the approval window and take its submission
+- `src/connectors/slack/tool-approval-handlers.ts` — `registerToolApprovalHandlers`: the buttons and the approval window
 - `src/connectors/slack/approval-views.ts` — the approval window and the card texts
 - `src/agents/spawn.ts` — hook wiring (only when some server declares a policy) and the tool-description capture
 - Tests: `src/agents/__tests__/tool-approval-gate.test.ts`, `src/agents/__tests__/tool-call-edit.test.ts`, `src/agents/__tests__/registry-mcp-policy.test.ts`, `src/tasks/__tests__/tool-approval.test.ts`, `src/connectors/slack/__tests__/approval-views.test.ts`, `src/connectors/slack/__tests__/tool-approval-handlers.test.ts`, `src/system/__tests__/plugin-loader.test.ts`

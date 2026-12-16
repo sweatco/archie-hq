@@ -3331,7 +3331,7 @@ function linkedInputNames(triggers: Trigger[]): Map<string, string> {
 function createShowTriggersTool(task: Task) {
   return tool(
     'show_triggers',
-    "Post a panel in this conversation that lists the triggers visible from it, scoped like `list_triggers`: what each does, when it runs and where it delivers. Each approved trigger has an Edit button, which opens a window to change its summary and instructions. Use it when someone asks to see or list their automations, and don't repeat the panel's content in your reply. Use `list_triggers` when you only need to read the triggers yourself.",
+    "Post a panel listing the triggers `list_triggers` returns, with an Edit button on each approved one for its summary and instructions. Use it when someone asks to see or list their automations, and don't repeat the panel in your reply. To read the triggers yourself, use `list_triggers`.",
     {
       ids: z.array(z.string()).optional().describe('Show only these triggers.'),
     },
