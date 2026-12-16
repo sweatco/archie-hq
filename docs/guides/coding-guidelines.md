@@ -69,15 +69,17 @@ Small duplication can be clearer than coupling unrelated behavior. Extract when 
 
 Rely on the code first: add a comment or document change only when a reader needs it, and keep it minimal.
 
-Comments explain a surprising constraint, dependency limitation, ordering requirement or intentional tradeoff. They do not restate a name or narrate assignments and branches. Existing incident rationale is valuable when it explains behavior that would otherwise look unnecessary. Prefer a focused explanation beside that behavior and link longer architecture or operational detail.
+Comments explain a surprising constraint, dependency limitation, ordering requirement or intentional tradeoff. They do not restate a name or narrate assignments and branches. Existing incident rationale is valuable when it explains behavior that would otherwise look unnecessary. Prefer a focused explanation beside that behavior and link longer architecture or operational detail. Keep the chat and iteration history out of comments, commit messages and PR text: describe what the code does and why, not how the change evolved.
 
-Update the owning architecture or guide document in the same change when a contract, lifecycle or operating assumption changes. Keep agent instructions focused on actionable repository-specific rules. Maintain each rule in one canonical place and link to it from other tools. Keep Markdown paragraphs and bullets on single source lines, as the repository already requires.
+Update the owning architecture or guide document in the same change when a contract, lifecycle or operating assumption changes. Keep agent instructions focused on actionable repository-specific rules. Add a rule only when it is non-obvious, was needed more than once and names a concrete action; describe traps to avoid, not the code's structure. During other work, propose a new rule in the PR description instead of editing the instructions. Maintain each rule in one canonical place and link to it from other tools. Keep Markdown paragraphs and bullets on single source lines, as the repository already requires.
 
 ### 10. Review behavior and understanding before completion
 
 Keep each change coherent: a reviewer should be able to connect the problem, implementation and verification without reading the chat. Separate broad formatting or unrelated refactors. Remove imports, helpers and paths made obsolete by the change.
 
-Test observable behavior and meaningful boundaries. For a bug, use a regression that reproduces the failure when practical, and name the issue number beside it. For a refactor, preserve behavior and check affected callers. Avoid tests that reproduce the implementation, mock away the relevant boundary or assert private organization solely to reach a coverage target. Do not add tests for prose, mechanical formatting or other changes with no behavioral contract.
+Test observable behavior and meaningful boundaries. For a bug, reproduce the failure through the running path before changing code and rerun the same reproduction after the fix. Use a regression that reproduces the failure when practical, and name the issue number beside it. For a refactor, preserve behavior and check affected callers. Avoid tests that reproduce the implementation, mock away the relevant boundary or assert private organization solely to reach a coverage target. Do not add tests for prose, mechanical formatting or other changes with no behavioral contract.
+
+Do not edit eval cases, graders or E2E scenarios to make a behavior change pass. When their expectations are wrong or missing, report it and change them in a separate PR.
 
 Use focused checks during iteration and run `npm run check` before a code PR: formatting verification, lint, typecheck, build and tests, plus the relevant running path when behavior warrants it. Use the repository's E2E skill for live verification. Report actual results and gaps. Passing tests establish only the behavior exercised; they do not establish human readability.
 

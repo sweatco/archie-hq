@@ -25,7 +25,10 @@ rest. Setup and commands live in README.md / CONTRIBUTING.md.
 <!-- What you actually checked, honestly. The static checks (format, lint, typecheck, build,
      tests) and — the part CI can't see — that the running app still works end
      to end for the path you touched. If you couldn't run something (no API key,
-     no integration access), say so plainly rather than implying it passed. -->
+     no integration access), say so plainly rather than implying it passed.
+     For a bug fix, show the reproduction and its result before and after. For a
+     change to a Slack or CLI surface, add before and after screenshots with
+     private data removed. -->
 
 <!-- ## Deployment & follow-ups (optional)
      Anything an operator must do before/after merge (redeploy, re-import the
