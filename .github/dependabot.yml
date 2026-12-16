@@ -13,6 +13,9 @@ updates:
       interval: 'weekly'
       day: 'monday'
     open-pull-requests-limit: 10
+    # Matches min-release-age in .npmrc.
+    cooldown:
+      default-days: 3
     labels:
       - 'dependencies'
     groups:
@@ -29,6 +32,9 @@ updates:
       interval: 'weekly'
       day: 'monday'
     open-pull-requests-limit: 10
+    # Matches min-release-age in .npmrc.
+    cooldown:
+      default-days: 3
     labels:
       - 'dependencies'
     groups:

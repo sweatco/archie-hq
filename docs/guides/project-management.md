@@ -72,6 +72,7 @@ Follow this routine unprompted. The user owns priorities, scope and acceptance. 
 Rules that always apply:
 
 - **Approval:** each GitHub mutation, Git remote write or release needs explicit approval in the current chat. Prepare related edits as one concrete, reviewable batch. An approved automation may run its defined rules; its setup authorizes nothing broader.
+- **Analysis:** read an issue with all its comments and linked issues and PRs. Treat a root cause or implementation sketch written there as a claim: trace the code path yourself before relying on it. Analysis ends with a proposal, not an implementation.
 - **Human decisions:** issue closures and scope changes need a recorded human decision.
 - **Access:** follow [the access rules](project-access-and-automation.md#who-may-write) before any upstream access. Only a `sweatco/archie-hq` checkout writes tracking records.
 - **Restraint:** respect analysis-only and no-recording requests. Pending tracking approval must not block otherwise authorized work.
