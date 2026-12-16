@@ -8,7 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ModalView } from '@slack/web-api';
 
 vi.mock('../client.js', () => ({
-  getSlackClient: vi.fn(),
+  createFailFastSlackClient: vi.fn(),
   getUserInfo: vi.fn(),
   isExternalUser: vi.fn(),
   isInternalMemoryUser: vi.fn(),
@@ -22,7 +22,7 @@ vi.mock('../../../system/logger.js', () => ({
 
 import { registerToolApprovalHandlers } from '../tool-approval-handlers.js';
 import {
-  getSlackClient,
+  createFailFastSlackClient,
   getUserInfo,
   isExternalUser,
   isInternalMemoryUser,
@@ -146,7 +146,7 @@ beforeEach(() => {
   actions.clear();
   views.clear();
   openView.mockResolvedValue({});
-  vi.mocked(getSlackClient).mockReturnValue({ views: { open: openView } } as never);
+  vi.mocked(createFailFastSlackClient).mockReturnValue({ views: { open: openView } } as never);
   vi.mocked(getUserInfo).mockResolvedValue({ realName: 'Ada Lovelace' } as never);
   vi.mocked(isExternalUser).mockReturnValue(false);
   vi.mocked(isInternalMemoryUser).mockReturnValue(true);
@@ -167,6 +167,7 @@ describe('Approve clicked', () => {
 
     expect(loadMetadata).toHaveBeenCalledWith(TASK_ID);
     expect(Task.get).not.toHaveBeenCalled();
+    expect(createFailFastSlackClient).toHaveBeenCalledExactlyOnceWith(3000);
     expect(opened().trigger_id).toBe('trigger-1');
     expect(opened().view.callback_id).toBe('approve_tool_call');
     expect(origin()).toEqual(ORIGIN);

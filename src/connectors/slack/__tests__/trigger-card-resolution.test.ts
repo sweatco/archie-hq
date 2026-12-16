@@ -54,7 +54,7 @@ vi.mock('../client.js', () => ({
   getUserInfo: vi.fn(),
   isInternalMemoryUser: vi.fn().mockReturnValue(true),
   postEphemeral: vi.fn(),
-  getSlackClient: vi.fn(),
+  createFailFastSlackClient: vi.fn(),
 }));
 
 const { loadTrigger, deleteTrigger, enableProposedTrigger, withdrawPendingTrigger } = vi.hoisted(
@@ -123,7 +123,7 @@ vi.mock('../../../system/logger.js', () => ({
 }));
 
 import { registerTriggerApprovalHandlers } from '../trigger-approval-handlers.js';
-import { getSlackClient, isInternalMemoryUser, postEphemeral } from '../client.js';
+import { createFailFastSlackClient, isInternalMemoryUser, postEphemeral } from '../client.js';
 import type { ModalView } from '@slack/web-api';
 import type { TriggerApproval } from '../../../system/routine-approval.js';
 import { routineDigest } from '../../../system/routine-review.js';
@@ -199,7 +199,7 @@ beforeEach(() => {
   findTaskByThread.mockResolvedValue(undefined);
   loadTrigger.mockResolvedValue(null);
   vi.mocked(isInternalMemoryUser).mockReturnValue(true);
-  vi.mocked(getSlackClient).mockReturnValue({ views: { open: openView } } as never);
+  vi.mocked(createFailFastSlackClient).mockReturnValue({ views: { open: openView } } as never);
   registerTriggerApprovalHandlers(boltApp as never);
 });
 

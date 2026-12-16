@@ -8,9 +8,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ModalView } from '@slack/web-api';
 
 vi.mock('../client.js', () => ({
+  createFailFastSlackClient: vi.fn(),
   fetchChannelIsPrivate: vi.fn(),
   fetchMessage: vi.fn(),
-  getSlackClient: vi.fn(),
   getUserInfo: vi.fn(),
   isInternalMemoryUser: vi.fn(),
   postEphemeral: vi.fn(),
@@ -38,9 +38,9 @@ vi.mock('../../../system/logger.js', () => ({
 import { registerTriggerApprovalHandlers } from '../trigger-approval-handlers.js';
 import { NOT_CHANGED_TEXT } from '../approval-views.js';
 import {
+  createFailFastSlackClient,
   fetchChannelIsPrivate,
   fetchMessage,
-  getSlackClient,
   getUserInfo,
   isInternalMemoryUser,
   postEphemeral,
@@ -130,7 +130,7 @@ beforeEach(() => {
   actions.clear();
   views.clear();
   openView.mockResolvedValue({});
-  vi.mocked(getSlackClient).mockReturnValue({ views: { open: openView } } as never);
+  vi.mocked(createFailFastSlackClient).mockReturnValue({ views: { open: openView } } as never);
   vi.mocked(getUserInfo).mockResolvedValue({ realName: 'Ada Lovelace' } as never);
   vi.mocked(isInternalMemoryUser).mockReturnValue(true);
   vi.mocked(Task.get).mockResolvedValue(task as never);

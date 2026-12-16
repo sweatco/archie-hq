@@ -5,7 +5,12 @@ import type { ModalView } from '@slack/web-api';
 import { logger } from '../../system/logger.js';
 import { Task } from '../../tasks/task.js';
 import { WINDOW_NOT_OPENED_TEXT, type CardPlace } from './approval-views.js';
-import { getSlackClient, getUserInfo, isInternalMemoryUser, postEphemeral } from './client.js';
+import {
+  createFailFastSlackClient,
+  getUserInfo,
+  isInternalMemoryUser,
+  postEphemeral,
+} from './client.js';
 
 export type ButtonClick = BlockAction<ButtonAction>;
 export type Tell = (text: string) => Promise<void>;
@@ -36,7 +41,7 @@ export async function openWindow(
   notOpenedText = WINDOW_NOT_OPENED_TEXT,
 ): Promise<void> {
   try {
-    await getSlackClient().views.open({ trigger_id: interactionTriggerId, view });
+    await createFailFastSlackClient(3000).views.open({ trigger_id: interactionTriggerId, view });
   } catch (error) {
     logger.error('Server', 'Error opening an approval window', error);
     await tellClicker(notOpenedText);
