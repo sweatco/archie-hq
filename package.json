@@ -27,7 +27,7 @@
     "e2e:prepare": "tsx tools/e2e/prepare-worktree.ts",
     "docker:dev": "docker compose up --build",
     "docker:stop": "docker compose down",
-    "test": "vitest run --reporter=verbose",
+    "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage"
   },
