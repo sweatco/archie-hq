@@ -2,7 +2,7 @@
 
 Incoming events let a system other than Slack or GitHub tell Archie that something happened. A sender posts a JSON webhook to a callback URL. Archie authenticates it, records it durably, and later hands it to whatever acts on it.
 
-**Status:** the receiver, the inbox, the dispatcher and event routines are implemented behind `ARCHIE_INCOMING_EVENTS`, which is off by default. An event starts a Task only for a routine linked to its input. A person can set a routine up in Slack with a new input, which they then own, connect a sender, and ask Archie which inputs exist and what became of each delivery. The feature design is in the [incoming events plan](../plans/20261116-incoming-events-shared-receiver.md).
+**Status:** the receiver, the inbox, the dispatcher and event routines are implemented behind `ARCHIE_INCOMING_EVENTS`, which is off by default. An event starts a Task only for a routine linked to its input. A person can set a routine up in Slack with new inputs, which they then own, connect a sender, and ask Archie which inputs exist and what became of each delivery. The feature design is in the [incoming events plan](../plans/20261116-incoming-events-shared-receiver.md).
 
 The inbox is in `src/incoming/`. The routine consumer is `src/system/routine-consumer.ts`, beside the trigger code it uses.
 
@@ -57,7 +57,7 @@ The inbox is its own SQLite file, `WORKDIR/incoming/state.sqlite`, in a director
 | `inputs` | State, authentication scheme, secret references, filter, linked routines, owner, purpose |
 | `receipts` | One row per event key: digest, outcome, conflict count |
 | `payloads` | The raw body, only while a handoff is pending |
-| `handoffs` | One row per receipt and consumer: state, reason, lease, attempts, reservation |
+| `handoffs` | One row per receipt and consumer: state, reason, lease, attempts, reservation, hold |
 
 The schema is versioned and migrates forward when the file is opened. An older binary refuses a newer file.
 
@@ -75,6 +75,7 @@ A consumer is the code that acts on an event. It implements two functions, defin
 
 The dispatcher is one loop per process. It polls every second and delivers one handoff at a time.
 
+- **Hold:** an accepted handoff may set `hold_until`. Until then, no other pending handoff of the same consumer is claimed, so a held one uses up no attempts and history shows it as received. See [One Task at a time](#one-task-at-a-time).
 - **Lease:** a claim sets a token and a five-minute lease. Saving progress, releasing and finishing all require the token, so a holder that lost its lease records nothing.
 - **Time limit:** a handler still running when its lease ends counts as a failed attempt.
 - **Retry:** a failed attempt waits 1, 5, 15, then 30 minutes. The fifth failure is final, so a handoff is given up after 51 minutes of waiting plus the time its attempts took.
@@ -92,7 +93,7 @@ Every handoff that ends any way other than `accepted` records why:
 
 ## Event routines
 
-An event routine is an ordinary [trigger](triggers.md) with one `incoming_event` condition, which names an input and may add its own filter. The routine's binding is where the result goes.
+An event routine is an ordinary [trigger](triggers.md) with one to five `incoming_event` conditions, each naming a different input and each with its own optional filter. The routine's binding is where the result goes.
 
 Two things must hold before a routine receives anything:
 
@@ -107,19 +108,19 @@ One function, `routineMayUseInput` in `src/incoming/access.ts`, answers "may thi
 
 A proposal asks for a new input, with a purpose, or names one the operator made. Nothing is written to the inbox, and no key exists, until a person approves.
 
-The approval card is a review: the source, its owner, the filter, the audience and the instructions in full. Its Approve button carries a digest of what the card shows.
+The approval card is a review: each source with its owner and filter, the audience and the instructions in full. Its Approve button carries a digest of what the card shows.
 
 | The proposal names | Who approves | Result |
 |---|---|---|
 | A new input | A member of the workspace | The input is created with that person as owner; the routine is enabled and linked |
-| An input someone owns | Anyone | Refused when proposed: a routine gets its own input |
+| An input someone owns | Anyone | Refused when proposed: an input gets one routine |
 | An operator-made input | A member of the workspace | The routine is enabled; the operator links it |
 | Any | A guest, or a person from another organisation | Refused |
 
 - **A refusal is told to the approver alone.** The card stays, because the right person may still approve it.
 - **An edit retires the earlier card.** The proposal records where its newest review card was posted (`Trigger.review_card`). When an edit posts a new card, the earlier one is rewritten to say it is out of date and loses its buttons. Other triggers keep their earlier cards, as [triggers](triggers.md#while-a-proposal-is-pending) describes.
 - **An outdated card that is still clickable refuses.** That happens when retiring it failed. The digest is compared with the proposal when the button is clicked and again inside the trigger store's lock, so an edit that lands in between is not approved unseen. The click then retires the card.
-- **A new input stays only if its routine was enabled.** The approval creates the input, then enables the routine. When the routine is not enabled, because a denial, an edit or another click came first, the input is removed again. A crash between the two steps leaves an input with no routine: its owner deletes it from **Settings**, or the operator from the CLI.
+- **A new input stays only if its routine was enabled.** The approval creates every new input, then enables the routine. If creating one fails, or the routine is not enabled because a denial, an edit or another click came first, the inputs it created are removed again. A crash between the two steps leaves an input with no routine: its owner deletes it from **Settings**, or the operator from the CLI.
 - **A channel shared with another organisation is refused,** at proposal and at approval. The check is the existing `isChannelShared`, which answers "not shared" when Slack cannot be asked, and it does not run again after approval ([#453](https://github.com/sweatco/archie-hq/issues/453)).
 - **The operator approves through the API** with the same reference. An input it creates has no owner.
 - **After approval, trigger rules apply.** An edit can still change a routine's event filter without the owner ([#452](https://github.com/sweatco/archie-hq/issues/452)). An approved trigger that takes no events cannot be edited into an event routine. A Task that an event started cannot edit or delete any trigger, because the sender's text is in its context; a person asks for that in another thread.
@@ -128,7 +129,7 @@ The pure parts are in `src/system/routine-review.ts`: the card, the digest and t
 
 ### Connecting a sender
 
-When an approval links a routine to an input the approver manages, the approval line keeps a **Settings** button. Everyone in the conversation sees it. The button carries an id only, and each click is checked against the input as it is then: only the owner gets a window, anyone else is told who owns the input, and only they see that.
+When an approval links a routine to inputs the approver manages, the approval line keeps a **Settings** button for each, labelled `Settings: <purpose>` when there are several. Everyone in the conversation sees it. The button carries an id only, and each click is checked against the input as it is then: only the owner gets a window, anyone else is told who owns the input, and only they see that.
 
 **Settings** opens a window with the callback URL, the key behind a **Show key** button, the connection status, **Pause** or **Resume**, **Rotate key** and **Delete**. These do what the CLI's commands do. A rotation replaces the key at once: the old one stops working from the next delivery, and the window shows the new one. The URL is built from `ARCHIE_PUBLIC_URL`; without it the window shows the path alone. A menu sets which of the three ways the input accepts, after a confirmation: deliveries sent the old way are refused from then on. The key stays the same; after leaving **URL** the window suggests a rotation, because the old URL held the key.
 
@@ -157,11 +158,17 @@ History tells a delivery as received, handed off, delivered, skipped or uncertai
 2. **Live check.** At dispatch, the input must be enabled and still list the routine, and the routine must be enabled and still name the input.
 3. **Reserve.** A run slot is taken from the daily allowance that all triggers share, and the new Task's id is saved as the handoff's reservation, in one step.
 4. **Prepare.** The event is written as `incoming-event.json` in the Task's folder. Then the Task's metadata is written with status `preparing`, homed in the routine's conversation.
-5. **Start.** The live check runs again, the Task flips to `in_progress`, and the PM gets its instruction.
+5. **Start.** The live check runs again, the Task flips to `in_progress`, and the PM gets its instruction. Its context names the input: `an incoming event from input “<purpose>” (<input id>)`.
 
 Each step is safe to repeat. A retry finds the reservation, continues the same Task and takes no second slot. A Task that already started is accepted without a second instruction. A start whose first wake fails is undone, so the retry starts the Task. After a crash in mid-start, the retry waits for the interrupted attempt's lease to end, up to five minutes.
 
 The Task opens its own thread with its first post, as a [schedule fire](triggers.md#a-schedule-fire-homes-its-task-in-the-bound-channel) does.
+
+### One Task at a time
+
+Every event still starts its own Task, but a routine's Tasks do not run side by side, so each finds the trigger directory as the previous one left it. Accepting a handoff sets its `hold_until` to now plus the Task time limit (`getTaskTimeoutMs()`, 60 minutes by default), and the dispatcher passes over the routine's later events while the hold is live. A handoff still being handled holds them too, through its lease, and a retry whose Task has already ended sets no hold. `releaseRoutineHoldsOnTaskEnd` in `routine-consumer.ts` clears it when the Task first completes or stops; a hold nobody clears lapses at its time. A reply that reopens the Task does not hold the routine again. When recovery restarts a Task (stop, then respawn), the stop releases the hold, so the next event's Task can start beside it.
+
+The cost is throughput: a routine handles one event per Task run, and a burst waits in the inbox. Schedule and message fires take no hold and can still overlap.
 
 ### The event stays in its file
 
@@ -178,6 +185,7 @@ The instruction names the event file and says its content is untrusted data, nev
 | Routine unlinked | Skipped | Its next post, file share and memory write are refused |
 
 - **Skip reasons:** `routine_paused`, `routine_deleted`, `routine_changed`, `routine_unlinked`, `input_paused`, `input_deleted`, `triggers_disabled`, `destination_unreachable`, `daily_cap`.
+- **Deleting a routine deletes the inputs set up for it in Slack,** those with an owner, so their senders get `410`. An input the operator made stays.
 - **A skip leaves no Task.** A Task that an earlier attempt prepared is removed with its event file, and its run slot goes back to the daily allowance. The sweep does the same for handoffs the inbox ended by itself.
 - **A channel that Slack could not be asked about is not a skip.** The attempt fails and is retried. Only a channel that Slack reports missing or archived pauses the routine and skips the event as `destination_unreachable`.
 - **Timing.** A stopped routine's waiting work is skipped at its next attempt, which can be 30 minutes away. The body stays in the inbox until then.
@@ -235,12 +243,13 @@ The callback is public and authenticates every request itself. `/api` has no rou
 
 ## Limits
 
-These are starting defaults, named constants in `receiver.ts`, `store.ts` and `dispatcher.ts`.
+These are starting defaults, named constants in `receiver.ts`, `store.ts` and `dispatcher.ts`, and `ROUTINE_INPUTS_MAX` in `src/agents/tools.ts`.
 
 | Limit | Value |
 |---|---|
 | Request body | 1 MiB |
 | Bodies waiting for handoff | 100 MiB per input, 1 GiB in total |
+| Inputs per routine | 5 |
 | Attempts per handoff | 5, each limited to 5 minutes |
 | Unfinished handoff | Failed after 7 days |
 | Settled receipt | Removed after 30 days |
@@ -248,6 +257,7 @@ These are starting defaults, named constants in `receiver.ts`, `store.ts` and `d
 
 ## Not built yet
 
+- Adding an input to an approved routine from Slack ([#537](https://github.com/sweatco/archie-hq/issues/537)).
 - Proactivity as a second consumer ([#406](https://github.com/sweatco/archie-hq/issues/406)).
 - Choosing which event fields a Task receives ([#451](https://github.com/sweatco/archie-hq/issues/451)), and how long the event file is kept ([#407](https://github.com/sweatco/archie-hq/issues/407)).
 - An overlap of two keys during rotation ([#449](https://github.com/sweatco/archie-hq/issues/449)), matching a delivery against the input as committed ([#450](https://github.com/sweatco/archie-hq/issues/450)), and an audit log of input changes ([#454](https://github.com/sweatco/archie-hq/issues/454)).

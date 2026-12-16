@@ -35,7 +35,7 @@ Pruning is part of each fire's job, including yours: drop what no longer matters
 
 ## You may not be the only fire running
 
-Fires overlap. A task stays open while anyone is still replying to it, so an earlier fire's task can still be live — with its own agent holding the same directory read-write — while yours is working. Nothing locks the directory or separates one fire's files from another's.
+Fires started by incoming events start one at a time: the next waits until the previous one's first run ends, so the directory is as that fire left it. Schedule and message fires overlap. A task stays open while anyone is still replying to it, so an earlier fire's task can still be live — with its own agent holding the same directory read-write — while yours is working. Nothing locks the directory or separates one fire's files from another's.
 
 So prefer adding a new file, or appending to an existing one, over rewriting a file in place. When you do rewrite or prune, re-read the file immediately before you write it rather than acting on something you read earlier in the turn, and accept that a rewrite can still lose a concurrent fire's edit. That is the trade for having no lock — it is worth knowing about rather than being surprised by.
 
