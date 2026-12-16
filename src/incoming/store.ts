@@ -513,18 +513,23 @@ export class IncomingStore {
     });
   }
 
-  /** Returns whether the lease was held. A receipt's last finish also deletes its body, atomically. */
+  /**
+   * Returns whether the lease was held. A receipt's last finish also deletes its body, atomically.
+   * An accepted handoff's `holdUntil` keeps its consumer's other pending handoffs unclaimed until then.
+   */
   finishHandoff(
     id: string,
     token: string,
     state: 'accepted' | 'skipped' | 'failed',
     reason: string | null = null,
+    holdUntil = 0,
   ): boolean {
     return inTransaction(this.db, () => {
       const finished = this.row(
-        'UPDATE handoffs SET state=?,reason=?,token=NULL,lease_until=0 WHERE id=? AND token=? RETURNING receipt_id',
+        'UPDATE handoffs SET state=?,reason=?,token=NULL,lease_until=0,hold_until=? WHERE id=? AND token=? RETURNING receipt_id',
         state,
         reason,
+        holdUntil,
         id,
         token,
       );
@@ -532,6 +537,10 @@ export class IncomingStore {
       this.settleReceipt(String(finished.receipt_id));
       return true;
     });
+  }
+
+  releaseHold(id: string): void {
+    this.run('UPDATE handoffs SET hold_until=0 WHERE id=? AND hold_until>0', id);
   }
 
   abandonedReservations(consumerKind: string): Array<{ handoffId: string; reservation: string }> {
@@ -671,13 +680,15 @@ export class IncomingStore {
     });
   }
 
-  /** Chosen from the due index in its own order; the body is read only for the chosen handoff. */
+  /** Chosen from the due index in its own order, past consumers under a hold or a live lease; the body is read only for the chosen handoff. */
   private dueHandoffId(now: number): string | null {
     const next = this.row(
-      `SELECT id FROM handoffs
-        WHERE state='pending' AND due_at<=? AND lease_until<=?
+      `SELECT id FROM handoffs h
+        WHERE state='pending' AND due_at<=?1 AND lease_until<=?1
+          AND NOT EXISTS (SELECT 1 FROM handoffs busy
+                           WHERE busy.consumer_kind=h.consumer_kind AND busy.consumer_id=h.consumer_id
+                             AND (busy.hold_until>?1 OR busy.lease_until>?1))
         ORDER BY due_at, lease_until, rowid LIMIT 1`,
-      now,
       now,
     );
     return next ? String(next.id) : null;

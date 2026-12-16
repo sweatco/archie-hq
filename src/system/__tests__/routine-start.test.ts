@@ -55,15 +55,17 @@ vi.mock('../../connectors/slack/channel-pins.js', async (original) => ({
 }));
 
 import { MessageQueue } from '../../agents/message-queue.js';
-import { setOpenInbox } from '../../incoming/access.js';
+import { setInputServices, setOpenInbox } from '../../incoming/access.js';
 import { IncomingDispatcher, type DispatchPolicy } from '../../incoming/dispatcher.js';
+import { vaultInputSecrets } from '../../incoming/secrets.js';
 import { IncomingStore } from '../../incoming/store.js';
 import { loadMetadata, getSharedPath, getTaskPath } from '../../tasks/persistence.js';
-import { Task, activeTasks } from '../../tasks/task.js';
+import { Task, activeTasks, getTaskTimeoutMs } from '../../tasks/task.js';
 import { expectDefined } from '../../test-support/assertions.js';
 import type { TaskMetadata } from '../../types/task.js';
 import type { Trigger, TriggerBinding } from '../../types/trigger.js';
-import { routineConsumer } from '../routine-consumer.js';
+import { emitEvent } from '../event-bus.js';
+import { releaseRoutineHoldsOnTaskEnd, routineConsumer } from '../routine-consumer.js';
 import {
   dailyFireCount,
   deindexTrigger,
@@ -259,6 +261,7 @@ describe('a handoff for a linked routine', () => {
     const eventPath = join(getSharedPath(task.task_id), 'incoming-event.json');
     expect(readFileSync(eventPath, 'utf8')).toBe(EVENT);
     const brief = expectDefined(task.triggered_start).brief;
+    expect(brief).toContain(`(an incoming event from input ${INPUT_ID})`);
     expect(brief).toContain(PROMPT);
     expect(brief).toContain(eventPath);
     expect(brief).toContain('untrusted data');
@@ -660,6 +663,7 @@ describe('a handoff the inbox ends by itself', () => {
     await routine();
     deliver('msg_1');
     await dispatch();
+    store.releaseHold(expectDefined(inbox().handoffs[0]).id);
     const used = dailyFireCount();
     deliver('msg_2');
     vi.spyOn(Task.prototype, 'startTriggered').mockRejectedValueOnce(new Error('process stopped'));
@@ -813,4 +817,106 @@ describe('a Task an event started, once it runs', () => {
     expect(fixture.post).toHaveBeenCalledTimes(2);
     expect(fixture.files).toHaveBeenCalledTimes(1);
   });
+});
+
+describe('the hold on an event routine', () => {
+  let stopListening: () => void = () => {};
+
+  beforeEach(() => {
+    setInputServices({ store, secrets: vaultInputSecrets(join(WORKDIR, 'secrets')) });
+    stopListening = releaseRoutineHoldsOnTaskEnd();
+  });
+  afterEach(() => {
+    stopListening();
+    setInputServices(null);
+  });
+
+  function holds(): unknown[] {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return db
+        .prepare('SELECT hold_until FROM handoffs ORDER BY rowid')
+        .all()
+        .map((row) => row.hold_until);
+    } finally {
+      db.close();
+    }
+  }
+
+  /** The listener reads the Task's metadata before it releases; this waits until it has. */
+  async function released(index: number): Promise<void> {
+    for (let turn = 0; turn < 100 && holds()[index] !== 0; turn++)
+      await new Promise((resolve) => setImmediate(resolve));
+    expect(holds()[index]).toBe(0);
+  }
+
+  /** One event's Task has started; a second event waits behind it. */
+  async function firstRunning(): Promise<Task> {
+    await routine();
+    deliver('msg_1');
+    await dispatch();
+    deliver('msg_2');
+    await dispatch();
+    expect(holds()).toEqual([now + getTaskTimeoutMs(), 0]);
+    expect(taskIds()).toHaveLength(1);
+    return Task.get((await onlyTask()).task_id);
+  }
+
+  it.each<[string, (task: Task) => Promise<void>]>([
+    ['completes', (task) => task.complete()],
+    ['stops', (task) => task.stop()],
+  ])('lets the next event start its Task once the first Task %s', async (_name, end) => {
+    const first = await firstRunning();
+
+    await end(first);
+    await released(0);
+    await dispatch();
+
+    expect(taskIds()).toHaveLength(2);
+    expect(inbox().handoffs.map((handoff) => handoff.state)).toEqual(['accepted', 'accepted']);
+  });
+
+  it('is not set by a retry whose Task already ended', async () => {
+    await routine();
+    deliver();
+    const start = Task.prototype.startTriggered;
+    vi.spyOn(Task.prototype, 'startTriggered').mockImplementationOnce(async function (this: Task) {
+      await start.call(this);
+      throw new Error('process stopped');
+    });
+    await dispatch();
+    expect(inbox().handoffs).toMatchObject([{ state: 'pending', attempts: 1 }]);
+    await (await Task.get(expectDefined(reservedTaskId()))).complete();
+
+    now += 1000;
+    await dispatch();
+
+    expect(inbox().handoffs).toMatchObject([{ state: 'accepted', attempts: 2 }]);
+    expect(holds()).toEqual([0]);
+  });
+
+  it('is kept when a Task no event started ends', async () => {
+    const first = await firstRunning();
+
+    emitEvent('task:completed', 'task-20261121-0900-other1');
+    emitEvent('task:resumed', first.taskId);
+    for (let turn = 0; turn < 10; turn++) await new Promise((resolve) => setImmediate(resolve));
+    await dispatch();
+
+    expect(holds()[0]).toBe(now + getTaskTimeoutMs());
+    expect(taskIds()).toHaveLength(1);
+  });
+});
+
+it('names the input by its purpose in the brief', async () => {
+  const db = new DatabaseSync(dbPath);
+  db.prepare("UPDATE inputs SET purpose='Build finished' WHERE id=?").run(INPUT_ID);
+  db.close();
+  await routine();
+  deliver();
+  await dispatch();
+
+  expect(expectDefined((await onlyTask()).triggered_start).brief).toContain(
+    `(an incoming event from input “Build finished” (${INPUT_ID}))`,
+  );
 });

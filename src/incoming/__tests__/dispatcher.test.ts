@@ -633,7 +633,7 @@ describe('pausing or deleting an input', () => {
 
   it('cancels every handoff whose holder died, once its lease ends, without running it', async () => {
     receive('msg_a');
-    receive('msg_b');
+    receive('msg_b', [{ ...ROUTINE, consumerId: 'trg-2' }]);
     store.claimHandoff(now, POLICY.leaseMs);
     store.claimHandoff(now, POLICY.leaseMs);
     store.pauseInput('inp-1', now);
@@ -1075,5 +1075,139 @@ describe('abandoned reservations', () => {
     for (const { handoffId, reservation } of abandoned)
       expect(reservation).toBe(`task-for-${handoffId}`);
     expect(store.abandonedReservations('proactivity')).toEqual([]);
+  });
+});
+
+describe('a live lease on a handoff', () => {
+  const OTHER_ROUTINE = { ...ROUTINE, consumerId: 'trg-2' };
+
+  /** trg-1 gets msg_a then msg_b, trg-2 gets msg_a; trg-1's first handoff is claimed and its holder dies. */
+  function leaseFirst() {
+    receive('msg_a', [ROUTINE, OTHER_ROUTINE]);
+    now += 10;
+    receive('msg_b');
+    const first = store.claimHandoff(now, POLICY.leaseMs);
+    if (!first) throw new Error('Expected a due handoff');
+    expect(first.handoff.consumerId).toBe('trg-1');
+    return first;
+  }
+
+  it('keeps the same consumer’s other handoffs unclaimed until it ends, and lets other consumers through', () => {
+    leaseFirst();
+
+    expect(store.claimHandoff(now, POLICY.leaseMs)?.handoff.consumerId).toBe('trg-2');
+    expect(store.claimHandoff(now + POLICY.leaseMs - 1, POLICY.leaseMs)).toBeNull();
+  });
+
+  it('lets its own handoff be claimed again once it has passed, before the rest', () => {
+    const first = leaseFirst();
+    expect(store.claimHandoff(now, POLICY.leaseMs)?.handoff.consumerId).toBe('trg-2');
+
+    const retried = store.claimHandoff(now + POLICY.leaseMs, POLICY.leaseMs);
+    expect(retried?.handoff).toMatchObject({ id: first.handoff.id, attempts: 2 });
+  });
+
+  it('lets the consumer’s next handoff be claimed once the first is finished', () => {
+    const first = leaseFirst();
+    expect(store.claimHandoff(now, POLICY.leaseMs)?.handoff.consumerId).toBe('trg-2');
+    expect(store.finishHandoff(first.handoff.id, first.token, 'accepted')).toBe(true);
+
+    const next = store.claimHandoff(now, POLICY.leaseMs);
+    expect(next?.handoff).toMatchObject({ consumerId: 'trg-1', attempts: 1 });
+    expect(next?.handoff.id).not.toBe(first.handoff.id);
+  });
+});
+
+describe('a hold on an accepted handoff', () => {
+  const OTHER_ROUTINE = { ...ROUTINE, consumerId: 'trg-2' };
+
+  function claim(at = now) {
+    const claimed = store.claimHandoff(at, POLICY.leaseMs);
+    if (!claimed) throw new Error('Expected a due handoff');
+    return claimed;
+  }
+
+  function attemptsOf(consumerId: string): unknown[] {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return db
+        .prepare('SELECT attempts FROM handoffs WHERE consumer_id=? ORDER BY rowid')
+        .all(consumerId)
+        .map((row) => row.attempts);
+    } finally {
+      db.close();
+    }
+  }
+
+  /** Two events for trg-1 and one for trg-2; the first of trg-1 is accepted with a hold of 1000 ms. */
+  function holdFirst(): string {
+    receive('msg_a', [ROUTINE, OTHER_ROUTINE]);
+    now += 10;
+    receive('msg_b');
+    const first = claim();
+    expect(first.handoff.consumerId).toBe('trg-1');
+    expect(store.finishHandoff(first.handoff.id, first.token, 'accepted', null, now + 1000)).toBe(
+      true,
+    );
+    return first.handoff.id;
+  }
+
+  it('keeps the same routine’s later handoffs unclaimed and lets other routines through', () => {
+    holdFirst();
+
+    const other = claim();
+    expect(other.handoff.consumerId).toBe('trg-2');
+    store.finishHandoff(other.handoff.id, other.token, 'accepted', null, now + 1000);
+
+    expect(store.claimHandoff(now, POLICY.leaseMs)).toBeNull();
+    expect(store.claimHandoff(now + 999, POLICY.leaseMs)).toBeNull();
+    expect(attemptsOf('trg-1')).toEqual([1, 0]);
+  });
+
+  it('ends when it is released', () => {
+    const held = holdFirst();
+    const other = claim();
+    store.finishHandoff(other.handoff.id, other.token, 'accepted');
+
+    store.releaseHold(held);
+
+    expect(claim().handoff).toMatchObject({ consumerId: 'trg-1', attempts: 1 });
+  });
+
+  it('lapses at its end without being released', () => {
+    holdFirst();
+    const other = claim();
+    store.finishHandoff(other.handoff.id, other.token, 'accepted');
+
+    expect(claim(now + 1000).handoff).toMatchObject({ consumerId: 'trg-1', attempts: 1 });
+  });
+
+  it('is set by the dispatcher from the consumer’s answer, and never for a skip', async () => {
+    receive('msg_a');
+    now += 10;
+    receive('msg_b');
+    now += 10;
+    receive('msg_c');
+    const outcomes: HandleResult[] = [
+      { state: 'skipped', reason: 'not_wanted' },
+      { state: 'accepted', holdMs: 500 },
+      { state: 'accepted', holdMs: 500 },
+    ];
+    const routine = vi.fn<Handle>(() => {
+      const outcome = outcomes.shift();
+      return outcome ? Promise.resolve(outcome) : Promise.reject(new Error('unexpected'));
+    });
+    const running = dispatcher({ routine });
+
+    await running.runOnce();
+    expect(routine).toHaveBeenCalledTimes(2);
+
+    now += 499;
+    await running.runOnce();
+    expect(routine).toHaveBeenCalledTimes(2);
+
+    now += 1;
+    await running.runOnce();
+    expect(routine).toHaveBeenCalledTimes(3);
   });
 });

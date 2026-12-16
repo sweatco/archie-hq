@@ -65,6 +65,10 @@ const MIGRATIONS: readonly string[] = [
     UPDATE inputs SET auth = auth_v1;
     ALTER TABLE inputs DROP COLUMN auth_v1;
   `,
+  `
+    ALTER TABLE handoffs ADD COLUMN hold_until INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX handoffs_by_consumer ON handoffs(consumer_kind, consumer_id);
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

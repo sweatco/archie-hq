@@ -128,7 +128,9 @@ export interface InboxView {
   abandonedReservations(consumerKind: string): Array<{ handoffId: string; reservation: string }>;
 }
 
-export type HandleResult = { state: 'accepted' } | { state: 'skipped'; reason: string };
+/** `holdMs` keeps the consumer's other pending handoffs waiting until the hold is released or lapses. */
+export type HandleResult =
+  { state: 'accepted'; holdMs?: number } | { state: 'skipped'; reason: string };
 
 export interface HandoffWork {
   handoff: Handoff;

@@ -55,7 +55,8 @@ import { getPlugins } from '../system/plugin-loader.js';
 import { appendDeploymentContext } from './registry.js';
 import { ensureTriggerDataDir } from '../system/trigger-store.js';
 import { createRecoverableInputGenerator } from './message-queue.js';
-import { buildSessionResetNotice } from './prompts.js';
+import { AGENT_PROMPTS, buildSessionResetNotice } from './prompts.js';
+import { inputServices } from '../incoming/access.js';
 import { getArchieAttributionIdentity } from '../connectors/github/client.js';
 import { formatConversationLabel } from '../connectors/slack/channel-ids.js';
 import { buildChannelCanvasPromptSection } from '../connectors/slack/channel-canvas.js';
@@ -218,6 +219,11 @@ async function setupAgentWorkspace(taskId: string, agent: Agent): Promise<string
 /** Cuts a long brief in its middle, the routine's own prompt: the lines after it name the event file and where to post. */
 export function triggeredBriefCopy(brief: string): string {
   return brief.length <= 8000 ? brief : `${brief.slice(0, 6000)}\n[…]\n${brief.slice(-2000)}`;
+}
+
+export function eventStartLine(inputId: string, triggerId: string | undefined): string {
+  const purpose = inputServices()?.store.input(inputId)?.purpose ?? '';
+  return `This task was started by ${AGENT_PROMPTS.incomingEventSource(inputId, purpose)} for trigger ${triggerId}. Its instruction:`;
 }
 
 // ---- Audience helpers ----
@@ -457,7 +463,7 @@ export async function spawnAgent(agent: Agent, task: Task): Promise<void> {
     if (metadata.triggered_start?.phase === 'ready') {
       // A crash between the start and its first wake leaves only the recovery prompt, so the instruction rides here too.
       contextLines.push(
-        `This task was started by an incoming event for trigger ${metadata.triggered_by}. Its instruction:`,
+        eventStartLine(metadata.triggered_start.input_id, metadata.triggered_by),
         `<triggered_task_brief>${triggeredBriefCopy(metadata.triggered_start.brief).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</triggered_task_brief>`,
       );
     }

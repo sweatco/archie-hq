@@ -148,6 +148,33 @@ it('opens a version 1 inbox as the current version with its rows intact', () => 
   db.close();
 });
 
+it('adds holds to an existing inbox: none on its handoffs, and one stored on the next acceptance', () => {
+  prepare(VERSION_1);
+  const store = new IncomingStore(path);
+  const holds = () => {
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      return db.prepare('SELECT hold_until FROM handoffs').all();
+    } finally {
+      db.close();
+    }
+  };
+  expect(holds()).toEqual([{ hold_until: 0 }]);
+
+  const claimed = store.claimHandoff(3000, 1000);
+  expect(
+    claimed && store.finishHandoff(claimed.handoff.id, claimed.token, 'accepted', null, 9000),
+  ).toBe(true);
+  expect(holds()).toEqual([{ hold_until: 9000 }]);
+  store.close();
+
+  const db = new DatabaseSync(path, { readOnly: true });
+  expect(
+    db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='handoffs'").all(),
+  ).toContainEqual({ name: 'handoffs_by_consumer' });
+  db.close();
+});
+
 it('keeps the type of a version 1 input and lets it take the key in its URL from then on', () => {
   prepare(VERSION_1);
   const store = new IncomingStore(path);

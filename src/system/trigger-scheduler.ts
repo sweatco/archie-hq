@@ -579,6 +579,8 @@ export interface EventFire {
   /** The handoff that owns this fire. */
   origin: string;
   inputId: string;
+  /** The input's label as the inbox holds it now; may be empty. */
+  inputPurpose: string;
   event: Uint8Array;
   /** The Task an earlier attempt reserved. Its run slot is already taken. */
   reservedTaskId?: string;
@@ -646,7 +648,7 @@ export async function fireEvent(routine: Trigger, fire: EventFire): Promise<Fire
     brief: (eventPath) =>
       AGENT_PROMPTS.triggered(
         `${routine.action.prompt}\n\n${AGENT_PROMPTS.incomingEvent(eventPath)}\n\n${homedDelivery(routine.binding)}`,
-        'an incoming event',
+        AGENT_PROMPTS.incomingEventSource(fire.inputId, fire.inputPurpose),
       ),
   });
   await task.prepareTriggerDelivery(routine.binding);

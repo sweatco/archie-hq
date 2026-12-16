@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /** Event routines: triggers with `incoming_event` conditions, as the consumer the incoming events inbox hands events to. */
 import { z } from 'zod';
-import { routineMayUseInput } from '../incoming/access.js';
+import { inputServices, routineMayUseInput } from '../incoming/access.js';
 import { passesFilter } from '../incoming/filter.js';
 import type {
   ConsumerMatch,
@@ -12,8 +12,9 @@ import type {
   Input,
 } from '../incoming/types.js';
 import { loadMetadata } from '../tasks/persistence.js';
-import { Task } from '../tasks/task.js';
+import { getTaskTimeoutMs, Task } from '../tasks/task.js';
 import type { Trigger, TriggerBinding } from '../types/trigger.js';
+import { offEvent, onEvent, type SystemEvent } from './event-bus.js';
 import { logger } from './logger.js';
 import {
   reservedTaskId,
@@ -48,7 +49,8 @@ export const routineSnapshotSchema = z.object({
 });
 export type RoutineSnapshot = z.infer<typeof routineSnapshotSchema>;
 
-const ACCEPTED: HandleResult = { state: 'accepted' };
+/** Later events of the routine wait in the inbox until the Task's first run ends, or this long at most. */
+const accepted = (): HandleResult => ({ state: 'accepted', holdMs: getTaskTimeoutMs() });
 
 export const routineConsumer: IncomingConsumer = {
   kind: ROUTINE_CONSUMER_KIND,
@@ -90,7 +92,11 @@ async function startRoutine(work: HandoffWork): Promise<HandleResult> {
   let taskId = handoff.reservation
     ? routineReservationSchema.parse(JSON.parse(handoff.reservation)).task_id
     : undefined;
-  if (taskId && (await Task.startedFor(taskId, handoff.id))) return ACCEPTED;
+  if (taskId && (await Task.startedFor(taskId, handoff.id))) {
+    // A Task that already ended will never release a new hold.
+    const status = (await loadMetadata(taskId))?.status;
+    return status === 'completed' || status === 'stopped' ? { state: 'accepted' } : accepted();
+  }
 
   const skip = async (reason: string): Promise<HandleResult> => {
     if (taskId) await discardUnstarted(taskId, handoff.id);
@@ -105,6 +111,7 @@ async function startRoutine(work: HandoffWork): Promise<HandleResult> {
     {
       origin: handoff.id,
       inputId: snapshot.input_id,
+      inputPurpose: live.input.purpose,
       event: work.body,
       reservedTaskId: taskId,
       reserve: (reserved) => {
@@ -118,7 +125,7 @@ async function startRoutine(work: HandoffWork): Promise<HandleResult> {
       prepare: (input) => Task.prepareTriggered(input),
     },
   );
-  return fired.status === 'fired' ? ACCEPTED : skip(fired.reason);
+  return fired.status === 'fired' ? accepted() : skip(fired.reason);
 }
 
 /** Removes a Task that never started and gives its run slot back. Returns whether the folder is gone. */
@@ -132,7 +139,7 @@ async function discardUnstarted(taskId: string, origin: string): Promise<boolean
 async function liveRoutine(
   inbox: InboxView,
   snapshot: RoutineSnapshot,
-): Promise<{ routine: Trigger } | { stop: string }> {
+): Promise<{ routine: Trigger; input: Input } | { stop: string }> {
   const input = inbox.input(snapshot.input_id);
   if (!input || input.state === 'deleted') return { stop: 'input_deleted' };
   if (input.state === 'paused') return { stop: 'input_paused' };
@@ -149,7 +156,7 @@ async function liveRoutine(
   const namesInput = routine.conditions.some(
     (condition) => condition.type === 'incoming_event' && condition.input_id === snapshot.input_id,
   );
-  return namesInput ? { routine } : { stop: 'routine_changed' };
+  return namesInput ? { routine, input } : { stop: 'routine_changed' };
 }
 
 /** The inbox ends some handoffs without calling `handle`; a Task one of them prepared is removed here. */
@@ -169,4 +176,21 @@ async function discardAbandoned(inbox: InboxView): Promise<void> {
       );
     }
   }
+}
+
+export function releaseRoutineHoldsOnTaskEnd(): () => void {
+  const listener = (event: SystemEvent) => {
+    if (event.type !== 'task:completed' && event.type !== 'task:stopped') return;
+    releaseHoldOf(event.taskId).catch((error: unknown) => {
+      logger.warn('incoming', `Could not release the routine hold of task ${event.taskId}`, error);
+    });
+  };
+  onEvent(listener);
+  return () => offEvent(listener);
+}
+
+async function releaseHoldOf(taskId: string): Promise<void> {
+  const origin = (await loadMetadata(taskId))?.triggered_start?.origin;
+  if (!origin) return;
+  inputServices()?.store.releaseHold(origin);
 }

@@ -127,7 +127,9 @@ export class IncomingDispatcher {
     }
 
     const reason = outcome.state === 'skipped' ? outcome.reason : null;
-    if (this.store.finishHandoff(handoff.id, token, outcome.state, reason))
+    const holdUntil =
+      outcome.state === 'accepted' && outcome.holdMs ? this.clock() + outcome.holdMs : 0;
+    if (this.store.finishHandoff(handoff.id, token, outcome.state, reason, holdUntil))
       logger.system(`Incoming handoff ${outcome.state}${reason ? ` (${reason})` : ''}: ${label}`);
     else logger.warn('incoming', `Incoming handoff ${LEASE_LOST}: ${label}`);
   }
