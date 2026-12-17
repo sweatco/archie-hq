@@ -12,6 +12,7 @@ import { loadMetadata } from '../../tasks/persistence.js';
 import { Task } from '../../tasks/task.js';
 import { clickedCard, openWindow, tellIn, type ButtonClick } from './approval-interaction.js';
 import {
+  APPROVAL_FAILED_TEXT,
   APPROVE_TOOL_CALL,
   CHANGE_NEEDS_MEMBER_TEXT,
   STALE_TOOL_APPROVAL_TEXT,
@@ -200,10 +201,17 @@ export function registerToolApprovalHandlers(boltApp: Pick<App, 'action' | 'view
       }
       if (origin.channel && origin.ts) {
         const text = toolCallApprovedText(userId, outcome === 'edited');
-        await task.updateSlackMessageSafely(origin.channel, origin.ts, text, []);
+        // Approved by now, so a failed card update must not read as a failed approval.
+        try {
+          await task.updateSlackMessageSafely(origin.channel, origin.ts, text, []);
+        } catch (failure) {
+          logger.warn('Slack', 'Could not rewrite the card of an approved tool call', failure);
+          await tellSubmitter(text);
+        }
       }
     } catch (error) {
       logger.error('Server', 'Error handling a tool-call approval submission', error);
+      await tellSubmitter(APPROVAL_FAILED_TEXT);
     }
   });
 }

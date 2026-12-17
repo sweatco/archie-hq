@@ -15,7 +15,7 @@ import {
 export type ButtonClick = BlockAction<ButtonAction>;
 export type Tell = (text: string) => Promise<void>;
 
-/** Tells one person alone, where the card is. */
+/** Tells one person alone, where the card is. Never throws: `postEphemeral` logs a note it could not send. */
 export function tellIn(place: CardPlace, userId: string): Tell {
   return async (text) => {
     if (place.channel) await postEphemeral(place.channel, userId, text, place.thread_ts);

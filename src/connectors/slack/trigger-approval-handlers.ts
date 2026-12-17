@@ -194,10 +194,7 @@ export function registerTriggerApprovalHandlers(boltApp: Pick<App, 'action' | 'v
       }
     } catch (error) {
       logger.error('Server', 'Error handling trigger approval', error);
-      if (shown !== undefined)
-        await tell(APPROVAL_FAILED_TEXT).catch((failure: unknown) =>
-          logger.warn('Slack', 'Could not report a failed approval', failure),
-        );
+      if (shown !== undefined) await tell(APPROVAL_FAILED_TEXT);
     }
   });
 
@@ -261,9 +258,7 @@ export function registerTriggerApprovalHandlers(boltApp: Pick<App, 'action' | 'v
       card = approvedTriggerCard(approval, userId);
     } catch (error) {
       logger.error('Server', 'Error handling a trigger approval submission', error);
-      await tellSubmitter(APPROVAL_FAILED_TEXT).catch((failure: unknown) =>
-        logger.warn('Slack', 'Could not report a failed trigger approval', failure),
-      );
+      await tellSubmitter(APPROVAL_FAILED_TEXT);
       return;
     }
     // The routine is enabled by now, so a failed card update must not read as a failed approval.
@@ -272,9 +267,7 @@ export function registerTriggerApprovalHandlers(boltApp: Pick<App, 'action' | 'v
         await task.updateSlackMessageSafely(origin.channel, origin.ts, card.text, card.blocks);
     } catch (error) {
       logger.error('Server', 'Error updating the card of an approved trigger', error);
-      await tellSubmitter(card.text).catch((failure: unknown) =>
-        logger.warn('Slack', 'Could not report an approved trigger', failure),
-      );
+      await tellSubmitter(card.text);
     }
   });
 

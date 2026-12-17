@@ -351,6 +351,21 @@ describe('the window submitted', () => {
     expect(postEphemeral).not.toHaveBeenCalled();
   });
 
+  it('reports the approval, not a failure, when the card cannot be rewritten', async () => {
+    task.updateSlackMessageSafely.mockRejectedValueOnce(new Error('message_not_found'));
+    await submitCall();
+
+    expect(toldTexts()).toEqual(['✅ *Tool call approved with edits* by <@U_CLICKER>']);
+  });
+
+  it('says the approval could not be processed when it fails', async () => {
+    task.handleToolCallApproval.mockRejectedValueOnce(new Error('disk is full'));
+    await submitCall();
+
+    expect(card()).toEqual([]);
+    expect(toldTexts()).toEqual(['The approval could not be processed. Please try again.']);
+  });
+
   it('logs a failed approval instead of rejecting the Bolt handler', async () => {
     const failure = new Error('task is gone');
     vi.mocked(Task.get).mockRejectedValueOnce(failure);
