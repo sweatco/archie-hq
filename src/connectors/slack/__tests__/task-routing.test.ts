@@ -228,6 +228,20 @@ describe('mayWakeTask', () => {
     expect(mayWakeTask({ channel: 'D0USER', ts: '1' })).toBe(true);
   });
 
+  it.each(['USLACK', 'USLACKBOT'])('is false for a DM from %s', (user) => {
+    expect(mayWakeTask({ channel: 'D0BOT', ts: '1', user })).toBe(false);
+    expect(
+      shouldForwardMessageEvent({ type: 'message', channel: 'D0BOT', ts: '1', user }, () => true),
+    ).toBe(false);
+  });
+
+  it('is true for a DM from a person, and for a Slackbot reply in a channel thread', () => {
+    expect(mayWakeTask({ channel: 'D0USER', ts: '1', user: 'U0PERSON' })).toBe(true);
+    expect(mayWakeTask({ channel: 'C0XYZ', ts: '2', thread_ts: '1', user: 'USLACKBOT' })).toBe(
+      true,
+    );
+  });
+
   it('is false for a top-level channel post, however watched', () => {
     expect(mayWakeTask({ channel: 'C0XYZ', ts: '1' })).toBe(false);
   });

@@ -31,6 +31,9 @@ const MESSAGE_NOISE_SUBTYPES = new Set([
   'ekm_access_denied',
 ]);
 
+/** Slackbot and the "Slack" system user. Their DMs to the bot are workspace notices, such as its removal from a channel, not requests. */
+const SLACK_SYSTEM_USER_IDS = new Set(['USLACKBOT', 'USLACK']);
+
 /**
  * Whether an inbound event that has NO existing task should start a new one.
  *
@@ -76,6 +79,7 @@ interface MessageEventShape {
   channel: string;
   ts: string;
   thread_ts?: string;
+  user?: string;
   /** Slack-assigned bot identity, present on ANY app-authored post. This is the reliable bot signal, not `subtype`: Slack only sets `subtype: 'bot_message'` for incoming-webhook and `as_user: false` posts, while an app calling `chat.postMessage` with a bot token emits `bot_id` and no subtype at all. The rest of the codebase keys bot-ness on this field too (client.ts, events.ts). */
   bot_id?: string;
 }
@@ -112,7 +116,8 @@ export function mayWakeTask(event: MessageEventShape): boolean {
   // needs no guard: `fetchSlackThread` already drops a foreign bot's message from the thread, so its content
   // never reaches an agent. The residue is that such a reply can still wake the task to find nothing new —
   // a wasted turn in a Slack Connect channel, not a leak.
-  return isContentBearingSubtype(event.subtype) && (isThreadReply || isDm);
+  const isSystemNotice = isDm && SLACK_SYSTEM_USER_IDS.has(event.user ?? '');
+  return isContentBearingSubtype(event.subtype) && !isSystemNotice && (isThreadReply || isDm);
 }
 
 /**
