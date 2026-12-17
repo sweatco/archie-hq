@@ -725,6 +725,18 @@ it('rechecks the work thread audience even when the model cites only a related s
   expect(tasks.prepare).not.toHaveBeenCalled();
 });
 
+it('defers card approval while a source lookup gets no answer', async () => {
+  const card = await presented();
+  vi.mocked(slack.inspect).mockImplementation(async (_channel, recipient) => {
+    if (recipient) return { shared: false, recipientCanRead: true };
+    throw new Error('A rate limit was exceeded');
+  });
+  await expect(
+    handoff.approve('U_OWNER', card.id, expectDefined(card.proposal).version),
+  ).rejects.toThrow('Complete current source context is unavailable');
+  expect(tasks.prepare).not.toHaveBeenCalled();
+});
+
 it('requires a new card approval after fresh work evidence changes a pending suggestion', async () => {
   const oldCard = await presented();
   const fresh = expectDefined(
@@ -777,7 +789,7 @@ it('revalidates and requeues a never-sent cancelled card after transient access 
     () => NOW,
   );
   try {
-    vi.mocked(slack.inspect).mockRejectedValueOnce(new Error('temporary metadata outage'));
+    vi.mocked(slack.inspect).mockResolvedValueOnce(null);
     await service.deliver(NOW);
     expect(store.delivery(first.id)?.state).toBe('cancelled');
     store.channel('C1', true, false);
