@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { sendApproval, fetchTasks, fetchTaskDetail } from '../api.js';
+import { sendApproval, fetchTasks, fetchTaskDetail, createTask } from '../api.js';
 import { expectDefined } from '../../test-support/assertions.js';
 
 describe('sendApproval', () => {
@@ -96,5 +96,21 @@ describe('CLI response boundaries', () => {
     };
     vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(Response.json({ metadata })));
     await expect(fetchTaskDetail('task-123')).resolves.toEqual({ metadata });
+  });
+});
+
+describe('createTask', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('sends the --bot key with the message', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(Response.json({ task_id: 'task-123' }, { status: 201 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(createTask('Hi', 'engineering')).resolves.toBe('task-123');
+
+    const init = expectDefined(fetchMock.mock.calls[0])[1] as RequestInit;
+    expect(JSON.parse(init.body as string)).toEqual({ message: 'Hi', bot: 'engineering' });
   });
 });

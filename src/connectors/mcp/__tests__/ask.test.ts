@@ -132,6 +132,12 @@ describe('startAsk', () => {
     expect(expectDefined(appendMock.mock.calls[0])[4]).toBe(long);
   });
 
+  it("creates the task for the default bot, which Task.create records as master's", async () => {
+    await startAsk(CALLER, 'What changed in billing?');
+
+    expect(createMock).toHaveBeenCalledExactlyOnceWith();
+  });
+
   it('creates one task keyed to the root and logs the request as the member', async () => {
     const result = await startAsk(CALLER, 'What changed in billing?');
 

@@ -53,6 +53,7 @@ import { WORKDIR, CACHES_DIR, PLUGINS_DIR, getBaseCachePath } from '../system/wo
 import { getPluginsHeadInfo } from '../system/bootstrap-workdir.js';
 import { getPlugins } from '../system/plugin-loader.js';
 import { appendDeploymentContext } from './registry.js';
+import { applyBotPrompt, taskBotKey } from './bots.js';
 import { ensureTriggerDataDir } from '../system/trigger-store.js';
 import { createRecoverableInputGenerator } from './message-queue.js';
 import { buildSessionResetNotice } from './prompts.js';
@@ -174,8 +175,8 @@ function assertPluginsLoaded(
 
 // ---- Prompt generation ----
 
-async function generatePMPrompt(): Promise<string> {
-  return loadPrompt('pm-agent', {});
+async function generatePMPrompt(botKey: string): Promise<string> {
+  return applyBotPrompt(await loadPrompt('pm-agent', {}), botKey);
 }
 
 // ---- Workspace setup ----
@@ -361,7 +362,7 @@ export async function spawnAgent(agent: Agent, task: Task): Promise<void> {
   // directory the sandbox could not reach.
   const repoGrants = buildRepoGrants(taskId, editAllowed);
 
-  let systemPrompt = await generatePMPrompt();
+  let systemPrompt = await generatePMPrompt(taskBotKey(metadata));
   // Deliberately NOT listing the plugins repo here, even though it is readable:
   // CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD auto-loads a CLAUDE.md from
   // every entry, and the plugins repo root carries one written for people

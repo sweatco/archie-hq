@@ -38,11 +38,11 @@ export async function fetchTaskDetail(taskId: string) {
   return taskDetailSchema.parse(await res.json());
 }
 
-export async function createTask(message: string): Promise<string> {
+export async function createTask(message: string, bot?: string): Promise<string> {
   const res = await fetch(`${getBaseUrl()}/api/tasks`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message }),
+    body: JSON.stringify({ message, bot }),
   });
   if (!res.ok) throw new Error(`Failed to create task: ${res.status}`);
   const data = z.object({ task_id: z.string() }).parse(await res.json());

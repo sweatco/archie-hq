@@ -83,6 +83,7 @@ import {
 import { getIsShuttingDown } from '../system/shutdown.js';
 import { scheduleIdleCheck } from './recovery.js';
 import { scanPmDef } from '../agents/registry.js';
+import { MASTER_BOT_KEY, UnknownBotError, isKnownBot } from '../agents/bots.js';
 import type { AttachedRepo } from '../types/task.js';
 import { syncPlugins } from '../system/plugin-sync.js';
 import {
@@ -295,9 +296,10 @@ export class Task {
    * Create a new empty task.
    * Sets up disk structure (folders, metadata, skills).
    * Task is inert until sendMessage() is called, which activates it.
+   * Throws `UnknownBotError`, with nothing written, when `bot` has no valid definition.
    */
-  static async create(): Promise<Task> {
-    return this.createInternal();
+  static async create(bot: string = MASTER_BOT_KEY): Promise<Task> {
+    return this.createInternal(undefined, undefined, bot);
   }
 
   static async prepare(input: {
@@ -452,8 +454,10 @@ export class Task {
       | 'triggered_start'
     >,
     evidence?: { file: string; content: string | Uint8Array },
+    bot: string = MASTER_BOT_KEY,
   ): Promise<Task> {
     await syncPlugins();
+    if (!isKnownBot(bot)) throw new UnknownBotError(bot);
     await ensureSessionsDir();
 
     const taskId = preparation?.task_id ?? generateTaskId();
@@ -469,6 +473,7 @@ export class Task {
     // metadata.repositories is populated lazily as the PM mounts repos.
     const metadata: TaskMetadata = {
       task_id: taskId,
+      bot,
       channels: {},
       default_channel: null,
       agent_sessions: {},

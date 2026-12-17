@@ -46,6 +46,8 @@ Skills come from the SDK's own plugin loader — every plugin directory is passe
 
 `prompts/pm-agent.md`, loaded with no template substitution — there is no team roster to inject, because the `Agent` tool lists the available agent types itself. Spawn appends, in order: the Current Task Context block (task id, status, channels, reminder, plugins-repo HEAD, mounted repos with their paths and branches, working directory, shared folder), the `<people_in_task>` section, a shared-channel notice when applicable, the channel pin index, the channel canvas brief, the trigger-data section on a trigger-fired task, and organizational memory. The layered `agent-core.md` / `repo-agent.md` / `plugin-agent.md` / `triage-agent.md` prompts are gone.
 
+**Bots.** Every task records its bot in `metadata.bot`; tasks without one are master's. Master uses `prompts/pm-agent.md` as is. Any other bot is a `bots/<key>.md` file in the plugins repo (`src/agents/bots.ts`): frontmatter `name`, `description`, optional `icon`, and `prompt: extend` (default, the body follows the core prompt under `# Bot: <name>`) or `prompt: replace` (the body is the whole base prompt). Everything spawn appends stays in both modes. Only `POST /tasks`, the CLI's `--bot` and the debug MCP's `create_task` choose a bot so far.
+
 ## Workers
 
 The PM delegates with the SDK `Agent` tool. Two kinds of worker exist:

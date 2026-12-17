@@ -42,6 +42,7 @@ import {
 import { emitEvent, onEvent, offEvent, type SystemEvent } from '../../../system/event-bus.js';
 import { cancelReminder } from '../../../system/reminder-scheduler.js';
 import { expectDefined } from '../../../test-support/assertions.js';
+import { UnknownBotError } from '../../../agents/bots.js';
 
 const express = require('express') as typeof import('express');
 
@@ -111,7 +112,24 @@ describe('POST /api/tasks', () => {
     );
   });
 
-  it.each([{}, { message: '' }, { message: 42 }])(
+  it('creates the task for the named bot, or the default bot when none is named', async () => {
+    await request('POST', '/tasks', { message: 'Hi', bot: 'engineering' });
+    await request('POST', '/tasks', { message: 'Hi' });
+
+    expect(vi.mocked(Task.create).mock.calls).toEqual([['engineering'], [undefined]]);
+  });
+
+  it('answers 400 naming the key for an unknown bot', async () => {
+    vi.mocked(Task.create).mockRejectedValueOnce(new UnknownBotError('nobody'));
+
+    const res = await request('POST', '/tasks', { message: 'Hi', bot: 'nobody' });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain('"nobody"');
+    expect(appendCliMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([{}, { message: '' }, { message: 42 }, { message: 'Hi', bot: 7 }])(
     'rejects %j without creating a task',
     async (body) => {
       const res = await request('POST', '/tasks', body);

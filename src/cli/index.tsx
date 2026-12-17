@@ -15,6 +15,7 @@ Usage: npm run cli [options]
 
 Options:
   --help, -h    Show this help message
+  --bot <key>   Create new tasks for this bot (default: master)
 
 Environment:
   ARCHIE_URL    Server URL (default: http://localhost:3000)
@@ -30,11 +31,18 @@ Controls:
   process.exit(0);
 }
 
+const botFlag = args.indexOf('--bot');
+const bot = botFlag === -1 ? undefined : args[botFlag + 1];
+if (botFlag !== -1 && !bot) {
+  logger.plain('--bot needs a bot key');
+  process.exit(1);
+}
+
 // Use alternate screen buffer for clean fullscreen TUI
 process.stdout.write('\x1b[?1049h');
 process.stdout.write('\x1b[H');
 
-const instance = render(<App />, { exitOnCtrlC: true });
+const instance = render(<App bot={bot} />, { exitOnCtrlC: true });
 
 instance
   .waitUntilExit()

@@ -41,6 +41,7 @@ import type { Trigger } from '../../types/trigger.js';
 import { routineRefusalText } from '../../system/routine-approval.js';
 import { isEventRoutine, parseApprovalReference } from '../../system/routine-review.js';
 import { cancelReminder } from '../../system/reminder-scheduler.js';
+import { UnknownBotError } from '../../agents/bots.js';
 
 /**
  * Mount API routes on an existing Express app.
@@ -171,8 +172,22 @@ export function mountApiRoutes(app: Application): void {
         res.status(400).json({ error: 'message is required' });
         return;
       }
+      const bot = body && typeof body === 'object' && 'bot' in body ? body.bot : undefined;
+      if (bot !== undefined && typeof bot !== 'string') {
+        res.status(400).json({ error: 'bot must be a string' });
+        return;
+      }
 
-      const task = await Task.create();
+      let task: Task;
+      try {
+        task = await Task.create(bot);
+      } catch (error) {
+        if (error instanceof UnknownBotError) {
+          res.status(400).json({ error: error.message });
+          return;
+        }
+        throw error;
+      }
       task.linkCliChannel();
       // The wake carries the message, exactly as the Slack path does: the line
       // the log recorded is the line the PM reads.
