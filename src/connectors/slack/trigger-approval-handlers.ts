@@ -307,8 +307,7 @@ export function registerTriggerApprovalHandlers(boltApp: Pick<App, 'action' | 'v
         await tellSubmitter(NOT_CHANGED_TEXT[opening.status]);
         return;
       }
-      const mayChange = await isInternalEditor(userId);
-      const result = await editLiveTrigger(origin.trigger_id, edit, mayChange);
+      const result = await editLiveTrigger(origin.trigger_id, edit);
       if (result.status !== 'changed') {
         await tellSubmitter(NOT_CHANGED_TEXT[result.status]);
         return;

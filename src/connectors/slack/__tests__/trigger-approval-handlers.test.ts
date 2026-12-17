@@ -340,9 +340,10 @@ describe('a running automation', () => {
 
     it.each([
       ['gone', 'ℹ️ This automation no longer exists, so there is nothing to change.'],
+      ['not_member', 'Only a member of this workspace can edit an automation.'],
       ['not_visible', "This automation can't be edited from this conversation."],
     ] as const)(
-      'opens no window and tells only the clicker when the automation is %s',
+      'opens no window and tells only the clicker why it did not open: %s',
       async (status, text) => {
         vi.mocked(editOpening).mockResolvedValue({ status });
 
@@ -374,7 +375,7 @@ describe('a running automation', () => {
         vi.mocked(fetchChannelIsPrivate).mockResolvedValue(false);
       });
 
-      it('asks nothing in the conversation the automation runs in', async () => {
+      it('asks nothing about the channel in the conversation the automation runs in', async () => {
         await clickEdit();
 
         expect(fetchChannelIsPrivate).not.toHaveBeenCalled();
@@ -409,7 +410,7 @@ describe('a running automation', () => {
       ['a channel', ORIGIN],
       ['a DM', { ...ORIGIN, channel: 'D_CLICKER' }],
     ])(
-      'asks whether the window still opens from %s, then hands the decision the edit and whether it may be changed',
+      'asks whether the window still opens from %s, then hands the decision the edit',
       async (_case, metadata) => {
         const ack = await submitEdit(ENTERED, metadata);
 
@@ -419,19 +420,9 @@ describe('a running automation', () => {
           metadata.channel,
           'U_CLICKER',
         );
-        expect(editLiveTrigger).toHaveBeenCalledExactlyOnceWith(TRIGGER_ID, EDIT, true);
+        expect(editLiveTrigger).toHaveBeenCalledExactlyOnceWith(TRIGGER_ID, EDIT);
       },
     );
-
-    it.each([
-      ['a user not confirmed as a member', notAMember],
-      ['a user Slack cannot look up', unknownToSlack],
-    ])('says %s may not change it', async (_case, arrange) => {
-      arrange();
-      await submitEdit();
-
-      expect(expectDefined(vi.mocked(editLiveTrigger).mock.calls[0])[2]).toBe(false);
-    });
 
     it('announces a saved edit with who made it, and records what changed', async () => {
       await submitEdit();
@@ -520,7 +511,7 @@ describe('a running automation', () => {
       },
     );
 
-    it.each(['unchanged', 'refused', 'gone'] as const)(
+    it.each(['unchanged', 'gone'] as const)(
       'tells only the submitter why nothing was saved, and leaves the panel as it is, when the outcome is %s',
       async (status) => {
         vi.mocked(editLiveTrigger).mockResolvedValue({ status });
@@ -534,7 +525,7 @@ describe('a running automation', () => {
       },
     );
 
-    it.each(['not_visible', 'gone'] as const)(
+    it.each(['not_member', 'not_visible', 'gone'] as const)(
       'saves nothing and tells only the submitter when the window would no longer open: %s',
       async (status) => {
         vi.mocked(editOpening).mockResolvedValue({ status });

@@ -278,7 +278,7 @@ export const NOT_CHANGED_TEXT: Record<
   string
 > = {
   unchanged: 'Nothing was changed.',
-  refused: 'Only a member of this workspace can change an automation, so nothing was changed.',
+  not_member: 'Only a member of this workspace can change an automation, so nothing was changed.',
   not_visible: NOT_VISIBLE_TEXT,
   gone: 'ℹ️ Nothing was changed — this automation no longer exists.',
 };
@@ -286,6 +286,7 @@ export const NOT_CHANGED_TEXT: Record<
 /** What an Edit click is told when its window does not open. */
 export const EDIT_NOT_OPENED_TEXT: Record<Exclude<EditOpening['status'], 'open'>, string> = {
   gone: 'ℹ️ This automation no longer exists, so there is nothing to change.',
+  not_member: 'Only a member of this workspace can edit an automation.',
   not_visible: NOT_VISIBLE_TEXT,
 };
 

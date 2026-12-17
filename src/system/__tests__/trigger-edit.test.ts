@@ -76,7 +76,7 @@ describe('saving an edit to a running trigger', () => {
   it('writes the edit, says what changed, and gives the scheduler the new record', async () => {
     const shown = await running();
 
-    const result = await editLiveTrigger(shown.id, EDIT, true);
+    const result = await editLiveTrigger(shown.id, EDIT);
 
     const stored = await loadTrigger(shown.id);
     expect(stored).toMatchObject({
@@ -96,7 +96,7 @@ describe('saving an edit to a running trigger', () => {
   it('keeps the instructions when only the summary was editable', async () => {
     const shown = await running();
 
-    await editLiveTrigger(shown.id, { summary: 'Meeting digest' }, true);
+    await editLiveTrigger(shown.id, { summary: 'Meeting digest' });
 
     expect(await loadTrigger(shown.id)).toMatchObject({
       summary: 'Meeting digest',
@@ -107,7 +107,7 @@ describe('saving an edit to a running trigger', () => {
   it('keeps a paused trigger paused and out of the scheduler', async () => {
     const shown = await running('paused');
 
-    const result = await editLiveTrigger(shown.id, EDIT, true);
+    const result = await editLiveTrigger(shown.id, EDIT);
 
     expect(result.status).toBe('changed');
     expect(await loadTrigger(shown.id)).toMatchObject({
@@ -118,28 +118,14 @@ describe('saving an edit to a running trigger', () => {
     expect(scheduler.deindexTrigger).toHaveBeenCalledExactlyOnceWith(shown.id);
   });
 
-  it.each([
-    ['whoever may change it', true],
-    ['whoever may not', false],
-  ])('writes nothing when %s saves it as it was shown', async (_case, mayChange) => {
+  it('writes nothing when it is saved as it was shown', async () => {
     const shown = await running();
 
-    const result = await editLiveTrigger(shown.id, UNCHANGED, mayChange);
+    const result = await editLiveTrigger(shown.id, UNCHANGED);
 
     expect(result).toEqual({ status: 'unchanged' });
     expect(scheduler.indexTrigger).not.toHaveBeenCalled();
     expect(scheduler.deindexTrigger).not.toHaveBeenCalled();
-  });
-
-  it('refuses an edit from whoever may not change it, writing nothing', async () => {
-    const shown = await running();
-
-    expect(await editLiveTrigger(shown.id, EDIT, false)).toEqual({ status: 'refused' });
-    expect(await loadTrigger(shown.id)).toMatchObject({
-      summary: 'Meeting notes',
-      action: { prompt: 'Summarize the meeting.' },
-    });
-    expect(scheduler.indexTrigger).not.toHaveBeenCalled();
   });
 
   it('lets the last save win: a summary and instructions changed since it read the record are overwritten, another field is kept', async () => {
@@ -158,7 +144,7 @@ describe('saving an edit to a running trigger', () => {
         ];
       });
 
-    const result = await editLiveTrigger(shown.id, EDIT, true);
+    const result = await editLiveTrigger(shown.id, EDIT);
 
     const stored = await loadTrigger(shown.id);
     expect(result).toMatchObject({ status: 'changed', trigger: stored });
@@ -175,7 +161,7 @@ describe('saving an edit to a running trigger', () => {
       stored.last_fired_at = '2026-12-08T09:00:05.000Z';
     });
 
-    await editLiveTrigger(shown.id, EDIT, true);
+    await editLiveTrigger(shown.id, EDIT);
 
     expect(await loadTrigger(shown.id)).toMatchObject({
       summary: 'Meeting digest',
@@ -183,19 +169,14 @@ describe('saving an edit to a running trigger', () => {
     });
   });
 
-  it.each([true, false])(
-    'reports a trigger that is gone or back to a proposal, writing nothing (may change: %s)',
-    async (mayChange) => {
-      const proposal = await running('pending');
+  it('reports a trigger that is gone or back to a proposal, writing nothing', async () => {
+    const proposal = await running('pending');
 
-      expect(await editLiveTrigger(proposal.id, EDIT, mayChange)).toEqual({ status: 'gone' });
-      expect(await editLiveTrigger('trg-20261208-0900-nosuch', EDIT, mayChange)).toEqual({
-        status: 'gone',
-      });
-      expect((await loadTrigger(proposal.id))?.summary).toBe('Meeting notes');
-      expect(scheduler.indexTrigger).not.toHaveBeenCalled();
-    },
-  );
+    expect(await editLiveTrigger(proposal.id, EDIT)).toEqual({ status: 'gone' });
+    expect(await editLiveTrigger('trg-20261208-0900-nosuch', EDIT)).toEqual({ status: 'gone' });
+    expect((await loadTrigger(proposal.id))?.summary).toBe('Meeting notes');
+    expect(scheduler.indexTrigger).not.toHaveBeenCalled();
+  });
 });
 
 describe('an edit to a trigger stored with other line breaks than the window shows', () => {

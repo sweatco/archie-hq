@@ -20,10 +20,12 @@ vi.mock('../../../system/logger.js', () => ({
   logger: { system: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn(), info: vi.fn() },
 }));
 vi.mock('../client.js', () => ({ fetchChannelIsPrivate: vi.fn() }));
+vi.mock('../approval-interaction.js', () => ({ isInternalEditor: vi.fn() }));
 
 import { saveTrigger } from '../../../system/trigger-store.js';
 import { aTrigger } from '../../../test-support/triggers.js';
 import type { Trigger } from '../../../types/trigger.js';
+import { isInternalEditor } from '../approval-interaction.js';
 import { fetchChannelIsPrivate } from '../client.js';
 import { editOpening, noticeLandsIn } from '../trigger-edit-window.js';
 
@@ -36,6 +38,7 @@ const DANA_DM: Trigger['binding'] = {
 
 /** True for a private channel. */
 const resolvePrivacy = vi.mocked(fetchChannelIsPrivate);
+const isMember = vi.mocked(isInternalEditor);
 /** The conversation an Edit comes from, and who clicked it. */
 type Place = [channelId: string | undefined, userId: string];
 const HERE: Place = ['C0NOTES', 'U0EVE'];
@@ -61,6 +64,7 @@ async function running(
 beforeEach(() => {
   vi.clearAllMocks();
   resolvePrivacy.mockResolvedValue(false);
+  isMember.mockResolvedValue(true);
 });
 afterAll(() => {
   rmSync(WORK, { recursive: true, force: true });
@@ -110,11 +114,24 @@ describe('where the window that edits a trigger opens', () => {
     expect(resolvePrivacy).not.toHaveBeenCalled();
   });
 
-  it('does not open for a trigger that is gone or still a proposal', async () => {
+  it.each([
+    ['where it runs', HERE],
+    ['a conversation that may not list it', ELSEWHERE],
+  ])('does not open from %s for someone who is not a workspace member', async (_case, place) => {
+    const stored = await running();
+    resolvePrivacy.mockResolvedValue(true);
+    isMember.mockResolvedValue(false);
+
+    expect(await editOpening(stored.id, ...place)).toEqual({ status: 'not_member' });
+    expect(isMember).toHaveBeenCalledExactlyOnceWith('U0EVE');
+  });
+
+  it('does not open for a trigger that is gone or still a proposal, without asking who clicked', async () => {
     const proposal = await running('pending');
 
     expect(await editOpening('trg-20261208-0900-nosuch', ...HERE)).toEqual({ status: 'gone' });
     expect(await editOpening(proposal.id, ...HERE)).toEqual({ status: 'gone' });
+    expect(isMember).not.toHaveBeenCalled();
   });
 });
 

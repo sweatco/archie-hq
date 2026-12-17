@@ -62,26 +62,19 @@ export function blanksInstructions(edit: TriggerEdit): boolean {
 export type LiveTriggerEdit =
   | { status: 'changed'; trigger: Trigger; changes: string[] }
   | { status: 'unchanged' }
-  /** The edit changes the trigger, and whoever made it may not change it. */
-  | { status: 'refused' }
   /** No record, or still a proposal. */
   | { status: 'gone' };
 
 /**
  * Saves an edit to an approved trigger and gives the scheduler the new record. Nothing is written unless the
- * edit changes the trigger and `mayChange` allows it. The last save wins: the summary and instructions are
- * written over whatever the record holds by then.
+ * edit changes the trigger. The last save wins: the summary and instructions are written over whatever the
+ * record holds by then.
  */
-export async function editLiveTrigger(
-  id: string,
-  edit: TriggerEdit,
-  mayChange: boolean,
-): Promise<LiveTriggerEdit> {
+export async function editLiveTrigger(id: string, edit: TriggerEdit): Promise<LiveTriggerEdit> {
   const trigger = await loadTrigger(id);
   if (!trigger || trigger.status === 'pending') return { status: 'gone' };
   const changes = triggerEditChanges(trigger, edit);
   if (changes.length === 0) return { status: 'unchanged' };
-  if (!mayChange) return { status: 'refused' };
   const saved = await updateLiveTrigger(id, (stored) => applyTriggerEdit(stored, edit));
   if (!saved) return { status: 'gone' };
   // The scheduler fires from its in-memory copy.

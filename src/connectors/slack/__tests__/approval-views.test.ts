@@ -501,6 +501,7 @@ describe('what editing a running automation tells its author', () => {
   it('says why the window did not open, without naming where the automation runs', () => {
     expect(EDIT_NOT_OPENED_TEXT).toEqual({
       gone: 'ℹ️ This automation no longer exists, so there is nothing to change.',
+      not_member: 'Only a member of this workspace can edit an automation.',
       not_visible: "This automation can't be edited from this conversation.",
     });
     expect(EDIT_WINDOW_NOT_OPENED_TEXT).toBe(
@@ -511,7 +512,8 @@ describe('what editing a running automation tells its author', () => {
   it('says why nothing was saved', () => {
     expect(NOT_CHANGED_TEXT).toEqual({
       unchanged: 'Nothing was changed.',
-      refused: 'Only a member of this workspace can change an automation, so nothing was changed.',
+      not_member:
+        'Only a member of this workspace can change an automation, so nothing was changed.',
       not_visible: "This automation can't be edited from this conversation.",
       gone: 'ℹ️ Nothing was changed — this automation no longer exists.',
     });
