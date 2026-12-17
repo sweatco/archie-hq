@@ -18,10 +18,22 @@ import { CLI_CHANNEL_KEY } from '../types/task.js';
 import type { AgentDef } from '../types/agent.js';
 import type { SlackMessageRef, Trigger, TriggerBinding } from '../types/trigger.js';
 import type { InputActor } from '../incoming/types.js';
-import type { RoutineApproval } from '../system/routine-approval.js';
+import type {
+  RoutineInputs,
+  RoutineRefusal,
+  TriggerApproval,
+  TriggerDenial,
+} from '../system/routine-approval.js';
 import { modelDisplayLabel, resolveAgentModel } from '../agents/model-label.js';
 import { prCardFingerprint, prCardTitlePlain } from '../system/pr-card-format.js';
-import { APPROVAL_TTL_MS, PENDING_APPROVAL_TTL_MS } from '../agents/tool-approval-gate.js';
+import { PENDING_APPROVAL_TTL_MS, isPendingApprovalExpired } from '../agents/tool-approval-gate.js';
+import {
+  callToGrant,
+  grantToolCall,
+  type ToolCallApprovalOutcome,
+  type ToolCallEdit,
+} from './tool-call-approval.js';
+import { applyTriggerEdit, triggerEditChanges, type TriggerEdit } from '../system/trigger-edit.js';
 import { getGitHubClient } from '../connectors/github/client.js';
 import { createKeyedLock } from '../system/keyed-lock.js';
 import { inputRefusal } from '../incoming/access.js';
@@ -2392,7 +2404,14 @@ export class Task {
    */
   async requestToolApproval(
     agentId: string,
-    request: { digest: string; server: string; tool: string; summary: string; heading: string },
+    request: {
+      digest: string;
+      server: string;
+      tool: string;
+      summary: string;
+      heading: string;
+      input?: Record<string, unknown>;
+    },
   ): Promise<'posted' | 'already-pending'> {
     // A pending request goes stale: nobody clicked, and a prompt raised against
     // state that is now hours old should not keep blocking every other call for
@@ -2430,6 +2449,7 @@ export class Task {
       heading: request.heading,
       requested_by: agentId,
       requested_at: new Date().toISOString(),
+      ...(request.input ? { input: request.input } : {}),
     };
 
     // Audit prose, fire-and-forget like the spent-finding: an awaited write here
@@ -2522,13 +2542,18 @@ export class Task {
    * the grant is *stored*, not executed — the agent spends it by retrying its
    * own call, which keeps the action running through the same audited MCP path
    * as everything else.
+   *
+   * `edit` is what the approval window adds. Unchanged values are this same plain
+   * approval; changed values grant the edited call's digest and never the original.
    */
   async handleToolCallApproval(
     approver: { id: string; name: string } | undefined,
     expectedDigest: string,
-  ): Promise<'resolved' | 'stale'> {
+    edit?: ToolCallEdit,
+  ): Promise<ToolCallApprovalOutcome> {
     const pending = this.metadata.pending_tool_approval;
-    if (!pending || pending.digest !== expectedDigest) {
+    const call = pending?.digest === expectedDigest ? callToGrant(pending, edit) : undefined;
+    if (!pending || !call) {
       logger.warn(
         'task',
         `Stale tool-call approval for ${expectedDigest} on task ${this.taskId} — ` +
@@ -2539,7 +2564,7 @@ export class Task {
     // The Slack message never expires on its own, so a prompt found days later
     // would otherwise resolve and mint a fresh spendable grant against state the
     // approver never saw. Bound the render→click interval, not just grant→spend.
-    if (Date.parse(pending.requested_at) <= Date.now() - PENDING_APPROVAL_TTL_MS) {
+    if (isPendingApprovalExpired(pending)) {
       logger.warn(
         'task',
         `Expired tool-call approval for ${expectedDigest} on task ${this.taskId} — requested ${pending.requested_at}`,
@@ -2554,22 +2579,9 @@ export class Task {
       );
       return 'stale';
     }
+    if (call.edited && !edit?.mayChange) return 'refused';
     this.metadata.pending_tool_approval = undefined;
-
-    // Dedupe on digest so two prompts for the same call cannot become two
-    // grants: "cannot be spent twice" has to hold per *call*, not per grant.
-    const now = new Date();
-    this.metadata.approved_tool_calls = [
-      ...(this.metadata.approved_tool_calls ?? []).filter((a) => a.digest !== pending.digest),
-      {
-        digest: pending.digest,
-        server: pending.server,
-        tool: pending.tool,
-        approved_by: approver?.id,
-        approved_at: now.toISOString(),
-        expires_at: new Date(now.getTime() + APPROVAL_TTL_MS).toISOString(),
-      },
-    ];
+    grantToolCall(this.metadata, call.digest, pending, approver);
 
     // Cancel the park armed by the gate hook on the requesting agent —
     // approval means "continue", so the deferred stop must not fire and tear
@@ -2581,14 +2593,30 @@ export class Task {
     await this.save(true);
 
     const bySuffix = approver?.name ? ` by ${approver.name}` : '';
-    const notice = `Tool call approved${bySuffix}: ${pending.server}:${pending.tool} — ${pending.heading}`;
-    await appendAgentFinding(this.taskId, 'system', notice, 'decision');
+    const what = `${pending.server}:${pending.tool} — ${pending.heading}`;
     // Wake the PM, which owns the grant: only a byte-identical retry spends it.
     // No `approval:resolved` here — every other approval type emits it once,
     // from the API route (src/connectors/api/routes.ts), and tool_call emitting
     // from both places produced two events per resolution.
-    await this.sendMessage(AGENT_PROMPTS.systemNotice(notice));
-    return 'resolved';
+    if (!call.edited) {
+      const notice = `Tool call approved${bySuffix}: ${what}`;
+      await appendAgentFinding(this.taskId, 'system', notice, 'decision');
+      await this.sendMessage(AGENT_PROMPTS.systemNotice(notice));
+      return 'resolved';
+    }
+    const notice =
+      `Tool call approved with edits${bySuffix}: ${what} ` +
+      `(${call.changes.map((c) => `${c.key}: ${c.change}`).join('; ')})`;
+    await appendAgentFinding(this.taskId, 'system', notice, 'decision');
+    const changed = call.changes.map((c) => `\`${c.key}\``).join(', ');
+    await this.sendMessage(
+      AGENT_PROMPTS.systemNotice(
+        `${notice}\nThe approver changed ${changed}. Retry the call with exactly the arguments between the ` +
+          `<edited_arguments> tags below, a JSON object, verbatim. Any other arguments need a new approval.\n` +
+          `<edited_arguments>${JSON.stringify(call.input)}</edited_arguments>`,
+      ),
+    );
+    return 'edited';
   }
 
   /**
@@ -2660,94 +2688,61 @@ export class Task {
   }
 
   /**
-   * Approve the trigger this task proposed (read from `metadata.pending_trigger_id`).
+   * Approve a trigger this task proposed: `triggerId`, or the one in `metadata.pending_trigger_id`.
    * Flips it to `enabled`, indexes the scheduler, and announces to the bound
-   * channel. Shared by the Slack `approve_trigger` button and the CLI
-   * `/tasks/:id/approve` endpoint. Returns the enabled trigger (or null if the
-   * pending proposal is gone). Dynamic imports avoid a static task↔scheduler cycle.
+   * channel. Shared by the Slack `approve_trigger` button, its approval window and the CLI
+   * `/tasks/:id/approve` endpoint. Dynamic imports avoid a static task↔scheduler cycle.
+   *
+   * `shown` is the digest of the proposal the approver saw, and must match the proposal as it is now; an event
+   * routine is approved only with one. `edit` is what the approval window adds: it and the approval are one
+   * write, so neither lands without the other. An edit that changes something needs `mayChange`.
    */
-  async handleTriggerApproval(approverId: string, triggerId?: string): Promise<Trigger | null> {
+  async handleTriggerApproval(
+    approver: InputActor,
+    triggerId?: string,
+    request: { shown?: string; edit?: TriggerEdit; mayChange?: boolean } = {},
+  ): Promise<TriggerApproval> {
     const id = triggerId ?? this.metadata.pending_trigger_id;
     if (!id) {
       logger.warn('task', `handleTriggerApproval on ${this.taskId} with no trigger id`);
-      return null;
+      return { status: 'not_pending' };
     }
-    const { loadTrigger, enableProposedTrigger } = await import('../system/trigger-store.js');
-    const { isEventRoutine } = await import('../system/routine-review.js');
+    const { shown, edit, mayChange } = request;
+    const { loadTrigger } = await import('../system/trigger-store.js');
+    const { isEventRoutine, routineDigest } = await import('../system/routine-review.js');
 
     const pending = await loadTrigger(id);
-    if (pending && pending.status === 'pending') {
-      if (isEventRoutine(pending)) {
-        // Its approval also decides who owns its input, so it needs the card that was clicked: approveEventRoutine.
-        await appendAgentFinding(
-          this.taskId,
-          'system',
-          `Trigger ${id} not enabled — an event routine is approved from its review card`,
-          'decision',
-        );
-        return null;
-      }
-      if (await refusedBeforeEnabling(this, id, pending)) return null;
-    }
-
-    // Checked again inside the store's lock: an edit since the read may have made it an event routine.
-    const enabled = await enableProposedTrigger(
-      id,
-      approverId,
-      (stored) => !isEventRoutine(stored),
-    );
-    return finishTriggerApproval(this, id, enabled);
-  }
-
-  /**
-   * Approve an event routine from its review card. `shown` is the digest the clicked card carried, and must
-   * match the proposal as it is now. It creates the input a new-input condition asks for, owned by the
-   * approver, and links the routine as far as the approver may. An input it created is removed again
-   * unless the routine was enabled.
-   */
-  async approveEventRoutine(
-    approver: InputActor,
-    triggerId: string,
-    shown: string,
-  ): Promise<RoutineApproval> {
-    const { loadTrigger, enableProposedTrigger } = await import('../system/trigger-store.js');
-    const { bindNewInputs, isEventRoutine, routineDigest } =
-      await import('../system/routine-review.js');
-    const { discardInputs, prepareRoutineInputs } = await import('../system/routine-approval.js');
-
-    const pending = await loadTrigger(triggerId);
-    if (!pending || pending.status !== 'pending' || !isEventRoutine(pending))
+    if (!pending || pending.status !== 'pending') {
+      await finishTriggerApproval(this, id, null);
       return { status: 'not_pending' };
-    const digest = routineDigest(pending);
-    if (shown !== digest) return { status: 'refused', reason: 'stale_card' };
-    const blocked = await refusedBeforeEnabling(this, triggerId, pending);
-    if (blocked) return { status: 'refused', reason: blocked };
-
-    const prepared = await prepareRoutineInputs(pending, approver);
-    if (prepared.status !== 'ready') return prepared;
-
-    let enabled: Trigger | null = null;
-    try {
-      // Checked again inside the store's lock: an edit that landed since the click must not be approved unseen.
-      enabled = await enableProposedTrigger(
-        triggerId,
-        approver.kind === 'operator' ? 'cli' : approver.userId,
-        (stored) => {
-          if (routineDigest(stored) !== digest || !bindNewInputs(stored, prepared.created))
-            return false;
-          stored.review_card = undefined;
-          return true;
-        },
-      );
-    } finally {
-      if (!enabled) await discardInputs(prepared.created);
     }
-    if (!enabled && (await loadTrigger(triggerId))?.status === 'pending')
+    if (shown !== undefined && routineDigest(pending) !== shown)
       return { status: 'refused', reason: 'stale_card' };
-    const trigger = await finishTriggerApproval(this, triggerId, enabled);
-    if (!trigger) return { status: 'not_pending' };
-    const { linked, awaitingOperator, created } = prepared;
-    return { status: 'approved', trigger, linked, awaitingOperator, created };
+    const changes = edit ? triggerEditChanges(pending, edit) : [];
+    if (changes.length > 0 && !mayChange) return { status: 'refused', reason: 'may_not_change' };
+
+    if (isEventRoutine(pending) && shown === undefined) {
+      // Its approval also decides who owns its input, so it needs the card that was clicked.
+      await appendAgentFinding(
+        this.taskId,
+        'system',
+        `Trigger ${id} not enabled — an event routine is approved from its review card`,
+        'decision',
+      );
+      return { status: 'refused', reason: 'stale_card' };
+    }
+    const enabling = await enableProposal(this, approver, pending, shown, edit);
+    if (enabling.status !== 'approved') return enabling;
+    if (changes.length > 0) {
+      const by = approver.kind === 'operator' ? 'the operator' : `<@${approver.userId}>`;
+      await appendAgentFinding(
+        this.taskId,
+        'system',
+        `Trigger ${id} edited by ${by} before approval (${changes.join('; ')})`,
+        'decision',
+      );
+    }
+    return { ...enabling, edited: changes.length > 0 };
   }
 
   /**
@@ -2755,43 +2750,38 @@ export class Task {
    * Slack `deny_trigger` button and the CLI `/approve` endpoint.
    * Only a still-`pending` proposal is deleted, so a stale card can't tear down a live trigger.
    */
-  async handleTriggerDenial(
-    triggerId?: string,
-  ): Promise<
-    | { outcome: 'withdrawn' | 'not_found' }
-    | { outcome: 'already_live'; status: import('../types/trigger.js').TriggerStatus }
-  > {
+  async handleTriggerDenial(triggerId?: string): Promise<TriggerDenial> {
     const id = triggerId ?? this.metadata.pending_trigger_id;
     if (!id) return { outcome: 'not_found' };
-    const { withdrawPendingTrigger } = await import('../system/trigger-store.js');
-    const result = await withdrawPendingTrigger(id);
-    if (result.outcome === 'gone') {
+    const { denyPendingTrigger } = await import('../system/routine-approval.js');
+    const denial = await denyPendingTrigger(id);
+    if (denial.outcome === 'not_found') {
       if (this.metadata.pending_trigger_id === id) {
         this.metadata.pending_trigger_id = undefined;
         this.debouncedSave();
       }
-      return { outcome: 'not_found' };
+      return denial;
     }
-    if (result.outcome === 'resolved') {
+    if (denial.outcome === 'already_live') {
       // Keep pending_trigger_id: a refused click resolved nothing.
       logger.warn(
         'task',
-        `Deny on trigger ${id} ignored — it is ${result.status}, not pending (stale approval card)`,
+        `Deny on trigger ${id} ignored — it is ${denial.status}, not pending (stale approval card)`,
       );
       await appendAgentFinding(
         this.taskId,
         'system',
-        `Deny on trigger ${id} refused — already ${result.status}, not withdrawn (stale approval card)`,
+        `Deny on trigger ${id} refused — already ${denial.status}, not withdrawn (stale approval card)`,
         'decision',
       );
-      return { outcome: 'already_live', status: result.status };
+      return denial;
     }
     if (this.metadata.pending_trigger_id === id) {
       this.metadata.pending_trigger_id = undefined;
       this.debouncedSave();
     }
     await appendAgentFinding(this.taskId, 'system', `Trigger ${id} denied by user`, 'decision');
-    return { outcome: 'withdrawn' };
+    return denial;
   }
 
   // ---- Internal methods ----
@@ -3095,6 +3085,68 @@ function flattenRepositories(repos: unknown): {
 }
 
 // Plain functions, not methods: tests call the approval handlers on stand-in tasks that carry only the fields these use.
+
+type ApprovingTask = Pick<Task, 'taskId' | 'metadata' | 'debouncedSave' | 'prepareTriggerDelivery'>;
+
+/** What enabling a proposal came to, before the approver's edit is counted. */
+type Enabling = RoutineRefusal | ({ status: 'approved'; trigger: Trigger } & RoutineInputs);
+
+/**
+ * Enables a proposal, with the approver's edit in the same write. `shown` is the digest of the card or window
+ * it is approved from. An event routine first gets the input a new-input condition asks for, owned by the
+ * approver, and is linked as far as the approver may; an input created for it is removed again unless the
+ * routine was enabled.
+ */
+async function enableProposal(
+  task: ApprovingTask,
+  approver: InputActor,
+  pending: Trigger,
+  shown: string | undefined,
+  edit: TriggerEdit | undefined,
+): Promise<Enabling> {
+  const { loadTrigger, enableProposedTrigger } = await import('../system/trigger-store.js');
+  const { bindNewInputs, isEventRoutine, routineDigest } =
+    await import('../system/routine-review.js');
+  const { discardInputs, prepareRoutineInputs } = await import('../system/routine-approval.js');
+
+  const blocked = await refusedBeforeEnabling(task, pending.id, pending);
+  if (blocked) return { status: 'refused', reason: blocked };
+
+  const routine = isEventRoutine(pending);
+  let inputs: RoutineInputs = { linked: [], awaitingOperator: [], created: [] };
+  if (routine) {
+    const prepared = await prepareRoutineInputs(pending, approver);
+    if (prepared.status !== 'ready') return prepared;
+    const { linked, awaitingOperator, created } = prepared;
+    inputs = { linked, awaitingOperator, created };
+  }
+
+  let enabled: Trigger | null = null;
+  try {
+    // Checked again inside the store's lock: an edit since the read may have changed what kind of trigger it
+    // is, and one that landed since the click must not be approved unseen.
+    enabled = await enableProposedTrigger(
+      pending.id,
+      approver.kind === 'operator' ? 'cli' : approver.userId,
+      (stored) => {
+        if (isEventRoutine(stored) !== routine) return false;
+        if (shown !== undefined && routineDigest(stored) !== shown) return false;
+        if (routine) {
+          if (!bindNewInputs(stored, inputs.created)) return false;
+          stored.review_card = undefined;
+        }
+        if (edit) applyTriggerEdit(stored, edit);
+        return true;
+      },
+    );
+  } finally {
+    if (!enabled) await discardInputs(inputs.created);
+  }
+  if (!enabled && (await loadTrigger(pending.id))?.status === 'pending')
+    return { status: 'refused', reason: 'stale_card' };
+  const trigger = await finishTriggerApproval(task, pending.id, enabled);
+  return trigger ? { status: 'approved', trigger, ...inputs } : { status: 'not_pending' };
+}
 
 /** Why a pending trigger cannot be enabled now, or null when it can. The reason is recorded in the knowledge log. */
 async function refusedBeforeEnabling(

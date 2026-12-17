@@ -329,18 +329,20 @@ export function mountApiRoutes(app: Application): void {
         // An event routine's reference also carries the digest of the review that was shown.
         const routine = ref ? parseApprovalReference(ref) : undefined;
         if (approve && routine?.shown !== undefined) {
-          const approval = await task.approveEventRoutine(
+          const approval = await task.handleTriggerApproval(
             { kind: 'operator' },
             routine.triggerId,
-            routine.shown,
+            { shown: routine.shown },
           );
           if (approval.status !== 'approved') {
-            // A refusal leaves the proposal approvable, so the CLI keeps its prompt.
-            const stillPending = approval.status === 'refused';
-            if (!stillPending) emitEvent('approval:resolved', taskId, { type, approve });
             // A proposal edited into another kind of trigger is still pending, under a new reference.
-            const outdated =
-              !stillPending && (await loadTrigger(routine.triggerId))?.status === 'pending';
+            const existing = await loadTrigger(routine.triggerId);
+            const outdated = existing?.status === 'pending' && !isEventRoutine(existing);
+            // Any other refusal leaves the proposal approvable, so the CLI keeps its prompt.
+            // No edit is sent from here, so `may_not_change` cannot be the reason.
+            const stillPending =
+              !outdated && approval.status === 'refused' && approval.reason !== 'may_not_change';
+            if (!stillPending) emitEvent('approval:resolved', taskId, { type, approve });
             res.status(409).json({
               ok: false,
               stale: true,
@@ -354,8 +356,8 @@ export function mountApiRoutes(app: Application): void {
             return;
           }
         } else if (approve) {
-          const trigger = await task.handleTriggerApproval('cli', ref);
-          if (!trigger) {
+          const approval = await task.handleTriggerApproval({ kind: 'operator' }, ref);
+          if (approval.status !== 'approved') {
             // A proposal that is still pending stays approvable, so keep the CLI prompt; anything else is
             // settled and must emit approval:resolved, the only thing that clears the prompt.
             const existing = ref ? await loadTrigger(ref) : null;

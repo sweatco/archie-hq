@@ -22,6 +22,7 @@
 import { createHash } from 'crypto';
 import type { HookCallbackMatcher, HookJSONOutput } from '@anthropic-ai/claude-agent-sdk';
 import { logger } from '../system/logger.js';
+import { editableInput } from './tool-call-edit.js';
 
 /** How long a grant stays spendable. Spending it takes a chain — the requesting
  *  agent is woken, respawns, re-reads state, retries — so the window has to fit
@@ -292,7 +293,31 @@ export interface ToolApprovalPort {
     tool: string;
     summary: string;
     heading: string;
+    /** The call's raw input, present only when the approver may edit it. */
+    input?: Record<string, unknown>;
   }): Promise<'posted' | 'already-pending'>;
+}
+
+export function isPendingApprovalExpired(pending: { requested_at: string }): boolean {
+  return Date.parse(pending.requested_at) <= Date.now() - PENDING_APPROVAL_TTL_MS;
+}
+
+/**
+ * What the approval window shows, while the pending call for `digest` can still be edited.
+ * With `requestedAt`, only the request a window was opened for: the same call may have been requested again since.
+ */
+export function editableToolApproval(
+  pending:
+    | { digest: string; heading: string; requested_at: string; input?: Record<string, unknown> }
+    | undefined,
+  digest: string,
+  requestedAt?: string,
+): { heading: string; input: Record<string, unknown>; requestedAt: string } | undefined {
+  if (!pending?.input || pending.digest !== digest || isPendingApprovalExpired(pending)) {
+    return undefined;
+  }
+  if (requestedAt !== undefined && pending.requested_at !== requestedAt) return undefined;
+  return { heading: pending.heading, input: pending.input, requestedAt: pending.requested_at };
 }
 
 /**
@@ -369,6 +394,7 @@ async function decideCall(
   }
 
   const rendered = renderCall(serverPolicy, call, toolInput);
+  const input = editableInput(toolInput);
 
   const outcome = await port.requestApproval({
     digest,
@@ -376,6 +402,7 @@ async function decideCall(
     tool: call.tool,
     summary: rendered.summary,
     heading: rendered.heading,
+    ...(input ? { input } : {}),
   });
 
   if (outcome === 'already-pending') {

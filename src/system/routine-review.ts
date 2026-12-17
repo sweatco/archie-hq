@@ -44,6 +44,32 @@ export function parseApprovalReference(reference: string): { triggerId: string; 
   return shown ? { triggerId, shown } : { triggerId };
 }
 
+/** Whether a card still shows a pending proposal. A card without a digest shows no event routine. */
+export function cardShowsProposal(trigger: Trigger, shown: string | undefined): boolean {
+  if (trigger.status !== 'pending') return false;
+  return shown === undefined ? !isEventRoutine(trigger) : routineDigest(trigger) === shown;
+}
+
+/** Why an Approve click approved nothing, with the trigger where its card names it. */
+export type NothingApproved =
+  | { reason: 'already_on' | 'already_paused' | 'still_pending'; trigger: Trigger }
+  | { reason: 'gone' | 'old_card' | 'stale_card' };
+
+/** Reads why from the trigger as it is now, and from whether the clicked card carried a digest. */
+export function whyNothingApproved(
+  existing: Trigger | null,
+  cardHasDigest: boolean,
+): NothingApproved {
+  if (!existing) return { reason: 'gone' };
+  if (existing.status === 'enabled') return { reason: 'already_on', trigger: existing };
+  if (existing.status === 'paused') return { reason: 'already_paused', trigger: existing };
+  // A card from before reviews carried a digest cannot say what it showed.
+  if (isEventRoutine(existing)) return { reason: 'old_card' };
+  // A review card of a proposal that was edited into another kind of trigger.
+  if (cardHasDigest) return { reason: 'stale_card' };
+  return { reason: 'still_pending', trigger: existing };
+}
+
 /** Turns each new-input condition into a condition on the input created for it, in order. False, changing nothing, when one has no input. */
 export function bindNewInputs(trigger: Trigger, created: readonly string[]): boolean {
   const bound: TriggerCondition[] = [];
@@ -87,7 +113,7 @@ export interface RoutineReview {
 }
 
 // Slack limits a section's text to 3,000 characters and a field's to 2,000.
-const SECTION_TEXT_MAX = 2900;
+export const SECTION_TEXT_MAX = 2900;
 const FIELD_TEXT_MAX = 1900;
 const INSTRUCTION_SECTIONS_MAX = 10;
 
@@ -96,11 +122,11 @@ export function plain(text: string): string {
   return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 }
 
-function clipped(text: string): string {
-  return text.length > FIELD_TEXT_MAX ? `${text.slice(0, FIELD_TEXT_MAX - 1)}…` : text;
+export function clipped(text: string, max = FIELD_TEXT_MAX): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-function field(title: string, value: string): { type: 'mrkdwn'; text: string } {
+export function field(title: string, value: string): { type: 'mrkdwn'; text: string } {
   return { type: 'mrkdwn', text: `*${title}*\n${clipped(value)}` };
 }
 

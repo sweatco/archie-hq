@@ -11,6 +11,7 @@ import {
   type McpServerPolicy,
   type ToolApprovalPort,
 } from '../tool-approval-gate.js';
+import { expectDefined } from '../../test-support/assertions.js';
 
 /**
  * A realistic policy — the shape the Tramline server declares in the plugins
@@ -335,6 +336,29 @@ describe('createToolApprovalHooks', () => {
     const result = await runGate({ consumeApproval }, tool('retry_workflow_run'), { id: 'wf-1' });
     expect(result).toEqual({ continue: true });
     expect(order).toEqual(['spend', 'flushed']);
+  });
+
+  describe('edit offer', () => {
+    type Request = Parameters<ToolApprovalPort['requestApproval']>[0];
+
+    async function requestFor(input: unknown): Promise<Request> {
+      const requestApproval = vi.fn(async (_r: Request) => 'posted' as const);
+      await runGate({ requestApproval }, tool('retry_workflow_run'), input);
+      return expectDefined(requestApproval.mock.calls[0])[0];
+    }
+
+    it('carries the raw input when the call can be edited', async () => {
+      const input = { id: 'wf-1', force: true };
+      expect((await requestFor(input)).input).toEqual(input);
+    });
+
+    it.each([
+      ['no arguments', {}],
+      ['only fixed arguments', { note: null }],
+      ['a non-object input', ['wf-1']],
+    ])('omits it for %s', async (_case, input) => {
+      expect(await requestFor(input)).not.toHaveProperty('input');
+    });
   });
 
   describe('fails closed', () => {
