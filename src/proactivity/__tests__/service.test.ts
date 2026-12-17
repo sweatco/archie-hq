@@ -390,16 +390,48 @@ describe('initiative flow', () => {
     expect(store.snapshot('C1', TS)?.gap).toContain('Outage');
   });
 
-  it('rechecks source access before extraction dispatch', async () => {
+  it('dispatches extraction without asking Slack about the source channel', async () => {
     store.record(
       { channel: 'C1', thread: TS, ts: TS, version: TS, author: 'U1', text: 'Release Friday' },
       NOW,
     );
+    vi.mocked(model.complete).mockResolvedValueOnce({
+      threads: [{ channel: 'C1', thread: TS, observations: [], matters: [] }],
+    });
     store.schedule('extract', 'global', NOW);
-    vi.mocked(slack.inspect).mockResolvedValue(null);
     await service.tick(NOW);
-    expect(model.complete).not.toHaveBeenCalled();
-    expect(store['row']("SELECT allowed FROM channels WHERE id='C1'")?.allowed).toBe(0);
+    expect(model.complete).toHaveBeenCalledTimes(1);
+    expect(slack.inspect).not.toHaveBeenCalled();
+  });
+
+  it('refuses a pending extraction for a channel closed in the store without asking Slack', async () => {
+    store.record(
+      { channel: 'C1', thread: TS, ts: TS, version: TS, author: 'U1', text: 'Release Friday' },
+      NOW,
+    );
+    const evidence = expectDefined(store.snapshot('C1', TS)).evidence.map((e) => e.id);
+    let authorized: boolean | undefined;
+    vi.mocked(model.complete).mockImplementationOnce(async (req) => {
+      store.channel('C1', false, false);
+      authorized = await expectDefined(req.authorize)();
+      return {
+        threads: [
+          {
+            channel: 'C1',
+            thread: TS,
+            observations: [
+              { key: 'release', text: 'Release Friday', kind: 'commitment', evidence },
+            ],
+            matters: [],
+          },
+        ],
+      } as never;
+    });
+    store.schedule('extract', 'global', NOW);
+    await service.tick(NOW);
+    expect(authorized).toBe(false);
+    expect(slack.inspect).not.toHaveBeenCalled();
+    expect(store['rows']('SELECT id FROM observations WHERE thread=?', TS)).toEqual([]);
   });
 
   it('keeps extraction requests within one public source channel', async () => {

@@ -624,6 +624,18 @@ describe('public event access', () => {
     expect(f.slack.inspect).not.toHaveBeenCalled();
   });
 
+  it("closes the channel on the bot's removal without asking Slack", async () => {
+    const leave = { type: 'channel_left', actor_id: OWNER, event_ts: ts };
+    expect(await capture({ ...leave, user: undefined, text: undefined, ts: undefined })).toEqual({
+      allowed: 0,
+      recorded: 0,
+      threadJobs: [],
+      priorRevisions: 1,
+      evidenceValid: 0,
+    });
+    expect(f.slack.inspect).not.toHaveBeenCalled();
+  });
+
   it('asks Slack once for an event without a channel type', async () => {
     expect(await capture({})).toMatchObject({ allowed: 1, recorded: 1 });
     expect(f.slack.inspect).toHaveBeenCalledTimes(1);

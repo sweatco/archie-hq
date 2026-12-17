@@ -307,12 +307,7 @@ export class InitiativeService {
           })),
         })),
       },
-      authorize: async () => {
-        for (const channel of new Set(threads.map((t) => t.channel))) {
-          if (!(await this.access.check(channel))) return false;
-        }
-        return this.store.current(snapshots);
-      },
+      authorize: async () => this.store.current(snapshots),
     };
   }
 
