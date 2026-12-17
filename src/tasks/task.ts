@@ -2546,15 +2546,6 @@ export class Task {
    * `edit` is what the approval window adds. Unchanged values are this same plain
    * approval; changed values grant the edited call's digest and never the original.
    */
-  handleToolCallApproval(
-    approver: { id: string; name: string } | undefined,
-    expectedDigest: string,
-  ): Promise<'resolved' | 'stale'>;
-  handleToolCallApproval(
-    approver: { id: string; name: string } | undefined,
-    expectedDigest: string,
-    edit?: ToolCallEdit,
-  ): Promise<ToolCallApprovalOutcome>;
   async handleToolCallApproval(
     approver: { id: string; name: string } | undefined,
     expectedDigest: string,
@@ -2588,7 +2579,7 @@ export class Task {
       );
       return 'stale';
     }
-    if (call.edited && !call.mayChange) return 'refused';
+    if (call.edited && !edit?.mayChange) return 'refused';
     this.metadata.pending_tool_approval = undefined;
     grantToolCall(this.metadata, call.digest, pending, approver);
 
@@ -2730,12 +2721,7 @@ export class Task {
     const changes = edit ? triggerEditChanges(pending, edit) : [];
     if (changes.length > 0 && !mayChange) return { status: 'refused', reason: 'may_not_change' };
 
-    let enabling: Enabling;
-    if (!isEventRoutine(pending)) {
-      enabling = await enablePlainTrigger(this, approver, pending, shown, edit);
-    } else if (shown !== undefined) {
-      enabling = await enableEventRoutine(this, approver, pending, shown, edit);
-    } else {
+    if (isEventRoutine(pending) && shown === undefined) {
       // Its approval also decides who owns its input, so it needs the card that was clicked.
       await appendAgentFinding(
         this.taskId,
@@ -2745,6 +2731,7 @@ export class Task {
       );
       return { status: 'refused', reason: 'stale_card' };
     }
+    const enabling = await enableProposal(this, approver, pending, shown, edit);
     if (enabling.status !== 'approved') return enabling;
     if (changes.length > 0) {
       const by = approver.kind === 'operator' ? 'the operator' : `<@${approver.userId}>`;
@@ -3097,10 +3084,6 @@ function flattenRepositories(repos: unknown): {
   return { flat, dropped, changed: true };
 }
 
-function noInputs(): RoutineInputs {
-  return { linked: [], awaitingOperator: [], created: [] };
-}
-
 // Plain functions, not methods: tests call the approval handlers on stand-in tasks that carry only the fields these use.
 
 type ApprovingTask = Pick<Task, 'taskId' | 'metadata' | 'debouncedSave' | 'prepareTriggerDelivery'>;
@@ -3108,8 +3091,13 @@ type ApprovingTask = Pick<Task, 'taskId' | 'metadata' | 'debouncedSave' | 'prepa
 /** What enabling a proposal came to, before the approver's edit is counted. */
 type Enabling = RoutineRefusal | ({ status: 'approved'; trigger: Trigger } & RoutineInputs);
 
-/** Enables a proposal that takes no events, with the approver's edit in the same write. */
-async function enablePlainTrigger(
+/**
+ * Enables a proposal, with the approver's edit in the same write. `shown` is the digest of the card or window
+ * it is approved from. An event routine first gets the input a new-input condition asks for, owned by the
+ * approver, and is linked as far as the approver may; an input created for it is removed again unless the
+ * routine was enabled.
+ */
+async function enableProposal(
   task: ApprovingTask,
   approver: InputActor,
   pending: Trigger,
@@ -3117,73 +3105,47 @@ async function enablePlainTrigger(
   edit: TriggerEdit | undefined,
 ): Promise<Enabling> {
   const { loadTrigger, enableProposedTrigger } = await import('../system/trigger-store.js');
-  const { isEventRoutine, routineDigest } = await import('../system/routine-review.js');
-
-  const blocked = await refusedBeforeEnabling(task, pending.id, pending);
-  if (blocked) return { status: 'refused', reason: blocked };
-  // Checked again inside the store's lock: an edit since the read may have made it an event routine, and one
-  // that landed since the click must not be approved unseen.
-  const enabled = await enableProposedTrigger(
-    pending.id,
-    approver.kind === 'operator' ? 'cli' : approver.userId,
-    (stored) => {
-      if (isEventRoutine(stored)) return false;
-      if (shown !== undefined && routineDigest(stored) !== shown) return false;
-      if (edit) applyTriggerEdit(stored, edit);
-      return true;
-    },
-  );
-  if (!enabled && (await loadTrigger(pending.id))?.status === 'pending')
-    return { status: 'refused', reason: 'stale_card' };
-  const trigger = await finishTriggerApproval(task, pending.id, enabled);
-  return trigger ? { status: 'approved', trigger, ...noInputs() } : { status: 'not_pending' };
-}
-
-/**
- * Enables an event routine from its review card, whose digest is `shown`. It creates the input a new-input
- * condition asks for, owned by the approver, and links the routine as far as the approver may. An input it
- * created is removed again unless the routine was enabled.
- */
-async function enableEventRoutine(
-  task: ApprovingTask,
-  approver: InputActor,
-  pending: Trigger,
-  shown: string,
-  edit: TriggerEdit | undefined,
-): Promise<Enabling> {
-  const { loadTrigger, enableProposedTrigger } = await import('../system/trigger-store.js');
-  const { bindNewInputs, routineDigest } = await import('../system/routine-review.js');
+  const { bindNewInputs, isEventRoutine, routineDigest } =
+    await import('../system/routine-review.js');
   const { discardInputs, prepareRoutineInputs } = await import('../system/routine-approval.js');
 
   const blocked = await refusedBeforeEnabling(task, pending.id, pending);
   if (blocked) return { status: 'refused', reason: blocked };
 
-  const prepared = await prepareRoutineInputs(pending, approver);
-  if (prepared.status !== 'ready') return prepared;
+  const routine = isEventRoutine(pending);
+  let inputs: RoutineInputs = { linked: [], awaitingOperator: [], created: [] };
+  if (routine) {
+    const prepared = await prepareRoutineInputs(pending, approver);
+    if (prepared.status !== 'ready') return prepared;
+    const { linked, awaitingOperator, created } = prepared;
+    inputs = { linked, awaitingOperator, created };
+  }
 
   let enabled: Trigger | null = null;
   try {
-    // Checked again inside the store's lock: an edit that landed since the click must not be approved unseen.
+    // Checked again inside the store's lock: an edit since the read may have changed what kind of trigger it
+    // is, and one that landed since the click must not be approved unseen.
     enabled = await enableProposedTrigger(
       pending.id,
       approver.kind === 'operator' ? 'cli' : approver.userId,
       (stored) => {
-        if (routineDigest(stored) !== shown || !bindNewInputs(stored, prepared.created))
-          return false;
-        stored.review_card = undefined;
+        if (isEventRoutine(stored) !== routine) return false;
+        if (shown !== undefined && routineDigest(stored) !== shown) return false;
+        if (routine) {
+          if (!bindNewInputs(stored, inputs.created)) return false;
+          stored.review_card = undefined;
+        }
         if (edit) applyTriggerEdit(stored, edit);
         return true;
       },
     );
   } finally {
-    if (!enabled) await discardInputs(prepared.created);
+    if (!enabled) await discardInputs(inputs.created);
   }
   if (!enabled && (await loadTrigger(pending.id))?.status === 'pending')
     return { status: 'refused', reason: 'stale_card' };
   const trigger = await finishTriggerApproval(task, pending.id, enabled);
-  if (!trigger) return { status: 'not_pending' };
-  const { linked, awaitingOperator, created } = prepared;
-  return { status: 'approved', trigger, linked, awaitingOperator, created };
+  return trigger ? { status: 'approved', trigger, ...inputs } : { status: 'not_pending' };
 }
 
 /** Why a pending trigger cannot be enabled now, or null when it can. The reason is recorded in the knowledge log. */

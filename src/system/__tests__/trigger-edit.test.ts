@@ -39,6 +39,7 @@ vi.mock('../trigger-store.js', async (importOriginal) => {
   };
 });
 
+import { aTrigger } from '../../test-support/triggers.js';
 import type { Trigger } from '../../types/trigger.js';
 import {
   applyTriggerEdit,
@@ -54,18 +55,7 @@ const UNCHANGED = { summary: 'Meeting notes', prompt: 'Summarize the meeting.' }
 let saved = 0;
 
 function trigger(status: Trigger['status'] = 'enabled'): Trigger {
-  return {
-    id: `trg-20261208-0900-edit${String(++saved).padStart(2, '0')}`,
-    status,
-    created_by: 'U0DANA',
-    created_at: '2026-12-08T09:00:00.000Z',
-    binding: { type: 'channel', channel_id: 'C0NOTES', channel_name: 'notes' },
-    conditions: [
-      { type: 'schedule', tz: 'UTC', cron: '0 9 * * 1', next_run_at: '2026-12-14T09:00:00.000Z' },
-    ],
-    action: { prompt: 'Summarize the meeting.' },
-    summary: 'Meeting notes',
-  };
+  return aTrigger({ id: `trg-20261208-0900-edit${String(++saved).padStart(2, '0')}`, status });
 }
 
 async function running(status: Trigger['status'] = 'enabled'): Promise<Trigger> {

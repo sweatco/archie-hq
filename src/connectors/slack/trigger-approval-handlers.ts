@@ -9,7 +9,7 @@ import { inputServices, routineMayUseInput } from '../../incoming/access.js';
 import { logger } from '../../system/logger.js';
 import {
   denyPendingTrigger,
-  type RoutineInputs,
+  type TriggerApproval,
   type TriggerDenial,
 } from '../../system/routine-approval.js';
 import {
@@ -59,7 +59,7 @@ import {
   type TriggerWindowOrigin,
 } from './approval-views.js';
 import { fetchMessage, updateMessage } from './client.js';
-import { editOpening, editPlace, noticeLandsIn } from './trigger-edit-window.js';
+import { editOpening, noticeLandsIn } from './trigger-edit-window.js';
 
 type WindowSubmission = Pick<SlackViewMiddlewareArgs<ViewSubmitAction>, 'ack' | 'body' | 'view'>;
 
@@ -145,8 +145,7 @@ export function registerTriggerApprovalHandlers(boltApp: Pick<App, 'action' | 'v
       // A card that still shows its proposal is approved from the window, where it can be edited first.
       if (await openTriggerApprovalWindow(triggerId, shown, body)) return;
       const taskId = threadId ? await findTaskByThread(threadId) : null;
-      let trigger: Trigger | null = null;
-      let inputs: RoutineInputs | undefined;
+      let approved: Extract<TriggerApproval, { status: 'approved' }> | undefined;
       if (taskId) {
         const task = await Task.get(taskId);
         const approval = await task.handleTriggerApproval(
@@ -166,10 +165,7 @@ export function registerTriggerApprovalHandlers(boltApp: Pick<App, 'action' | 'v
           await tell(triggerRefusalText(approval));
           return;
         }
-        if (approval.status === 'approved') {
-          trigger = approval.trigger;
-          inputs = approval;
-        }
+        if (approval.status === 'approved') approved = approval;
       } else {
         logger.warn(
           'Server',
@@ -177,8 +173,8 @@ export function registerTriggerApprovalHandlers(boltApp: Pick<App, 'action' | 'v
         );
       }
       let card: ResolvedCard;
-      if (trigger) {
-        card = approvedTriggerCard({ trigger, userId, inputs });
+      if (approved) {
+        card = approvedTriggerCard(approved, userId);
       } else {
         // Cards are never retracted, so a stale click is routine: read the real state.
         const found = whyNothingApproved(await loadTrigger(triggerId), shown !== undefined);
@@ -262,12 +258,7 @@ export function registerTriggerApprovalHandlers(boltApp: Pick<App, 'action' | 'v
         await tellSubmitter(TRIGGER_NOT_APPROVED_TEXT);
         return;
       }
-      card = approvedTriggerCard({
-        trigger: approval.trigger,
-        userId,
-        edited: approval.edited,
-        inputs: approval,
-      });
+      card = approvedTriggerCard(approval, userId);
     } catch (error) {
       logger.error('Server', 'Error handling a trigger approval submission', error);
       await tellSubmitter(APPROVAL_FAILED_TEXT).catch((failure: unknown) =>
@@ -296,7 +287,7 @@ export function registerTriggerApprovalHandlers(boltApp: Pick<App, 'action' | 'v
     logger.server(`Edit clicked on trigger ${triggerId} by ${userId}`);
 
     try {
-      const opening = await editOpening(triggerId, editPlace(place.channel, userId));
+      const opening = await editOpening(triggerId, place.channel, userId);
       if (opening.status !== 'open') {
         await tell(EDIT_NOT_OPENED_TEXT[opening.status]);
         return;
@@ -318,7 +309,7 @@ export function registerTriggerApprovalHandlers(boltApp: Pick<App, 'action' | 'v
     const { origin, userId, edit, tellSubmitter } = submission;
 
     try {
-      const opening = await editOpening(origin.trigger_id, editPlace(origin.channel, userId));
+      const opening = await editOpening(origin.trigger_id, origin.channel, userId);
       if (opening.status !== 'open') {
         await tellSubmitter(NOT_CHANGED_TEXT[opening.status]);
         return;

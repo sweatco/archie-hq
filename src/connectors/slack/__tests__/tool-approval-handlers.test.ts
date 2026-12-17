@@ -32,29 +32,10 @@ import { logger } from '../../../system/logger.js';
 import { loadMetadata } from '../../../tasks/persistence.js';
 import { Task } from '../../../tasks/task.js';
 import { expectDefined } from '../../../test-support/assertions.js';
+import { fakeBoltApp, type ClickBody, type WindowValues } from '../../../test-support/bolt.js';
 import type { TaskMetadata } from '../../../types/task.js';
 
-type Field = { value?: string | null; selected_options?: unknown[] };
-type ClickBody = {
-  user: { id: string };
-  channel: { id: string };
-  message: { ts: string; thread_ts?: string };
-  trigger_id: string;
-};
-type Click = { ack: () => Promise<void>; action: { value?: string }; body: ClickBody };
-type Submission = {
-  ack: (response?: unknown) => Promise<void>;
-  body: { user: { id: string } };
-  view: { private_metadata: string; state: { values: Record<string, Record<string, Field>> } };
-};
-
-const actions = new Map<string, (click: Click) => Promise<unknown>>();
-const views = new Map<string, (submission: Submission) => Promise<unknown>>();
-const boltApp = {
-  action: (id: string, handler: (click: Click) => Promise<unknown>) => actions.set(id, handler),
-  view: (id: string, handler: (submission: Submission) => Promise<unknown>) =>
-    views.set(id, handler),
-};
+const bolt = fakeBoltApp();
 
 const APPROVER = { id: 'U_CLICKER', name: 'Ada Lovelace' };
 const openView = vi.fn<(args: { trigger_id: string; view: ModalView }) => Promise<unknown>>();
@@ -110,12 +91,7 @@ function pendingCall(
 }
 
 async function click(actionId: 'approve_tool_call' | 'deny_tool_call'): Promise<void> {
-  const ack = vi.fn().mockResolvedValue(undefined);
-  await expectDefined(actions.get(actionId))({
-    ack,
-    action: { value: `${TASK_ID}|digest-1` },
-    body: CARD,
-  });
+  const ack = await bolt.click(actionId, `${TASK_ID}|digest-1`, CARD);
   expect(ack).toHaveBeenCalledTimes(1);
 }
 
@@ -125,13 +101,8 @@ const entered = (fields: { body?: string; count?: string } = {}) => ({
   arg_2: { arg_2: { selected_options: [] } },
 });
 
-async function submit(privateMetadata: unknown, values: Record<string, Record<string, Field>>) {
-  const ack = vi.fn().mockResolvedValue(undefined);
-  await expectDefined(views.get('approve_tool_call'))({
-    ack,
-    body: { user: { id: 'U_CLICKER' } },
-    view: { private_metadata: JSON.stringify(privateMetadata), state: { values } },
-  });
+async function submit(privateMetadata: unknown, values: WindowValues) {
+  const ack = await bolt.submit('approve_tool_call', privateMetadata, values);
   expect(ack).toHaveBeenCalledTimes(1);
   return ack;
 }
@@ -143,8 +114,8 @@ const unknownToSlack = () =>
 
 beforeEach(() => {
   vi.clearAllMocks();
-  actions.clear();
-  views.clear();
+  bolt.actions.clear();
+  bolt.views.clear();
   openView.mockResolvedValue({});
   vi.mocked(createFailFastSlackClient).mockReturnValue({ views: { open: openView } } as never);
   vi.mocked(getUserInfo).mockResolvedValue({ realName: 'Ada Lovelace' } as never);
@@ -152,7 +123,7 @@ beforeEach(() => {
   vi.mocked(isInternalMemoryUser).mockReturnValue(true);
   vi.mocked(Task.get).mockResolvedValue(task as never);
   vi.mocked(loadMetadata).mockResolvedValue(pendingCall());
-  registerToolApprovalHandlers(boltApp as never);
+  registerToolApprovalHandlers(bolt.app as never);
 });
 
 describe('Approve clicked', () => {

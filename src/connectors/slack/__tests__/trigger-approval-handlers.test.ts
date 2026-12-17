@@ -56,30 +56,11 @@ import { loadTrigger } from '../../../system/trigger-store.js';
 import { findTaskByThread } from '../../../tasks/persistence.js';
 import { Task } from '../../../tasks/task.js';
 import { expectDefined } from '../../../test-support/assertions.js';
+import { fakeBoltApp, type ClickBody, type WindowValues } from '../../../test-support/bolt.js';
 import type { Trigger } from '../../../types/trigger.js';
 import { editOpening } from '../trigger-edit-window.js';
 
-type Field = { value?: string | null; selected_options?: unknown[] };
-type ClickBody = {
-  user: { id: string };
-  channel: { id: string };
-  message: { ts: string; thread_ts?: string };
-  trigger_id: string;
-};
-type Click = { ack: () => Promise<void>; action: { value?: string }; body: ClickBody };
-type Submission = {
-  ack: (response?: unknown) => Promise<void>;
-  body: { user: { id: string } };
-  view: { private_metadata: string; state: { values: Record<string, Record<string, Field>> } };
-};
-
-const actions = new Map<string, (click: Click) => Promise<unknown>>();
-const views = new Map<string, (submission: Submission) => Promise<unknown>>();
-const boltApp = {
-  action: (id: string, handler: (click: Click) => Promise<unknown>) => actions.set(id, handler),
-  view: (id: string, handler: (submission: Submission) => Promise<unknown>) =>
-    views.set(id, handler),
-};
+const bolt = fakeBoltApp();
 
 const openView = vi.fn<(args: { trigger_id: string; view: ModalView }) => Promise<unknown>>();
 
@@ -106,17 +87,8 @@ const toldTexts = () => told().map((call) => call[2]);
 const opened = () => expectDefined(openView.mock.calls[0])[0];
 const origin = () => JSON.parse(expectDefined(opened().view.private_metadata)) as unknown;
 
-async function submit(
-  callbackId: string,
-  privateMetadata: unknown,
-  values: Record<string, Record<string, Field>>,
-) {
-  const ack = vi.fn().mockResolvedValue(undefined);
-  await expectDefined(views.get(callbackId))({
-    ack,
-    body: { user: { id: 'U_CLICKER' } },
-    view: { private_metadata: JSON.stringify(privateMetadata), state: { values } },
-  });
+async function submit(callbackId: string, privateMetadata: unknown, values: WindowValues) {
+  const ack = await bolt.submit(callbackId, privateMetadata, values);
   expect(ack).toHaveBeenCalledTimes(1);
   return ack;
 }
@@ -127,15 +99,15 @@ const unknownToSlack = () =>
 
 beforeEach(() => {
   vi.clearAllMocks();
-  actions.clear();
-  views.clear();
+  bolt.actions.clear();
+  bolt.views.clear();
   openView.mockResolvedValue({});
   vi.mocked(createFailFastSlackClient).mockReturnValue({ views: { open: openView } } as never);
   vi.mocked(getUserInfo).mockResolvedValue({ realName: 'Ada Lovelace' } as never);
   vi.mocked(isInternalMemoryUser).mockReturnValue(true);
   vi.mocked(Task.get).mockResolvedValue(task as never);
   vi.mocked(findTaskByThread).mockResolvedValue('task-1');
-  registerTriggerApprovalHandlers(boltApp as never);
+  registerTriggerApprovalHandlers(bolt.app as never);
 });
 
 const TRIGGER_ID = 'trg-20260729-1056-6nd69p';
@@ -319,12 +291,6 @@ describe('a running automation', () => {
     trigger_id: 'trigger-1',
   };
   const ORIGIN = { trigger_id: TRIGGER_ID, channel: 'C_STANDUP', ts: PLACE.ts };
-  const resolvePrivacy: unknown = expect.any(Function);
-  const FROM_STANDUP = { origin: { kind: 'channel', channelId: 'C_STANDUP' }, resolvePrivacy };
-  const FROM_DM = {
-    origin: { kind: 'dm', userId: 'U_CLICKER', channelId: 'D_CLICKER' },
-    resolvePrivacy,
-  };
   const SAVED: Trigger = { ...running, summary: EDIT.summary, action: { prompt: EDIT.prompt } };
   const CHANGES = ['summary: "the standup digest" → "the weekly digest"'];
   /** The message the Edit was clicked in, as it was posted. */
@@ -343,22 +309,17 @@ describe('a running automation', () => {
 
   describe('Edit clicked', () => {
     async function clickEdit(body = PANEL): Promise<void> {
-      const ack = vi.fn().mockResolvedValue(undefined);
-      await expectDefined(actions.get('edit_trigger'))({
-        ack,
-        action: { value: TRIGGER_ID },
-        body,
-      });
+      const ack = await bolt.click('edit_trigger', TRIGGER_ID, body);
       expect(ack).toHaveBeenCalledTimes(1);
     }
 
     it.each([
-      ['a channel', PANEL, FROM_STANDUP],
-      ['a DM, as the DM of whoever clicked', { ...PANEL, channel: { id: 'D_CLICKER' } }, FROM_DM],
-    ])('asks whether the window opens from %s', async (_case, body, from) => {
+      ['a channel', PANEL],
+      ['a DM, as the DM of whoever clicked', { ...PANEL, channel: { id: 'D_CLICKER' } }],
+    ])('asks whether the window opens from %s', async (_case, body) => {
       await clickEdit(body);
 
-      expect(editOpening).toHaveBeenCalledExactlyOnceWith(TRIGGER_ID, from);
+      expect(editOpening).toHaveBeenCalledExactlyOnceWith(TRIGGER_ID, body.channel.id, 'U_CLICKER');
     });
 
     it('opens the window, changing nothing', async () => {
@@ -445,15 +406,19 @@ describe('a running automation', () => {
       submit('edit_trigger', metadata, values);
 
     it.each([
-      ['a channel', ORIGIN, FROM_STANDUP],
-      ['a DM', { ...ORIGIN, channel: 'D_CLICKER' }, FROM_DM],
+      ['a channel', ORIGIN],
+      ['a DM', { ...ORIGIN, channel: 'D_CLICKER' }],
     ])(
       'asks whether the window still opens from %s, then hands the decision the edit and whether it may be changed',
-      async (_case, metadata, from) => {
+      async (_case, metadata) => {
         const ack = await submitEdit(ENTERED, metadata);
 
         expect(ack).toHaveBeenCalledWith();
-        expect(editOpening).toHaveBeenCalledExactlyOnceWith(TRIGGER_ID, from);
+        expect(editOpening).toHaveBeenCalledExactlyOnceWith(
+          TRIGGER_ID,
+          metadata.channel,
+          'U_CLICKER',
+        );
         expect(editLiveTrigger).toHaveBeenCalledExactlyOnceWith(TRIGGER_ID, EDIT, true);
       },
     );

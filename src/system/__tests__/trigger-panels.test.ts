@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from 'vitest';
 import { expectDefined } from '../../test-support/assertions.js';
+import { aTrigger } from '../../test-support/triggers.js';
 import type { Trigger, TriggerCondition } from '../../types/trigger.js';
 import { TRIGGER_PANEL_LIMIT, triggersPanelBlocks, withTriggerTitle } from '../trigger-panels.js';
 
@@ -32,17 +33,8 @@ const EVENT: TriggerCondition = {
 let made = 0;
 
 function trigger(condition: TriggerCondition, over: Partial<Trigger> = {}): Trigger {
-  return {
-    id: `trg-20261208-0900-row${String(++made).padStart(3, '0')}`,
-    status: 'enabled',
-    created_by: 'U0DANA',
-    created_at: '2026-12-08T09:00:00.000Z',
-    binding: { type: 'channel', channel_id: 'C0NOTES', channel_name: 'notes' },
-    conditions: [condition],
-    action: { prompt: 'Summarize the meeting.' },
-    summary: 'Meeting notes',
-    ...over,
-  };
+  const id = `trg-20261208-0900-row${String(++made).padStart(3, '0')}`;
+  return aTrigger({ id, conditions: [condition], ...over });
 }
 
 type Row = { type: 'section'; text: { text: string }; accessory?: unknown };

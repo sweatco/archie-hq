@@ -20,36 +20,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Trigger } from '../../../types/trigger.js';
 
-type Click = {
-  ack: () => Promise<void>;
-  action: { value: string };
-  body: {
-    user: { id: string };
-    channel: { id: string };
-    message: { ts: string; thread_ts?: string };
-    trigger_id?: string;
-  };
-};
-type Submission = {
-  ack: () => Promise<void>;
-  body: { user: { id: string } };
-  view: {
-    private_metadata: string;
-    state: { values: Record<string, Record<string, { value?: string | null }>> };
-  };
-};
-
-const bolt = {
-  actions: new Map<string, (click: Click) => Promise<unknown>>(),
-  views: new Map<string, (submission: Submission) => Promise<unknown>>(),
-};
-const boltApp = {
-  action: (name: string, handler: (click: Click) => Promise<unknown>) =>
-    bolt.actions.set(name, handler),
-  view: (id: string, handler: (submission: Submission) => Promise<unknown>) =>
-    bolt.views.set(id, handler),
-};
-
 vi.mock('../client.js', () => ({
   getUserInfo: vi.fn(),
   isInternalMemoryUser: vi.fn().mockReturnValue(true),
@@ -129,6 +99,9 @@ import type { TriggerApproval } from '../../../system/routine-approval.js';
 import { routineDigest } from '../../../system/routine-review.js';
 import { setInputServices } from '../../../incoming/access.js';
 import { expectDefined } from '../../../test-support/assertions.js';
+import { fakeBoltApp } from '../../../test-support/bolt.js';
+
+const bolt = fakeBoltApp();
 
 const TRIGGER_ID = 'trg-20260729-1056-6nd69p';
 
@@ -169,13 +142,8 @@ const clickBody = {
   trigger_id: 'trigger-1',
 };
 async function click(actionId: 'approve_trigger' | 'deny_trigger'): Promise<void> {
-  const handler = bolt.actions.get(actionId);
-  expect(handler, `${actionId} handler was never registered`).toBeDefined();
-  await expectDefined(handler)({
-    action: { value: TRIGGER_ID },
-    ack: vi.fn().mockResolvedValue(undefined),
-    body: clickBody,
-  });
+  expect(bolt.actions.get(actionId), `${actionId} handler was never registered`).toBeDefined();
+  await bolt.click(actionId, TRIGGER_ID, clickBody);
 }
 
 /** The text the card was rewritten to. */
@@ -200,7 +168,7 @@ beforeEach(() => {
   loadTrigger.mockResolvedValue(null);
   vi.mocked(isInternalMemoryUser).mockReturnValue(true);
   vi.mocked(createFailFastSlackClient).mockReturnValue({ views: { open: openView } } as never);
-  registerTriggerApprovalHandlers(boltApp as never);
+  registerTriggerApprovalHandlers(bolt.app as never);
 });
 
 describe('deny_trigger — with no task, the status gate still holds', () => {
@@ -384,11 +352,7 @@ describe('approve_trigger — an event routine is approved from the card that wa
   const DIGEST = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
 
   async function clickCard(value: string): Promise<void> {
-    await expectDefined(bolt.actions.get('approve_trigger'))({
-      action: { value },
-      ack: vi.fn().mockResolvedValue(undefined),
-      body: clickBody,
-    });
+    await bolt.click('approve_trigger', value, clickBody);
   }
 
   function taskThatAnswers(approval: unknown) {
@@ -553,11 +517,7 @@ describe('approve_trigger — the approval window', () => {
   });
 
   async function clickApprove(reference = REFERENCE): Promise<void> {
-    await expectDefined(bolt.actions.get('approve_trigger'))({
-      action: { value: reference },
-      ack: vi.fn().mockResolvedValue(undefined),
-      body: clickBody,
-    });
+    await bolt.click('approve_trigger', reference, clickBody);
   }
 
   function cardTask() {

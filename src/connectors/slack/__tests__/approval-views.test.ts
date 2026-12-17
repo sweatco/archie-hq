@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from 'vitest';
+import type { RoutineInputs } from '../../../system/routine-approval.js';
 import { routineDigest } from '../../../system/routine-review.js';
 import { triggerWhen, triggerWhere } from '../../../system/trigger-scheduler.js';
 import { expectDefined } from '../../../test-support/assertions.js';
-import type { Trigger } from '../../../types/trigger.js';
+import { aTrigger } from '../../../test-support/triggers.js';
 import {
   BLANK_INSTRUCTIONS_ERROR,
   EDIT_NOT_OPENED_TEXT,
@@ -201,24 +202,8 @@ describe('the tool-call window', () => {
   });
 });
 
-function makeTrigger(over: Partial<Trigger> = {}): Trigger {
-  return {
-    id: 'trg-20261208-0900-notes1',
-    status: 'enabled',
-    created_by: 'U0DANA',
-    created_at: '2026-12-08T09:00:00.000Z',
-    binding: { type: 'channel', channel_id: 'C0NOTES', channel_name: 'notes' },
-    conditions: [
-      { type: 'schedule', tz: 'UTC', cron: '0 9 * * 1', next_run_at: '2026-12-14T09:00:00.000Z' },
-    ],
-    action: { prompt: 'Summarize the meeting.' },
-    summary: 'Meeting notes',
-    ...over,
-  };
-}
-
 describe('the automation window', () => {
-  const trigger = makeTrigger();
+  const trigger = aTrigger();
 
   it.each([
     [
@@ -279,7 +264,7 @@ describe('the automation window', () => {
   });
 
   it('shows instructions too long to edit read-only', () => {
-    const long = makeTrigger({ action: { prompt: 'x'.repeat(3001) } });
+    const long = aTrigger({ action: { prompt: 'x'.repeat(3001) } });
     const { blocks } = triggerWindowView('approve', long, PLACE);
     expect(blocks[1]).toMatchObject({
       type: 'section',
@@ -292,13 +277,13 @@ describe('the automation window', () => {
 
   it('sets no length limit of its own on the summary', () => {
     const summary = 'x'.repeat(180);
-    const { blocks } = triggerWindowView('edit', makeTrigger({ summary }), PLACE);
+    const { blocks } = triggerWindowView('edit', aTrigger({ summary }), PLACE);
     expect(blocks[0]).toMatchObject({ element: { initial_value: summary } });
     expect(blocks[0]).not.toHaveProperty('element.max_length');
   });
 
   it('starts the summary as one line and the instructions with LF only', () => {
-    const stored = makeTrigger({
+    const stored = aTrigger({
       summary: 'Daily\nsummary',
       action: { prompt: 'Summarize the day.\r\nKeep it short.' },
     });
@@ -310,7 +295,7 @@ describe('the automation window', () => {
   });
 
   it('leaves What empty for a trigger without a summary', () => {
-    const { blocks } = triggerWindowView('approve', makeTrigger({ summary: undefined }), PLACE);
+    const { blocks } = triggerWindowView('approve', aTrigger({ summary: undefined }), PLACE);
     expect(blocks[0]).not.toHaveProperty('element.initial_value');
   });
 
@@ -359,11 +344,24 @@ describe('the automation window', () => {
 });
 
 describe('the card of an approved automation', () => {
-  const trigger = makeTrigger();
+  const trigger = aTrigger();
   const INPUT_ID = 'inp-AAAAAAAAAAAAAAAAAAAAAA';
+  const approved = (over: Partial<RoutineInputs & { edited: boolean }> = {}) =>
+    approvedTriggerCard(
+      {
+        status: 'approved',
+        trigger,
+        edited: false,
+        linked: [],
+        awaitingOperator: [],
+        created: [],
+        ...over,
+      },
+      'U0DANA',
+    );
 
   it('says who approved it, and with edits when there were any, with no button', () => {
-    const card = (edited: boolean) => approvedTriggerCard({ trigger, userId: 'U0DANA', edited });
+    const card = (edited: boolean) => approved({ edited });
     expect(card(false)).toEqual({
       text: '✅ Approved by <@U0DANA> — *Meeting notes* is now on.',
       blocks: [],
@@ -375,18 +373,13 @@ describe('the card of an approved automation', () => {
   });
 
   it('offers the Settings button of a linked input and nothing else', () => {
-    const inputs = { linked: [INPUT_ID], awaitingOperator: [], created: [] };
-    const card = approvedTriggerCard({ trigger, userId: 'U0DANA', inputs });
+    const card = approved({ linked: [INPUT_ID] });
     const [, actions] = card.blocks as [unknown, { elements: Array<{ action_id: string }> }];
     expect(actions.elements.map((button) => button.action_id)).toEqual(['input_settings']);
   });
 
   it('says who owns a new input and what waits for the operator', () => {
-    const card = approvedTriggerCard({
-      trigger,
-      userId: 'U0DANA',
-      inputs: { linked: [], awaitingOperator: [INPUT_ID], created: [INPUT_ID] },
-    });
+    const card = approved({ awaitingOperator: [INPUT_ID], created: [INPUT_ID] });
     expect(card.text).toBe(
       '✅ Approved by <@U0DANA> — *Meeting notes* is now on. <@U0DANA> owns its new input.' +
         ' It receives events once an operator links it to its input.',
@@ -395,7 +388,7 @@ describe('the card of an approved automation', () => {
 });
 
 describe('the card of an Approve click that approved nothing', () => {
-  const trigger = makeTrigger();
+  const trigger = aTrigger();
   const INPUT_ID = 'inp-AAAAAAAAAAAAAAAAAAAAAA';
 
   it('says a routine is already on, with no button', () => {
@@ -443,7 +436,7 @@ describe('the card of an Approve click that approved nothing', () => {
   });
 
   it('keeps the buttons of a proposal that is still pending, under what went wrong', () => {
-    const pending = makeTrigger({ status: 'pending' });
+    const pending = aTrigger({ status: 'pending' });
 
     const card = nothingApprovedCard({ reason: 'still_pending', trigger: pending }, 'U0DANA');
 
@@ -526,6 +519,6 @@ describe('what editing a running automation tells its author', () => {
   });
 
   it('confirms an edit to whoever made it', () => {
-    expect(editedText(makeTrigger())).toBe('✏️ Automation updated — *Meeting notes*');
+    expect(editedText(aTrigger())).toBe('✏️ Automation updated — *Meeting notes*');
   });
 });

@@ -24,7 +24,6 @@ type GrantableCall =
       digest: string;
       input: Record<string, unknown>;
       changes: ReturnType<typeof describeEdits>;
-      mayChange: boolean;
     };
 
 /** The call an approval would grant, or undefined when the edit was not made to this request and its arguments. */
@@ -44,7 +43,7 @@ export function callToGrant(
   // Unchanged values take the plain approval, so they can grant only the call as requested.
   if (digest === pending.digest) return { edited: false, digest };
   const changes = describeEdits(pending.input, edit.input);
-  return { edited: true, digest, input: edit.input, changes, mayChange: edit.mayChange };
+  return { edited: true, digest, input: edit.input, changes };
 }
 
 export function grantToolCall(

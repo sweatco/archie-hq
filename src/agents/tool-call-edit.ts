@@ -21,7 +21,7 @@ export type EditField =
   | { kind: 'json'; key: string; value: JsonContainer; json: string }
   | { kind: 'fixed'; key: string; value: unknown };
 
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null) return false;
   const prototype: unknown = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
@@ -65,7 +65,7 @@ export function shownText(text: string): string {
 /** What the approver entered for one argument: a checkbox for a boolean, text for every other kind. */
 export type EnteredValue = string | boolean;
 
-export type EditedInput =
+type EditedInput =
   | { status: 'valid'; input: Record<string, unknown> }
   /** One message per argument name. */
   | { status: 'invalid'; errors: Map<string, string> }

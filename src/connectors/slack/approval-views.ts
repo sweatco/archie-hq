@@ -20,13 +20,14 @@ import {
   type TriggerApproval,
   type TriggerDenial,
 } from '../../system/routine-approval.js';
-import { routineDigest, type NothingApproved } from '../../system/routine-review.js';
 import {
-  MAX_EDITABLE_PROMPT,
-  shownSummary,
-  type LiveTriggerEdit,
-  type TriggerEdit,
-} from '../../system/trigger-edit.js';
+  SECTION_TEXT_MAX,
+  clipped,
+  field,
+  routineDigest,
+  type NothingApproved,
+} from '../../system/routine-review.js';
+import { shownSummary, type LiveTriggerEdit, type TriggerEdit } from '../../system/trigger-edit.js';
 import { EDIT_TRIGGER } from '../../system/trigger-panels.js';
 import {
   buildTriggerApprovalBlocks,
@@ -42,7 +43,7 @@ export const APPROVE_TOOL_CALL = 'approve_tool_call';
 export const APPROVE_TRIGGER = 'approve_trigger';
 
 /** A window's submitted fields as Slack reports them: block id, then action id. */
-export type WindowState = Record<
+type WindowState = Record<
   string,
   Record<string, { value?: string | null; selected_options?: unknown[] }>
 >;
@@ -66,10 +67,6 @@ function decoded<T>(schema: z.ZodType<T>, privateMetadata: string): T | undefine
   } catch {
     return undefined;
   }
-}
-
-function clip(text: string, cap: number): string {
-  return text.length > cap ? `${text.slice(0, cap - 1)}…` : text;
 }
 
 // ---- Tool call ----
@@ -146,7 +143,7 @@ export function toolCallWindowView(
 
 function argumentBlock(field: EditField, index: number): KnownBlock {
   const blockId = argumentBlockId(index);
-  const label = { type: 'plain_text' as const, text: clip(field.key, 2000) || '""' };
+  const label = { type: 'plain_text' as const, text: clipped(field.key, 2000) || '""' };
   switch (field.kind) {
     case 'text':
       return {
@@ -212,7 +209,7 @@ function argumentBlock(field: EditField, index: number): KnownBlock {
         block_id: blockId,
         text: {
           type: 'plain_text',
-          text: `${clip(field.key, 200)} (not editable): ${clip(JSON.stringify(field.value) ?? String(field.value), 500)}`,
+          text: `${clipped(field.key, 200)} (not editable): ${clipped(JSON.stringify(field.value) ?? String(field.value), 500)}`,
         },
       };
   }
@@ -309,7 +306,7 @@ export function triggerWindowOrigin(privateMetadata: string): TriggerWindowOrigi
 
 /** An approval is checked against what its window showed; a save to a running trigger is not. */
 const proposalOriginSchema = triggerOriginSchema.extend({ digest: z.string() });
-export type ProposalWindowOrigin = z.infer<typeof proposalOriginSchema>;
+type ProposalWindowOrigin = z.infer<typeof proposalOriginSchema>;
 
 export function proposalWindowOrigin(privateMetadata: string): ProposalWindowOrigin | undefined {
   return decoded(proposalOriginSchema, privateMetadata);
@@ -344,7 +341,7 @@ export function triggerWindowView(
   };
   const prompt = shownText(trigger.action.prompt);
   const instructions: KnownBlock =
-    prompt.length <= MAX_EDITABLE_PROMPT
+    prompt.length <= MAX_FIELD_LENGTH
       ? {
           type: 'input',
           block_id: TRIGGER_PROMPT_BLOCK,
@@ -353,7 +350,7 @@ export function triggerWindowView(
             type: 'plain_text_input',
             action_id: TRIGGER_PROMPT_BLOCK,
             multiline: true,
-            max_length: MAX_EDITABLE_PROMPT,
+            max_length: MAX_FIELD_LENGTH,
             initial_value: prompt,
           },
         }
@@ -361,7 +358,7 @@ export function triggerWindowView(
           type: 'section',
           text: {
             type: 'plain_text',
-            text: `Instructions (too long to edit here): ${clip(prompt, 2900)}`,
+            text: `Instructions (too long to edit here): ${clipped(prompt, SECTION_TEXT_MAX)}`,
           },
         };
   const summary = shownSummary(trigger);
@@ -387,10 +384,7 @@ export function triggerWindowView(
       instructions,
       {
         type: 'section',
-        fields: [
-          { type: 'mrkdwn', text: `*When*\n${clip(triggerWhen(trigger), 1900)}` },
-          { type: 'mrkdwn', text: `*Where*\n${clip(triggerWhere(trigger), 1900)}` },
-        ],
+        fields: [field('When', triggerWhen(trigger)), field('Where', triggerWhere(trigger))],
       },
       { type: 'context', elements: [{ type: 'mrkdwn', text: hint }] },
     ],
@@ -406,13 +400,6 @@ export function enteredTriggerEdit(state: WindowState): TriggerEdit {
   };
 }
 
-interface ApprovedTrigger {
-  trigger: Trigger;
-  userId: string;
-  edited?: boolean;
-  inputs?: RoutineInputs;
-}
-
 /** What a card is rewritten to. No blocks leaves it without buttons. */
 export interface ResolvedCard {
   text: string;
@@ -420,16 +407,14 @@ export interface ResolvedCard {
 }
 
 /** The card of an approved trigger, with the input controls when an event routine was linked to an owned input. */
-export function approvedTriggerCard({
-  trigger,
-  userId,
-  edited = false,
-  inputs,
-}: ApprovedTrigger): ResolvedCard {
-  const verb = edited ? 'Approved with edits' : 'Approved';
-  const note = inputs ? routineApprovalNote(inputs, userId) : '';
-  const text = `✅ ${verb} by <@${userId}> — *${triggerWhat(trigger)}* is now on.${note}`;
-  const [linkedInput] = inputs?.linked ?? [];
+export function approvedTriggerCard(
+  approval: Extract<TriggerApproval, { status: 'approved' }>,
+  userId: string,
+): ResolvedCard {
+  const verb = approval.edited ? 'Approved with edits' : 'Approved';
+  const note = routineApprovalNote(approval, userId);
+  const text = `✅ ${verb} by <@${userId}> — *${triggerWhat(approval.trigger)}* is now on.${note}`;
+  const [linkedInput] = approval.linked;
   return { text, blocks: linkedInput ? inputControlBlocks(text, linkedInput) : [] };
 }
 

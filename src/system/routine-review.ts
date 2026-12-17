@@ -113,7 +113,7 @@ export interface RoutineReview {
 }
 
 // Slack limits a section's text to 3,000 characters and a field's to 2,000.
-const SECTION_TEXT_MAX = 2900;
+export const SECTION_TEXT_MAX = 2900;
 const FIELD_TEXT_MAX = 1900;
 const INSTRUCTION_SECTIONS_MAX = 10;
 
@@ -122,11 +122,11 @@ export function plain(text: string): string {
   return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 }
 
-function clipped(text: string): string {
-  return text.length > FIELD_TEXT_MAX ? `${text.slice(0, FIELD_TEXT_MAX - 1)}…` : text;
+export function clipped(text: string, max = FIELD_TEXT_MAX): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-function field(title: string, value: string): { type: 'mrkdwn'; text: string } {
+export function field(title: string, value: string): { type: 'mrkdwn'; text: string } {
   return { type: 'mrkdwn', text: `*${title}*\n${clipped(value)}` };
 }
 

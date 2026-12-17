@@ -10,13 +10,7 @@ import { parseEditedInput } from '../../agents/tool-call-edit.js';
 import { logger } from '../../system/logger.js';
 import { loadMetadata } from '../../tasks/persistence.js';
 import { Task } from '../../tasks/task.js';
-import {
-  clickedCard,
-  isInternalEditor,
-  openWindow,
-  tellIn,
-  type ButtonClick,
-} from './approval-interaction.js';
+import { clickedCard, openWindow, tellIn, type ButtonClick } from './approval-interaction.js';
 import {
   APPROVE_TOOL_CALL,
   CHANGE_NEEDS_MEMBER_TEXT,
@@ -30,7 +24,7 @@ import {
   toolCallWindowView,
   type ToolCallWindowOrigin,
 } from './approval-views.js';
-import { getUserInfo, isExternalUser } from './client.js';
+import { getUserInfo, isExternalUser, isInternalMemoryUser } from './client.js';
 
 /** Parse a tool-approval button value (`<taskId>|<digest>`). */
 function parseToolApprovalButtonValue(value: string): { taskId: string; digest: string } {
@@ -39,24 +33,34 @@ function parseToolApprovalButtonValue(value: string): { taskId: string; digest: 
   return { taskId: value.slice(0, pipe), digest: value.slice(pipe + 1) };
 }
 
-/** Resolve the clicker for attribution; never blocks resolution. */
-async function resolveApprover(
-  userId: string | undefined,
-): Promise<{ id: string; name: string } | undefined> {
-  if (!userId) return undefined;
+type Approver = { id: string; name: string };
+
+/**
+ * Resolve who acts, from one lookup: the approver for attribution, and whether they may change a value, which
+ * only a confirmed member of this workspace may. Never blocks resolution.
+ */
+async function resolveSubmitter(
+  userId: string,
+): Promise<{ approver: Approver | undefined; mayChange: boolean }> {
   try {
     const info = await getUserInfo(userId);
+    const mayChange = isInternalMemoryUser(info);
     if (isExternalUser(info)) {
       logger.system(
         `Tool-call approver ${userId} is external/guest — identity omitted from the finding`,
       );
-      return undefined;
+      return { approver: undefined, mayChange };
     }
-    return { id: userId, name: info.realName };
+    return { approver: { id: userId, name: info.realName }, mayChange };
   } catch (error) {
     logger.warn('Slack', `Failed to resolve tool-call approver ${userId}`, error);
-    return { id: userId, name: userId };
+    return { approver: { id: userId, name: userId }, mayChange: false };
   }
+}
+
+/** Resolve the clicker for attribution; never blocks resolution. */
+async function resolveApprover(userId: string | undefined): Promise<Approver | undefined> {
+  return userId ? (await resolveSubmitter(userId)).approver : undefined;
 }
 
 // Before an approval window opens, only what is on this host is read: Slack gives a click three seconds.
@@ -180,8 +184,7 @@ export function registerToolApprovalHandlers(boltApp: Pick<App, 'action' | 'view
     );
 
     try {
-      const approver = await resolveApprover(userId);
-      const mayChange = await isInternalEditor(userId);
+      const { approver, mayChange } = await resolveSubmitter(userId);
       const task = await Task.get(origin.task_id);
       const outcome = await task.handleToolCallApproval(approver, origin.digest, {
         input: edited.input,

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { MessageQueue } from '../message-queue.js';
 import { expectDefined } from '../../test-support/assertions.js';
 import { mcpToolHandler } from '../../test-support/mcp.js';
+import { aTrigger } from '../../test-support/triggers.js';
 import type { Trigger, TriggerCondition } from '../../types/trigger.js';
 
 vi.mock('../../connectors/github/client.js', () => ({
@@ -78,17 +79,13 @@ const INPUT_ID = 'inp-AAAAAAAAAAAAAAAAAAAAAA';
 const NAMES = new Map([[INPUT_ID, 'Meeting recordings']]);
 
 function trigger(name: string, condition: TriggerCondition, over: Partial<Trigger> = {}): Trigger {
-  return {
+  return aTrigger({
     id: `trg-20261208-0900-${name}`,
-    status: 'enabled',
-    created_by: 'U0DANA',
-    created_at: '2026-12-08T09:00:00.000Z',
-    binding: { type: 'channel', channel_id: 'C0NOTES', channel_name: 'notes' },
     conditions: [condition],
     action: { prompt: 'Do the work.' },
     summary: name,
     ...over,
-  };
+  });
 }
 
 const SCHEDULE: TriggerCondition = {

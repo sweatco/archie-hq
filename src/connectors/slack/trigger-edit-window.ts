@@ -5,23 +5,6 @@ import { triggerVisibleFrom, type TriggerOrigin } from '../../system/trigger-vis
 import type { Trigger } from '../../types/trigger.js';
 import { fetchChannelIsPrivate } from './client.js';
 
-/** The conversation an edit comes from, and how a channel's current privacy is read for it. */
-export interface EditPlace {
-  origin: TriggerOrigin;
-  resolvePrivacy: (channelId: string) => Promise<boolean>;
-}
-
-/** The conversation an Edit window is opened from, as trigger visibility reads it: a DM with whoever clicked, or a channel. */
-export function editPlace(channelId: string | undefined, userId: string): EditPlace {
-  return {
-    origin: channelId?.startsWith('D')
-      ? { kind: 'dm', userId, channelId }
-      : { kind: 'channel', channelId },
-    // One channel, not the workspace list: refreshing that can outlast the three seconds Slack gives a click.
-    resolvePrivacy: (id) => fetchChannelIsPrivate(id).catch(() => true),
-  };
-}
-
 export type EditOpening =
   | { status: 'open'; trigger: Trigger }
   | { status: 'gone' }
@@ -29,19 +12,25 @@ export type EditOpening =
   | { status: 'not_visible' };
 
 /**
- * Whether the window that edits a trigger opens from a conversation. Only a running trigger is edited there, and
- * only where a list may show it: the window shows its instructions.
+ * Whether the window that edits a trigger opens from a conversation: a DM with `userId`, or a channel. Only a
+ * running trigger is edited there, and only where a list may show it: the window shows its instructions.
  */
 export async function editOpening(
   id: string,
-  { origin, resolvePrivacy }: EditPlace,
+  channelId: string | undefined,
+  userId: string,
 ): Promise<EditOpening> {
   const trigger = await loadTrigger(id);
   if (!trigger || trigger.status === 'pending') return { status: 'gone' };
   // The conversation a trigger runs in sees it whatever the channel's privacy, so nothing is looked up.
-  const visible =
-    origin.channelId === trigger.binding.channel_id ||
-    (await triggerVisibleFrom(trigger, origin, resolvePrivacy));
+  if (channelId === trigger.binding.channel_id) return { status: 'open', trigger };
+  const origin: TriggerOrigin = channelId?.startsWith('D')
+    ? { kind: 'dm', userId, channelId }
+    : { kind: 'channel', channelId };
+  // One channel, not the workspace list: refreshing that can outlast the three seconds Slack gives a click.
+  const visible = await triggerVisibleFrom(trigger, origin, (boundChannelId) =>
+    fetchChannelIsPrivate(boundChannelId).catch(() => true),
+  );
   return visible ? { status: 'open', trigger } : { status: 'not_visible' };
 }
 

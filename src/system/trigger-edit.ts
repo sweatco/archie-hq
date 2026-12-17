@@ -1,20 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /** Editing a trigger from its window, before approval or while it runs: its summary and, when short enough, its instructions. */
-import { MAX_FIELD_LENGTH, shownText } from '../agents/tool-call-edit.js';
+import { shownText } from '../agents/tool-call-edit.js';
 import type { Trigger } from '../types/trigger.js';
 import { deindexTrigger, indexTrigger } from './trigger-scheduler.js';
 import { loadTrigger, updateLiveTrigger } from './trigger-store.js';
-
-export const MAX_EDITABLE_PROMPT = MAX_FIELD_LENGTH;
 
 /** An empty summary leaves the trigger without one; no prompt means the instructions were not editable. */
 export interface TriggerEdit {
   summary: string;
   prompt?: string;
-}
-
-function editedSummary(edit: TriggerEdit): string | undefined {
-  return edit.summary.trim() || undefined;
 }
 
 /** The summary as the window's single-line field shows it: line breaks, and the whitespace around them, as one space. */
@@ -26,9 +20,19 @@ export function shownSummary(trigger: Trigger): string {
     .join(' ');
 }
 
-/** The edit's instructions, unless they are what the window showed. */
+/** The summary the window showed beside the one the edit enters, unless they are the same. */
+function editedSummary(
+  trigger: Trigger,
+  edit: TriggerEdit,
+): { before: string; after: string } | undefined {
+  const before = shownSummary(trigger);
+  const after = edit.summary.trim();
+  return before === after ? undefined : { before, after };
+}
+
+/** The edit's instructions, unless they are what the window showed. Blank instructions are no edit. */
 function editedPrompt(trigger: Trigger, edit: TriggerEdit): string | undefined {
-  if (edit.prompt === undefined) return undefined;
+  if (edit.prompt === undefined || !edit.prompt.trim()) return undefined;
   const unchanged = shownText(edit.prompt) === shownText(trigger.action.prompt);
   return unchanged ? undefined : edit.prompt;
 }
@@ -36,17 +40,16 @@ function editedPrompt(trigger: Trigger, edit: TriggerEdit): string | undefined {
 /** One entry per field the edit changes, for the audit finding. Empty when nothing changed. */
 export function triggerEditChanges(trigger: Trigger, edit: TriggerEdit): string[] {
   const changes: string[] = [];
-  const before = shownSummary(trigger);
-  const after = editedSummary(edit) ?? '';
-  if (before !== after) changes.push(`summary: "${before}" → "${after}"`);
+  const summary = editedSummary(trigger, edit);
+  if (summary) changes.push(`summary: "${summary.before}" → "${summary.after}"`);
   if (editedPrompt(trigger, edit) !== undefined) changes.push('instructions: edited');
   return changes;
 }
 
 /** A field entered as the window showed it keeps its stored value byte for byte. */
 export function applyTriggerEdit(trigger: Trigger, edit: TriggerEdit): void {
-  const summary = editedSummary(edit);
-  if (shownSummary(trigger) !== (summary ?? '')) trigger.summary = summary;
+  const summary = editedSummary(trigger, edit);
+  if (summary) trigger.summary = summary.after || undefined;
   const prompt = editedPrompt(trigger, edit);
   if (prompt !== undefined) trigger.action.prompt = prompt;
 }
