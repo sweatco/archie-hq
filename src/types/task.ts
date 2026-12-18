@@ -268,6 +268,8 @@ export interface AgentSessionState {
 
 export interface TaskMetadata {
   task_id: string;
+  /** Key of the bot this task belongs to. Absent on tasks created before bots existed; read it through `taskBotKey`. */
+  bot?: string;
   approved_start?: {
     correlation: string;
     version: string;

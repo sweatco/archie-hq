@@ -88,6 +88,10 @@ Nothing is cloned when a task starts. The GitHub App installation is the allowli
 
 Normal Slack, GitHub and system wakes reach the PM as inline text, framed by builders in `src/agents/prompts.ts`. `knowledge.log` records the same content for memory extraction, the people section and audit. Recovery and session-reset prompts can direct the PM to read the log to reconstruct missing context. See [persistence.md](persistence.md#the-knowledge-log).
 
+### Bots
+
+A task belongs to one bot, recorded in its metadata. Master is the built-in PM prompt; other bots are `bots/<key>.md` files in the plugins repo that extend or replace it. See [agents.md](agents.md#prompt).
+
 ### Per-task instances
 
 Each task gets its own `Task` instance holding one message queue, one agent handle and session, task-scoped budgets (research requests, wall-clock timeout) and metadata persisted to disk through a 500 ms debounce.

@@ -83,11 +83,11 @@ export function renderEventLine(e: TaskEvent): string | null {
 export class ArchieClient {
   constructor(private baseUrl: string) {}
 
-  async createTask(message: string): Promise<string> {
+  async createTask(message: string, bot?: string): Promise<string> {
     const res = await fetch(`${this.baseUrl}/api/tasks`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message }),
+      body: JSON.stringify({ message, bot }),
     });
     if (!res.ok) throw new Error(`Failed to create task: ${res.status} ${await res.text()}`);
     const data = (await res.json()) as { task_id: string };

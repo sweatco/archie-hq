@@ -11,7 +11,7 @@ import { MessageInput } from './components/MessageInput.js';
 
 type View = 'list' | 'detail' | 'create' | 'triggers';
 
-export function App() {
+export function App({ bot }: { bot?: string }) {
   const { exit } = useApp();
   const { stdout } = useStdout();
   const termHeight = stdout?.rows ?? 24;
@@ -100,7 +100,7 @@ export function App() {
 
   const handleCreateTask = async (message: string) => {
     try {
-      const taskId = await createTask(message);
+      const taskId = await createTask(message, bot);
       setLiveEvents([]);
       setSelectedTaskId(taskId);
       setView('detail');

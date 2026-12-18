@@ -59,9 +59,12 @@ const server = new McpServer({
 server.tool(
   'create_task',
   'Create a new Archie task. Returns the task ID.',
-  { message: z.string().describe('The task description / user message') },
-  async ({ message }) => {
-    const taskId = await client.createTask(message);
+  {
+    message: z.string().describe('The task description / user message'),
+    bot: z.string().optional().describe('Bot key from bots/<key>.md in the plugins repo'),
+  },
+  async ({ message, bot }) => {
+    const taskId = await client.createTask(message, bot);
     return { content: [{ type: 'text', text: taskId }] };
   },
 );
