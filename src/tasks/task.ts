@@ -79,11 +79,13 @@ import {
   persistTaskMetadata,
   taskExistsOnDisk,
   reconcilePersistedMemoryMetadata,
+  findThreadBots,
 } from './persistence.js';
 import { getIsShuttingDown } from '../system/shutdown.js';
 import { scheduleIdleCheck } from './recovery.js';
 import { scanPmDef } from '../agents/registry.js';
-import { MASTER_BOT_KEY, UnknownBotError, isKnownBot } from '../agents/bots.js';
+import { MASTER_BOT_KEY, UnknownBotError, isKnownBot, taskBotKey } from '../agents/bots.js';
+import { isArchieIdentity, slackFor, type SlackRuntime } from '../connectors/slack/runtime.js';
 import type { AttachedRepo } from '../types/task.js';
 import { syncPlugins } from '../system/plugin-sync.js';
 import {
@@ -100,10 +102,8 @@ import {
   formatSlackChannelRef,
   formatSlackChannelDisplay,
   classifySlackMemoryScope,
-  getBotUserId,
   getChannelInfo,
   isInternalMemoryUser,
-  getSlackClient,
 } from '../connectors/slack/client.js';
 import type { SlackReactionsResult } from '../connectors/slack/client.js';
 import { renderMessageBody, shouldRedact } from '../connectors/slack/message-body.js';
@@ -169,6 +169,8 @@ const INCOMING_EVENT_FILE = 'incoming-event.json';
  * The lock is all the coordination needed because the open body re-checks for an existing thread first: whoever runs second finds the thread the first one linked and posts into it. An attempt that fails links nothing, so the next caller may legitimately try again — which is what makes a failed first post non-wedging rather than terminal.
  */
 const homeThreadLock = createKeyedLock();
+
+type SlackPost = (args: Parameters<typeof postSlackMessage>[1]) => Promise<string | undefined>;
 
 // ---- Task class ----
 
@@ -248,6 +250,11 @@ export class Task {
   /** Threads whose agent session a status push has confirmed in this activation. */
   private slackSessions = new Set<string>();
 
+  /** The Slack app of this task's bot. Throws when it is not running, as every Slack call did. */
+  get slack(): SlackRuntime {
+    return slackFor(taskBotKey(this.metadata));
+  }
+
   private constructor(taskId: string, metadata: TaskMetadata, pmDef: AgentDef) {
     this.taskId = taskId;
     this.pmDef = pmDef;
@@ -310,6 +317,7 @@ export class Task {
     brief: string;
     evidence?: string;
     destination: { channel: string; thread: string; name: string };
+    bot: string;
   }): Promise<Task> {
     return activationLock(input.taskId, async () => {
       const existing = await loadMetadata(input.taskId);
@@ -363,6 +371,7 @@ export class Task {
         input.evidence === undefined
           ? undefined
           : { file: 'proposal-evidence.md', content: input.evidence },
+        input.bot,
       );
     });
   }
@@ -377,6 +386,7 @@ export class Task {
     origin: string;
     triggerId: string;
     inputId: string;
+    bot: string;
     binding: TriggerBinding;
     /** Receives the path of the event file and returns the first instruction. */
     brief: (eventPath: string) => string;
@@ -409,6 +419,7 @@ export class Task {
           },
         },
         { file: INCOMING_EVENT_FILE, content: input.event },
+        input.bot,
       );
     });
   }
@@ -747,7 +758,7 @@ export class Task {
     this.setMemoryDestination(thread.channel.id);
     if (isMemoryReady()) {
       const memoryScope = scopeForSlackChannel(
-        await classifySlackMemoryScope(thread.channel.id),
+        await classifySlackMemoryScope(this.slack, thread.channel.id),
         thread.channel.id,
       );
       if (isAuthorizedMemoryScope(this.metadata.memory_destination, memoryScope)) {
@@ -761,7 +772,8 @@ export class Task {
     // The predicate lives in the shared render module so this call site cannot
     // drift from the other paths that ask the same question.
     const writeMessage = async (msg: (typeof thread.messages)[number]): Promise<void> => {
-      const redacted = shouldRedact(msg, thread);
+      const homeTeamId = this.slack.identity.teamId;
+      const redacted = shouldRedact(msg, { shared: thread.shared, homeTeamId });
       if (redacted) {
         // Skipping the download is load-bearing, not an optimisation: a redacted
         // message's files must never reach the task's attachments folder, since
@@ -776,13 +788,13 @@ export class Task {
             thread.channel,
             thread.threadId,
             msg.user,
-            renderMessageBody(msg, { redacted: true }),
+            renderMessageBody(msg, { redacted: true, homeTeamId }),
             { redacted: true, ts: msg.ts },
           ),
         );
       } else {
         const downloadedFiles = msg.files
-          ? await downloadMessageFiles(this.taskId, msg.files)
+          ? await downloadMessageFiles(this.slack, this.taskId, msg.files)
           : undefined;
         // Render AFTER the download, from `downloadedFiles` rather than `msg.files`: only the
         // downloaded copies carry `localPath`, and the `[Attachments: …]` suffix prints the path
@@ -794,7 +806,7 @@ export class Task {
             thread.channel,
             thread.threadId,
             msg.user,
-            renderMessageBody({ ...msg, files: downloadedFiles }, { redacted }),
+            renderMessageBody({ ...msg, files: downloadedFiles }, { redacted, homeTeamId }),
             { ts: msg.ts },
           ),
         );
@@ -809,7 +821,7 @@ export class Task {
         channel_id: thread.channel.id,
         channel_name: thread.channel.name,
         last_processed_ts: thread.currentMessageTs,
-        url: buildThreadUrl(thread.channel.id, thread.threadId) ?? undefined,
+        url: buildThreadUrl(this.slack, thread.channel.id, thread.threadId) ?? undefined,
       };
       this.metadata.default_channel ??= channelId;
 
@@ -849,7 +861,7 @@ export class Task {
     this.setMemoryDestination(channel.id);
     if (isMemoryReady() && isMemoryHumanUserId(member.id)) {
       const memoryScope = scopeForSlackChannel(
-        await classifySlackMemoryScope(channel.id),
+        await classifySlackMemoryScope(this.slack, channel.id),
         channel.id,
       );
       if (isAuthorizedMemoryScope(this.metadata.memory_destination, memoryScope)) {
@@ -916,7 +928,7 @@ export class Task {
     this.setMemoryDestination(ch.channel_id);
     if (isMemoryReady()) {
       const memoryScope = scopeForSlackChannel(
-        await classifySlackMemoryScope(ch.channel_id),
+        await classifySlackMemoryScope(this.slack, ch.channel_id),
         ch.channel_id,
       );
       if (isAuthorizedMemoryScope(this.metadata.memory_destination, memoryScope)) {
@@ -975,7 +987,7 @@ export class Task {
   async prepareTriggerDelivery(binding: TriggerBinding): Promise<void> {
     await this.prepareMemoryDelivery(binding.channel_id);
     if (binding.type === 'channel') return;
-    const channel = await getChannelInfo(binding.channel_id);
+    const channel = await getChannelInfo(this.slack, binding.channel_id);
     if (channel.isIm !== true || channel.imUserId !== binding.user_id) {
       throw new Error('delivery blocked: trigger belongs to a different Slack destination');
     }
@@ -988,15 +1000,16 @@ export class Task {
     blocks: unknown[],
   ): Promise<void> {
     await this.prepareMemoryDelivery(channelId);
-    await updateMessage(channelId, messageTs, text, blocks);
+    await updateMessage(this.slack, channelId, messageTs, text, blocks);
   }
 
   private recordMemoryAuthor(author: SlackAuthor, messageTs: string): void {
-    if (author.id === getBotUserId()) return;
+    if (author.id === this.slack.identity.botUserId || isArchieIdentity({ user: author.id }))
+      return;
     if (!/^[UW][A-Z0-9]{6,}$/.test(author.id)) return;
     if (!/^\d+\.\d+$/.test(messageTs)) return;
     if (author.isBot !== false || author.isAppUser !== false) return;
-    if (!isInternalMemoryUser(author)) return;
+    if (!isInternalMemoryUser(author, this.slack.identity.teamId)) return;
     this.metadata.memory_authors ??= {};
     this.metadata.memory_message_authors ??= {};
     this.metadata.memory_authors[author.id] = author.realName || author.username || author.id;
@@ -1032,7 +1045,7 @@ export class Task {
     message: string,
     agentName?: string,
     target?: PostTarget,
-    post = postSlackMessage,
+    post: SlackPost = (args) => postSlackMessage(this.slack, args),
   ): Promise<string | null> {
     const reply = approvedReplyConversation(this.metadata);
     if (
@@ -1059,6 +1072,7 @@ export class Task {
           text: message,
           footer,
         });
+        this.noteEngaged(ch);
         await this.recordApprovedReply(ts, message, sender);
         this.logOutgoingMessage(sender, message, Task.formatSlackDest(ch).display, ch, footer);
       }
@@ -1094,6 +1108,7 @@ export class Task {
         text: message,
         footer,
       });
+      this.noteEngaged(defaultCh);
       await this.recordApprovedReply(ts, message, sender);
       this.logOutgoingMessage(
         sender,
@@ -1131,7 +1146,7 @@ export class Task {
     message: string,
     sender: string,
     footer: string,
-    post: typeof postSlackMessage,
+    post: SlackPost,
   ): Promise<string | null> {
     return homeThreadLock(this.taskId, () => this.rootHomeThread(message, sender, footer, post));
   }
@@ -1141,7 +1156,7 @@ export class Task {
     message: string,
     sender: string,
     footer: string,
-    post: typeof postSlackMessage,
+    post: SlackPost,
   ): Promise<string | null> {
     const home = this.metadata.home_channel;
     if (!home) throw new Error(`Task ${this.taskId} has no home channel to open`);
@@ -1158,6 +1173,7 @@ export class Task {
       this.metadata.default_channel = key;
       await this.prepareMemoryDelivery(ch.channel_id);
       await post({ channel: ch.channel_id, threadTs: ch.thread_id, text: message, footer });
+      this.noteEngaged(ch);
       this.logOutgoingMessage(sender, message, Task.formatSlackDest(ch).display, ch, footer);
       await this.save(true);
       return key;
@@ -1185,6 +1201,7 @@ export class Task {
 
     const key = this.linkSlackThread(home.channel_id, ts, home.channel_name);
     const ch = this.metadata.channels[key] as SlackChannel;
+    this.noteEngaged(ch);
     this.logOutgoingMessage(sender, message, Task.formatSlackDest(ch).display, ch, footer);
     // Flushed rather than debounced on purpose: this record is what routes every future human reply back
     // to this task, and the message is already live in Slack. A crash in the debounce window would leave a
@@ -1228,7 +1245,12 @@ export class Task {
     }
     if (target.type === 'slack') {
       await this.prepareMemoryDelivery(target.channel_id);
-      await postSlackFiles({ channel: target.channel_id, threadTs: target.thread_id, files });
+      await postSlackFiles(this.slack, {
+        channel: target.channel_id,
+        threadTs: target.thread_id,
+        files,
+      });
+      this.noteEngaged(target);
       this.logFilesUpload(sender, filePaths, Task.formatSlackDest(target).display, target);
     } else if (target.type === 'cli') {
       // CLI channel can't render Slack uploads — log the file list so it surfaces.
@@ -1334,7 +1356,14 @@ export class Task {
     const ch = this.resolveSlackChannel(channelKey);
     if (ch) {
       await this.prepareMemoryDelivery(ch.channel_id);
-      const ts = await postInteractiveToThread(ch.channel_id, ch.thread_id, text, blocks);
+      const ts = await postInteractiveToThread(
+        this.slack,
+        ch.channel_id,
+        ch.thread_id,
+        text,
+        blocks,
+      );
+      this.noteEngaged(ch);
       if (ts) onPosted?.({ channel_id: ch.channel_id, ts });
       return true;
     }
@@ -1348,7 +1377,17 @@ export class Task {
     const ch = this.resolveSlackChannel();
     if (!ch) return false;
     await this.prepareMemoryDelivery(ch.channel_id);
-    return (await postInteractiveToThread(ch.channel_id, ch.thread_id, text, blocks)) !== undefined;
+    const ts = await postInteractiveToThread(this.slack, ch.channel_id, ch.thread_id, text, blocks);
+    this.noteEngaged(ch);
+    return ts !== undefined;
+  }
+
+  /**
+   * Records that this task's bot was addressed or posted in a thread just now: the newest such task owns the
+   * thread. Saved with the task's next save; an active task is read from memory meanwhile.
+   */
+  noteEngaged(ch: SlackChannel): void {
+    ch.engaged_at = Date.now();
   }
 
   /**
@@ -1366,9 +1405,7 @@ export class Task {
     const ch = this.metadata.channels[channelKey];
     if (ch?.type !== 'slack') return;
     if (ch.ack_ts && ch.ack_ts !== messageTs) {
-      removeReaction(ch.channel_id, ch.ack_ts, 'eyes').catch((error: unknown) =>
-        logger.warn('task', 'Could not remove acknowledgement', error),
-      );
+      this.removeAck(ch.channel_id, ch.ack_ts);
     }
     ch.ack_ts = messageTs;
     this.debouncedSave();
@@ -1381,12 +1418,17 @@ export class Task {
   private clearAcks(): void {
     for (const ch of Object.values(this.metadata.channels)) {
       if (ch.type === 'slack' && ch.ack_ts) {
-        removeReaction(ch.channel_id, ch.ack_ts, 'eyes').catch((error: unknown) =>
-          logger.warn('task', 'Could not remove acknowledgement', error),
-        );
+        this.removeAck(ch.channel_id, ch.ack_ts);
         ch.ack_ts = undefined;
       }
     }
+  }
+
+  /** Fire-and-forget; the runtime is resolved inside so a missing Slack app is only logged. */
+  private removeAck(channelId: string, ts: string): void {
+    void (async () => removeReaction(this.slack, channelId, ts, 'eyes'))().catch((error: unknown) =>
+      logger.warn('task', 'Could not remove acknowledgement', error),
+    );
   }
 
   /**
@@ -1483,8 +1525,9 @@ export class Task {
           let slackRef = state.pr_card?.slack;
           if (slack) {
             await this.prepareMemoryDelivery(slack.channel_id);
-            if (slackRef?.ts) await deleteMessage(slackRef.channel_id, slackRef.ts);
+            if (slackRef?.ts) await deleteMessage(this.slack, slackRef.channel_id, slackRef.ts);
             const ts = await postInteractiveToThread(
+              this.slack,
               slack.channel_id,
               slack.thread_id,
               prCardTitlePlain(card),
@@ -1545,6 +1588,7 @@ export class Task {
         if (slackRef?.ts) {
           await this.prepareMemoryDelivery(slackRef.channel_id);
           await updateMessage(
+            this.slack,
             slackRef.channel_id,
             slackRef.ts,
             prCardTitlePlain(card),
@@ -1605,7 +1649,7 @@ export class Task {
                 ch.type === 'slack' && !ch.muted && ch.channel_id === destination.channel_id,
             )
             .map(async (ch) => {
-              if (await setSlackThreadStatus(ch.channel_id, ch.thread_id, status))
+              if (await setSlackThreadStatus(this.slack, ch.channel_id, ch.thread_id, status))
                 await this.noteSlackSession(ch.channel_id, ch.thread_id);
             }),
         ),
@@ -1637,8 +1681,11 @@ export class Task {
 
   private async renameSlackSession(channelId: string, threadTs: string): Promise<void> {
     const title = this.metadata.title;
-    if (!title || !(await setAssistantThreadTitle(getSlackClient(), channelId, threadTs, title)))
-      return;
+    if (!title) return;
+    // A thread has one session title, so only its owner renames it.
+    const { owner } = await findThreadBots(threadTs);
+    if (owner !== undefined && owner !== taskBotKey(this.metadata)) return;
+    if (!(await setAssistantThreadTitle(this.slack, channelId, threadTs, title))) return;
     delete this.metadata.slack_title_pending;
     this.debouncedSave();
   }
@@ -1687,7 +1734,7 @@ export class Task {
       return false;
     }
     await this.prepareMemoryDelivery(ch.channel_id);
-    await addReaction(ch.channel_id, messageTs, emoji);
+    await addReaction(this.slack, ch.channel_id, messageTs, emoji);
     return true;
   }
 
@@ -1709,7 +1756,7 @@ export class Task {
       return false;
     }
     await this.prepareMemoryDelivery(ch.channel_id);
-    await removeReaction(ch.channel_id, messageTs, emoji);
+    await removeReaction(this.slack, ch.channel_id, messageTs, emoji);
     return true;
   }
 
@@ -1731,7 +1778,7 @@ export class Task {
       );
       return null;
     }
-    return getMessageReactions(ch.channel_id, messageTs);
+    return getMessageReactions(this.slack, ch.channel_id, messageTs);
   }
 
   /**
@@ -1750,7 +1797,7 @@ export class Task {
         channel_id: channelId,
         channel_name: channelName,
         last_processed_ts: threadTs,
-        url: buildThreadUrl(channelId, threadTs) ?? undefined,
+        url: buildThreadUrl(this.slack, channelId, threadTs) ?? undefined,
       };
     }
     this.metadata.default_channel ??= key;
@@ -1774,7 +1821,7 @@ export class Task {
       }
       if (!this.resolveSlackChannel()?.muted) {
         await this.postToUser(notice, agent.def.id, undefined, (args) =>
-          postSlackMessage(args, true),
+          postSlackMessage(this.slack, args, true),
         ).catch((error) =>
           logger.error('task', `Failed to post refusal notice for ${this.taskId}`, error),
         );

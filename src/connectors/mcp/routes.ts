@@ -19,6 +19,8 @@ import {
 } from './access-assertion.js';
 import { readServiceCallers, resolveCaller, type Caller, type ServiceRegistry } from './caller.js';
 import { startAsk } from './ask.js';
+import { MASTER_BOT_KEY } from '../../agents/bots.js';
+import { slackFor } from '../slack/runtime.js';
 import {
   ASK_WAIT_MS,
   callerOwnsTask,
@@ -86,7 +88,7 @@ function createMcpServer(caller: Caller): McpServer {
     async ({ message }) => {
       let taskId: string;
       try {
-        ({ taskId } = await startAsk(caller, message));
+        ({ taskId } = await startAsk(slackFor(MASTER_BOT_KEY), caller, message));
       } catch (error) {
         logger.error('MCP', `ask could not start a task for ${asker}`, error);
         return toolError('Archie could not start this request. Try again later.');
@@ -183,7 +185,7 @@ async function resolveIdentity(
     return { caller: service };
   }
 
-  const caller = await resolveCaller(identity.email);
+  const caller = await resolveCaller(slackFor(MASTER_BOT_KEY), identity.email);
   if (!caller) {
     logger.warn('MCP', 'Refused a caller who is not a full member of the workspace');
     return { refusal: 'not_a_member' };

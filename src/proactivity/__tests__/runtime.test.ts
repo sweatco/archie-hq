@@ -34,7 +34,7 @@ vi.mock('../slack.js', () => ({
   PublicSlack: vi.fn(function () {
     return f.slack;
   }),
-  normalizeSlackSource: async (raw: Record<string, unknown>, channel: string) => ({
+  normalizeSlackSource: async (_slack: unknown, raw: Record<string, unknown>, channel: string) => ({
     channel,
     thread: raw.thread_ts ?? raw.ts,
     ts: raw.ts,
@@ -44,18 +44,26 @@ vi.mock('../slack.js', () => ({
   }),
 }));
 import { startInitiative } from '../runtime.js';
+import { PublicSlack } from '../slack.js';
+import {
+  __resetSlackRuntimesForTests,
+  registerSlackRuntime,
+} from '../../connectors/slack/runtime.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
 import { ordinaryTasks } from '../task-adapter.js';
 import { proposalVersion } from '../proposals.js';
 import { expectDefined } from '../../test-support/assertions.js';
 
 const NOW = Date.parse('2026-10-20T10:00:00Z');
 const OWNER = 'U000001';
+const MASTER = fakeSlackRuntime();
 let runtime: InitiativeRuntime | undefined;
 const openStore = () => new InitiativeStore(join(f.root, 'initiative/state.sqlite'), 'T1', NOW);
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
   vi.clearAllMocks();
+  registerSlackRuntime(MASTER);
   rmSync(f.root, { recursive: true, force: true });
   f.slack.inspect.mockResolvedValue({ shared: false, recipientCanRead: true });
   f.slack.channels.mockResolvedValue(['C1']);
@@ -76,6 +84,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   vi.useRealTimers();
+  __resetSlackRuntimesForTests();
   rmSync(f.root, { recursive: true, force: true });
 });
 
@@ -87,6 +96,7 @@ describe('initiative runtime integration', () => {
       async (channel, user) => channel === (user === OWNER ? 'D_OWNER' : 'D_EMPLOYEE'),
     );
     runtime = await startInitiative('T1', 'live');
+    expect(PublicSlack).toHaveBeenCalledWith(MASTER);
     const store = openStore();
     try {
       const ts = `${NOW / 1000}.000001`;
@@ -377,7 +387,8 @@ describe('initiative runtime integration', () => {
     await control;
     await closing;
     runtime = undefined;
-    expect(f.post.mock.calls[0][0].text).toContain('your own matters');
+    expect(f.post.mock.calls[0][0]).toBe(MASTER);
+    expect(f.post.mock.calls[0][1].text).toContain('your own matters');
   });
 
   it('drains previously admitted intake during shutdown and rejects new intake', async () => {
@@ -480,13 +491,14 @@ describe('initiative runtime integration', () => {
       await runtime.capture({ channel: 'D_OWNER', user: OWNER, text: 'initiative unknown' }),
     ).toBe(true);
     expect(f.post).toHaveBeenCalledWith(
+      MASTER,
       expect.objectContaining({
         channel: 'D_OWNER',
       }),
     );
     const notice = expectDefined(
-      f.post.mock.calls.find(([message]) => message.channel === 'D_OWNER'),
-    )[0];
+      f.post.mock.calls.find(([, message]) => message.channel === 'D_OWNER'),
+    )[1];
     expect(notice.text).toContain('ARCHIE_PROACTIVITY_MODE');
   });
 

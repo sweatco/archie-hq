@@ -53,6 +53,8 @@ import {
   isThreadMuted,
 } from '../persistence.js';
 import { SESSIONS_DIR } from '../../system/workdir.js';
+import { activeTasks } from '../active-tasks.js';
+import type { Task } from '../task.js';
 
 async function writeTask(taskId: string, metadata: Record<string, unknown>): Promise<void> {
   const dir = join(SESSIONS_DIR, taskId, 'shared');
@@ -134,8 +136,44 @@ describe('findTaskBy* scanners', () => {
       channels: { C1: { type: 'slack', channel_id: 'C1', thread_id: '1234567890.123456' } },
     });
 
-    expect(await findTaskByThread('1234567890.123456')).toBe('task-20260703-0006-thread');
-    expect(await findTaskByThread('0000000000.000000')).toBeNull();
+    expect(await findTaskByThread('1234567890.123456', 'master')).toBe('task-20260703-0006-thread');
+    expect(await findTaskByThread('0000000000.000000', 'master')).toBeNull();
+  });
+
+  describe('findTaskByThread is per bot', () => {
+    const THREAD = '1234567890.654321';
+    const onThread = (bot?: string) => ({
+      status: 'completed',
+      ...(bot ? { bot } : {}),
+      channels: { C1: { type: 'slack', channel_id: 'C1', thread_id: THREAD } },
+    });
+
+    it('finds each of two tasks on one thread by its own bot', async () => {
+      await writeTask('task-20260703-0201-master', onThread('master'));
+      await writeTask('task-20260703-0202-eng', onThread('engineering'));
+
+      expect(await findTaskByThread(THREAD, 'master')).toBe('task-20260703-0201-master');
+      expect(await findTaskByThread(THREAD, 'engineering')).toBe('task-20260703-0202-eng');
+    });
+
+    it('finds a task without a recorded bot for master only', async () => {
+      await writeTask('task-20260703-0203-legacy', onThread());
+
+      expect(await findTaskByThread(THREAD, 'master')).toBe('task-20260703-0203-legacy');
+      expect(await findTaskByThread(THREAD, 'engineering')).toBeNull();
+    });
+
+    it('skips an active task of another bot', async () => {
+      activeTasks.set('task-20260703-0204-active', {
+        metadata: { task_id: 'task-20260703-0204-active', ...onThread('engineering') },
+      } as unknown as Task);
+      try {
+        expect(await findTaskByThread(THREAD, 'master')).toBeNull();
+        expect(await findTaskByThread(THREAD, 'engineering')).toBe('task-20260703-0204-active');
+      } finally {
+        activeTasks.clear();
+      }
+    });
   });
 
   it('findTaskIdsByStatus returns only the ids of tasks with the exact status', async () => {
@@ -174,11 +212,11 @@ describe('findTaskBy* scanners', () => {
     // needle stays one pattern and matches neither half. A call site that
     // stopped encoding would find the task via the first line instead — and
     // assertNeedleForm throws before it gets that far.
-    expect(await findTaskByThread('111.0\n222.0')).toBeNull();
+    expect(await findTaskByThread('111.0\n222.0', 'master')).toBeNull();
     expect(await findTaskByBranch('sweatco/api', 'feature/a\nfeature/b')).toBeNull();
 
     // The encoded form still resolves normally.
-    expect(await findTaskByThread('111.0')).toBe('task-20260703-0012-form');
+    expect(await findTaskByThread('111.0', 'master')).toBe('task-20260703-0012-form');
   });
 
   // The glob has to cover the whole fleet, not just whatever the first few
@@ -224,16 +262,27 @@ describe('findTaskBy* scanners', () => {
     it('finds a mute recorded on another task', async () => {
       await writeTask('task-20260703-0100-muted', threadTask('C_BD', '999.0', true));
 
-      expect(await isThreadMuted('C_BD', '999.0')).toBe(true);
+      expect(await isThreadMuted('C_BD', '999.0', 'master')).toBe(true);
+    });
+
+    it('applies a mute only to the bot whose task took it', async () => {
+      await writeTask('task-20260703-0104-eng', {
+        ...threadTask('C_BD', '998.0', true),
+        bot: 'engineering',
+      });
+      await writeTask('task-20260703-0105-master', threadTask('C_BD', '998.0', false));
+
+      expect(await isThreadMuted('C_BD', '998.0', 'engineering')).toBe(true);
+      expect(await isThreadMuted('C_BD', '998.0', 'master')).toBe(false);
     });
 
     it('is false for an unmuted thread, another thread, and an unknown channel', async () => {
       await writeTask('task-20260703-0101-open', threadTask('C_OPEN', '1.0', false));
       await writeTask('task-20260703-0102-other', threadTask('C_OTHER', '2.0', true));
 
-      expect(await isThreadMuted('C_OPEN', '1.0')).toBe(false);
-      expect(await isThreadMuted('C_OTHER', '3.0')).toBe(false);
-      expect(await isThreadMuted('C_NONE', '1.0')).toBe(false);
+      expect(await isThreadMuted('C_OPEN', '1.0', 'master')).toBe(false);
+      expect(await isThreadMuted('C_OTHER', '3.0', 'master')).toBe(false);
+      expect(await isThreadMuted('C_NONE', '1.0', 'master')).toBe(false);
     });
 
     // Muting is routine — ~100 of 2575 prod tasks have muted something, #bugs 16
@@ -258,8 +307,8 @@ describe('findTaskBy* scanners', () => {
         },
       });
 
-      expect(await isThreadMuted('C_BUGS', '1.0')).toBe(true);
-      expect(await isThreadMuted('C_BUGS', '2.0')).toBe(false);
+      expect(await isThreadMuted('C_BUGS', '1.0', 'master')).toBe(true);
+      expect(await isThreadMuted('C_BUGS', '2.0', 'master')).toBe(false);
     });
   });
 });

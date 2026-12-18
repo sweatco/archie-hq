@@ -47,6 +47,11 @@ import { Task } from '../../../tasks/task.js';
 import { AGENT_PROMPTS } from '../../../agents/prompts.js';
 import { ASK_SLACK_COPY_MAX_CHARS, startAsk } from '../ask.js';
 import type { Caller, ServiceCaller } from '../caller.js';
+import { registerSlackRuntime } from '../../slack/runtime.js';
+import { fakeSlackRuntime } from '../../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master');
+registerSlackRuntime(MASTER);
 
 const TaskCtor = Task as unknown as new (
   taskId: string,
@@ -108,10 +113,11 @@ describe('startAsk', () => {
   });
 
   it('posts one root in the DM with only the escaped request and the MCP mark in the footer', async () => {
-    await startAsk(CALLER, 'Is <!channel> & <@U999> safe?');
+    await startAsk(MASTER, CALLER, 'Is <!channel> & <@U999> safe?');
 
     expect(postMock).toHaveBeenCalledTimes(1);
-    const args = expectDefined(postMock.mock.calls[0])[0] as {
+    expect(expectDefined(postMock.mock.calls[0])[0]).toBe(MASTER);
+    const args = expectDefined(postMock.mock.calls[0])[1] as {
       channel: string;
       text: string;
       footer?: string;
@@ -124,22 +130,32 @@ describe('startAsk', () => {
   it('shortens only the Slack copy of a long request', async () => {
     const long = 'x'.repeat(ASK_SLACK_COPY_MAX_CHARS + 500);
 
-    await startAsk(CALLER, long);
+    await startAsk(MASTER, CALLER, long);
 
-    const args = expectDefined(postMock.mock.calls[0])[0] as { text: string };
+    const args = expectDefined(postMock.mock.calls[0])[1] as { text: string };
     expect(args.text).not.toContain(long);
     expect(args.text).toContain('x'.repeat(ASK_SLACK_COPY_MAX_CHARS));
     expect(expectDefined(appendMock.mock.calls[0])[4]).toBe(long);
   });
 
-  it("creates the task for the default bot, which Task.create records as master's", async () => {
-    await startAsk(CALLER, 'What changed in billing?');
+  it("creates the task for the bot of the caller's app, master here", async () => {
+    await startAsk(MASTER, CALLER, 'What changed in billing?');
 
-    expect(createMock).toHaveBeenCalledExactlyOnceWith();
+    expect(createMock).toHaveBeenCalledExactlyOnceWith('master');
+  });
+
+  it("asks through another bot's app when the caller came through it", async () => {
+    const eng = fakeSlackRuntime('eng');
+
+    await startAsk(eng, CALLER, 'What changed in billing?');
+
+    expect(createMock).toHaveBeenCalledExactlyOnceWith('eng');
+    expect(channelInfoMock).toHaveBeenCalledWith(eng, CALLER.dmChannelId);
+    expect(expectDefined(postMock.mock.calls[0])[0]).toBe(eng);
   });
 
   it('creates one task keyed to the root and logs the request as the member', async () => {
-    const result = await startAsk(CALLER, 'What changed in billing?');
+    const result = await startAsk(MASTER, CALLER, 'What changed in billing?');
 
     expect(result).toEqual({ taskId: task.taskId });
     expect(createMock).toHaveBeenCalledTimes(1);
@@ -153,14 +169,14 @@ describe('startAsk', () => {
   });
 
   it('keeps the request out of profile-write sources while recording the member as an author', async () => {
-    await startAsk(CALLER, 'hello');
+    await startAsk(MASTER, CALLER, 'hello');
 
     expect(task.metadata.memory_message_authors).toEqual({});
     expect(task.metadata.memory_authors).toEqual({ [CALLER.slackUserId]: CALLER.displayName });
   });
 
   it('saves the link before handing the request to the agent', async () => {
-    await startAsk(CALLER, 'hello');
+    await startAsk(MASTER, CALLER, 'hello');
 
     const save = task.save as ReturnType<typeof vi.fn>;
     const send = task.sendMessage as ReturnType<typeof vi.fn>;
@@ -176,7 +192,7 @@ describe('startAsk', () => {
   it('starts title generation from the full request authored by the caller', async () => {
     const long = 'y'.repeat(ASK_SLACK_COPY_MAX_CHARS + 500);
 
-    await startAsk(CALLER, long);
+    await startAsk(MASTER, CALLER, long);
 
     expect(titleMock).toHaveBeenCalledTimes(1);
     const [titledTask, thread] = expectDefined(titleMock.mock.calls[0]) as [Task, SlackThread];
@@ -194,13 +210,13 @@ describe('startAsk', () => {
   it('does not fail the ask when title generation fails', async () => {
     titleMock.mockRejectedValue(new Error('haiku down'));
 
-    await expect(startAsk(CALLER, 'hello')).resolves.toEqual({ taskId: task.taskId });
+    await expect(startAsk(MASTER, CALLER, 'hello')).resolves.toEqual({ taskId: task.taskId });
   });
 
   it('creates no task when Slack does not confirm the post', async () => {
     postMock.mockResolvedValue(undefined);
 
-    await expect(startAsk(CALLER, 'hello')).rejects.toThrow(/timestamp/);
+    await expect(startAsk(MASTER, CALLER, 'hello')).rejects.toThrow(/timestamp/);
     expect(createMock).not.toHaveBeenCalled();
   });
 });
@@ -232,10 +248,11 @@ describe('startAsk for a service', () => {
   });
 
   it('posts the root in the bound channel with the service named in the footer', async () => {
-    await startAsk(SERVICE, 'Weekly active users?');
+    await startAsk(MASTER, SERVICE, 'Weekly active users?');
 
     expect(postMock).toHaveBeenCalledTimes(1);
-    const args = expectDefined(postMock.mock.calls[0])[0] as {
+    expect(expectDefined(postMock.mock.calls[0])[0]).toBe(MASTER);
+    const args = expectDefined(postMock.mock.calls[0])[1] as {
       channel: string;
       text: string;
       footer?: string;
@@ -246,7 +263,7 @@ describe('startAsk for a service', () => {
   });
 
   it('links the task to that thread and marks it as the service’s', async () => {
-    const result = await startAsk(SERVICE, 'Weekly active users?');
+    const result = await startAsk(MASTER, SERVICE, 'Weekly active users?');
 
     expect(result).toEqual({ taskId: task.taskId });
     const key = `slack:${SERVICE.channelId}:${ROOT_TS}`;
@@ -257,14 +274,14 @@ describe('startAsk for a service', () => {
   });
 
   it('never makes the service a memory author or its request a profile-write source', async () => {
-    await startAsk(SERVICE, 'Weekly active users?');
+    await startAsk(MASTER, SERVICE, 'Weekly active users?');
 
     expect(task.metadata.memory_authors).toEqual({});
     expect(task.metadata.memory_message_authors).toEqual({});
   });
 
   it('hands the PM the request attributed to the service as an automated caller', async () => {
-    await startAsk(SERVICE, 'Weekly active users?');
+    await startAsk(MASTER, SERVICE, 'Weekly active users?');
 
     const author = expectDefined(appendMock.mock.calls[0])[3] as SlackAuthor;
     expect(author).toEqual({
@@ -284,7 +301,7 @@ describe('startAsk for a service', () => {
   });
 
   it('starts title generation from the request authored by the service', async () => {
-    await startAsk(SERVICE, 'Weekly active users?');
+    await startAsk(MASTER, SERVICE, 'Weekly active users?');
 
     const [, thread] = expectDefined(titleMock.mock.calls[0]) as [Task, SlackThread];
     expect(thread.channel.id).toBe(SERVICE.channelId);

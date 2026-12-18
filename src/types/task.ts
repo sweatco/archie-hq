@@ -123,6 +123,8 @@ export interface SlackChannel extends ChannelBase {
    * indicator. Cleared when the ack is removed.
    */
   ack_ts?: string;
+  /** When the task's bot was last addressed or last posted in this thread (ms since epoch). The newest owns the thread. */
+  engaged_at?: number;
   /** Snapshot of last observed Slack-Connect / shared-channel state for this channel. */
   isShared?: boolean;
   /** User IDs already shown the shared-channel ephemeral warning in this thread. */

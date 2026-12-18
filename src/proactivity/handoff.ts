@@ -221,6 +221,7 @@ export class ProposalHandoff {
             thread: delivery.ts,
             name: 'Approved proposal discussion',
           },
+          bot: this.store.deliveryBot(delivery.id),
         });
         if (!this.store.prepareHandoff(record.proposal, token)) return;
         const refreshed = await this.current(proposal, record.actor, true);

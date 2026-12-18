@@ -99,6 +99,7 @@ import { DmPostError } from '../../connectors/slack/client.js';
 import type { Agent } from '../agent.js';
 import type { Task } from '../../tasks/task.js';
 import { expectDefined } from '../../test-support/assertions.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
 
 function makeAgent(): Agent {
   return {
@@ -107,6 +108,8 @@ function makeAgent(): Agent {
     session: { active: false },
   } as unknown as Agent;
 }
+const TASK_SLACK = fakeSlackRuntime();
+
 function makeTask(originChannelId?: string, opts: { muted?: boolean } = {}): Task {
   const channels: Record<string, unknown> = {};
   let default_channel: string | undefined;
@@ -139,6 +142,7 @@ function makeTask(originChannelId?: string, opts: { muted?: boolean } = {}): Tas
     // delivery call never happened".
     postToUser: vi.fn().mockResolvedValue(null),
     postFilesToUser: vi.fn().mockResolvedValue(undefined),
+    slack: TASK_SLACK,
   } as unknown as Task;
 }
 
@@ -181,7 +185,7 @@ describe('post_to_channel handler', () => {
       }),
     );
 
-    expect(postSlackMessage).toHaveBeenCalledWith({
+    expect(postSlackMessage).toHaveBeenCalledWith(TASK_SLACK, {
       channel: 'C123',
       text: 'heads up',
       threadTs: undefined,
@@ -230,7 +234,7 @@ describe('post_to_channel handler', () => {
       }),
     );
 
-    expect(assertPostableChannel).toHaveBeenCalledWith('G777');
+    expect(assertPostableChannel).toHaveBeenCalledWith(TASK_SLACK, 'G777');
     expect(postSlackMessage).not.toHaveBeenCalled();
     expect(out).toMatch(/DM or group DM/i);
   });
@@ -325,9 +329,19 @@ describe('post_to_channel handler', () => {
         await post({ channel: 'C123', message: 'hi', thread_ts: '999.0', mandate: MANDATE }),
       );
 
-      expect(isThreadMuted).toHaveBeenCalledWith('C123', '999.0');
+      expect(isThreadMuted).toHaveBeenCalledWith('C123', '999.0', 'master');
       expect(postSlackMessage).not.toHaveBeenCalled();
       expect(out).toMatch(/step out of that thread/i);
+    });
+
+    it("checks the mute of the task's own bot", async () => {
+      const task = makeTask();
+      task.metadata.bot = 'eng';
+      const post = getHandler('post_to_channel', task);
+
+      await post({ channel: 'C123', message: 'hi', thread_ts: '999.0', mandate: MANDATE });
+
+      expect(isThreadMuted).toHaveBeenCalledWith('C123', '999.0', 'eng');
     });
 
     it('allows a reply into a thread nobody muted', async () => {
@@ -389,9 +403,22 @@ describe('mute blocks outbound posts, not just inbound routing', () => {
     expect(out).toMatch(/muted/i);
   });
 
+  it('mute_channel still mutes when the task’s Slack app is not running', async () => {
+    const task = makeTask('C123');
+    Object.defineProperty(task, 'slack', {
+      get: () => {
+        throw new Error('Slack client not initialized. Call initSlackClient first.');
+      },
+    });
+    await getHandler('mute_channel', task)({});
+    expect(task.metadata.channels['slack:C123:1.0']).toMatchObject({ muted: true });
+    expect(setSlackThreadStatus).not.toHaveBeenCalled();
+    expect(task.postToUser).toHaveBeenCalled();
+  });
+
   it("mute_channel ends the thread's working indicator", async () => {
     await getHandler('mute_channel', makeTask('C123'))({});
-    expect(setSlackThreadStatus).toHaveBeenCalledWith('C123', '1.0', '');
+    expect(setSlackThreadStatus).toHaveBeenCalledWith(TASK_SLACK, 'C123', '1.0', '');
   });
 
   it('post_to_user still works when the channel is not muted', async () => {
@@ -475,7 +502,7 @@ describe("list_channels handler — public channels + this task's own channel", 
   it('never enumerates other private channels (only public + own come from the data)', async () => {
     // listBotChannels is public-only by construction; the handler must not ask it for more.
     await getHandler('list_channels', makeTask('C_priv'))({});
-    expect(listBotChannels).toHaveBeenCalledWith(); // no arguments — public-only
+    expect(listBotChannels).toHaveBeenCalledWith(TASK_SLACK); // nothing but the app — public-only
   });
 
   it('no memberships and no own channel → friendly invite hint', async () => {
@@ -521,7 +548,7 @@ describe('post_to_channel — destination brief preflight', () => {
     const second = await textOf(
       await post({ channel: 'C123', message: 'heads up', mandate: MANDATE }),
     );
-    expect(postSlackMessage).toHaveBeenCalledWith({
+    expect(postSlackMessage).toHaveBeenCalledWith(TASK_SLACK, {
       channel: 'C123',
       text: 'heads up',
       threadTs: undefined,
@@ -667,6 +694,7 @@ describe('an explore read names a DM by its label, not by a #-prefixed id', () =
 
     const out = await textOf(await getHandler('read_channel_history', task)({ channel: 'D0DANA' }));
 
+    expect(fetchChannelHistory.mock.calls[0]?.[0]).toBe(TASK_SLACK);
     expect(out).toContain('DM with Dana');
     expect(out).not.toContain('#D0DANA');
   });

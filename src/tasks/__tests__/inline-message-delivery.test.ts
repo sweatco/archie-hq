@@ -59,6 +59,10 @@ import { getKnowledgeLogPath, getSharedPath } from '../persistence.js';
 import type { TaskMetadata, SlackThread } from '../../types/task.js';
 import type { AgentDef } from '../../types/agent.js';
 import { expectDefined } from '../../test-support/assertions.js';
+import { registerSlackRuntime } from '../../connectors/slack/runtime.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
+
+registerSlackRuntime(fakeSlackRuntime('master'));
 
 const TaskCtor = Task as unknown as new (
   taskId: string,

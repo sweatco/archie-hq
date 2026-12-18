@@ -33,6 +33,10 @@ import { Task } from '../../../tasks/task.js';
 import { getIsShuttingDown } from '../../../system/shutdown.js';
 import { logger } from '../../../system/logger.js';
 import type { BranchState } from '../../../types/task.js';
+import { registerSlackRuntime } from '../../slack/runtime.js';
+import { fakeSlackRuntime } from '../../../test-support/slack-runtime.js';
+
+registerSlackRuntime(fakeSlackRuntime('master'));
 
 const express = require('express') as typeof import('express');
 

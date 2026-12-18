@@ -38,11 +38,12 @@ let savedStore: { pins: unknown[]; pinsCheckedAt: number; pinsEligible: number }
 
 vi.mock('../client.js', () => ({
   listChannelPins: vi.fn(async () => pins),
-  getUserInfo: async (id: string) => {
+  getUserInfo: async (_slack: unknown, id: string) => {
     const u = await userInfoImpl(id);
     return { name: id, realName: u.realName ?? id, teamId: u.external ? 'T_OTHER' : 'T_HOME' };
   },
-  isExternalUser: (u: { teamId?: string }) => u?.teamId === 'T_OTHER',
+  isExternalUser: (u: { teamId?: string }, homeTeamId: string | null) =>
+    !!homeTeamId && !!u?.teamId && u.teamId !== homeTeamId,
   // Not imported by channel-pins.ts — mocked purely so "never posts" is assertable
   // rather than assumed.
   postSlackMessage: vi.fn(async () => {}),
@@ -96,6 +97,9 @@ import {
 import { listChannelPins, postSlackMessage } from '../client.js';
 import { summarisePinText, digestOf, normalisePinText } from '../pin-summary.js';
 import { logger } from '../../../system/logger.js';
+import { fakeSlackRuntime } from '../../../test-support/slack-runtime.js';
+
+const SLACK = fakeSlackRuntime('master', { identity: { teamId: 'T_HOME' } });
 
 const CHANNEL = 'C0123456789';
 
@@ -160,8 +164,9 @@ describe('ensureChannelPins', () => {
   it('stores pins newest-pinned-first with the pre-cap total and a fresh check time', async () => {
     const before = Date.now();
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
+    expect(listChannelPins).toHaveBeenCalledWith(SLACK, CHANNEL);
     expect(savedStore?.pins).toHaveLength(2);
     expect((savedStore?.pins as Array<{ key: string }>).map((p) => p.key)).toEqual([
       '1699990000.000100',
@@ -180,7 +185,7 @@ describe('ensureChannelPins', () => {
       realName: id === 'U_PINNER' ? 'Grace Hopper' : 'Ada Lovelace',
     });
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(
       (savedStore?.pins as Array<{ pinnedByName: string; authorName: string }>)[0],
@@ -199,7 +204,7 @@ describe('ensureChannelPins', () => {
   it('adopts a pin posted by an internal bot, attributed as an app', async () => {
     pins = [messagePin({ botId: 'B_DATADOG', botName: 'Datadog', teamId: 'T_HOME', author: '' })];
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(savedStore?.pins).toHaveLength(1);
     expect((savedStore?.pins[0] as { authorName: string }).authorName).toBe('Datadog (app)');
@@ -209,7 +214,7 @@ describe('ensureChannelPins', () => {
   it('refuses a bot posting from another workspace', async () => {
     pins = [messagePin({ botId: 'B_FOREIGN', botName: 'Foreign', teamId: 'T_OTHER', author: '' })];
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(savedStore?.pins).toEqual([]);
   });
@@ -219,7 +224,7 @@ describe('ensureChannelPins', () => {
     pins = [messagePin({ botId: 'B_DATADOG', botName: 'Datadog', teamId: 'T_HOME', author: '' })];
     userInfoImpl = async (id: string) => ({ external: id === 'U_PINNER', realName: id });
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(savedStore?.pins).toEqual([]);
   });
@@ -230,7 +235,7 @@ describe('ensureChannelPins', () => {
     pins = [messagePin()];
     userInfoImpl = async (id: string) => ({ external: id === 'U_AUTHOR', realName: id });
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(savedStore?.pins).toEqual([]);
   });
@@ -239,7 +244,7 @@ describe('ensureChannelPins', () => {
     pins = [messagePin()];
     userInfoImpl = async (id: string) => ({ external: id === 'U_PINNER', realName: id });
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(savedStore?.pins).toEqual([]);
   });
@@ -253,7 +258,7 @@ describe('ensureChannelPins', () => {
       return { external: false, realName: id };
     };
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(savedStore?.pins).toHaveLength(1);
     expect(savedStore?.pins[0]).toEqual(prior);
@@ -266,7 +271,7 @@ describe('ensureChannelPins', () => {
       return { external: false, realName: id };
     };
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(savedStore?.pins).toEqual([]);
     expect(logger.warn).toHaveBeenCalledWith(
@@ -281,16 +286,16 @@ describe('ensureChannelPins', () => {
     storesByChannel[CHANNEL] = storeWith([storedEntry()]);
     pins = null;
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(savedStore).toBeNull(); // no write at all
   });
 
   it('does not call pins.list again inside the TTL', async () => {
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
     expect(listChannelPins).toHaveBeenCalledTimes(1);
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
     expect(listChannelPins).toHaveBeenCalledTimes(1);
   });
 
@@ -302,7 +307,7 @@ describe('ensureChannelPins', () => {
       }),
     );
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(savedStore?.pins).toHaveLength(25);
     expect(savedStore?.pinsEligible).toBe(30);
@@ -319,7 +324,7 @@ describe('ensureChannelPins', () => {
       }),
     );
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     const kept = (savedStore?.pins as Array<{ pinnedAt: number }>).map((p) => p.pinnedAt);
     expect(kept[0]).toBe(1_700_000_029);
@@ -342,7 +347,7 @@ describe('ensureChannelPins', () => {
     ];
     userInfoImpl = async (id: string) => ({ external: id === 'U_OUTSIDER', realName: id });
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(savedStore?.pins).toHaveLength(1);
     expect((savedStore?.pins[0] as { key: string }).key).toBe('1699990000.000100');
@@ -363,7 +368,7 @@ describe('ensureChannelPins', () => {
       }),
     );
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(summarisePinText).toHaveBeenCalledTimes(6);
     const stored = savedStore?.pins as Array<{
@@ -385,7 +390,7 @@ describe('ensureChannelPins', () => {
     pins = [messagePin()];
     storesByChannel[CHANNEL] = storeWith([storedEntry()]);
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(summarisePinText).not.toHaveBeenCalled();
     expect((savedStore?.pins[0] as { summary: string }).summary).toBe('stored one-liner');
@@ -396,7 +401,7 @@ describe('ensureChannelPins', () => {
     pins = [messagePin({ ownText: 'the runbook moved to the wiki' })];
     storesByChannel[CHANNEL] = storeWith([storedEntry()]);
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(summarisePinText).toHaveBeenCalledTimes(1);
     expect((savedStore?.pins[0] as { summary: string }).summary).toBe(
@@ -410,7 +415,7 @@ describe('ensureChannelPins', () => {
   it('indexes a pin whose content lives only in an attachment', async () => {
     pins = [messagePin({ ownText: '', attachments: [{ text: 'the postmortem lives in Notion' }] })];
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect((savedStore?.pins[0] as { summary: string }).summary).toBe(
       'summary:the postmortem lives in Notion',
@@ -422,14 +427,14 @@ describe('ensureChannelPins', () => {
   // emoji — a model call per reaction, forever.
   it('keeps reactions out of the summary and leaves the digest unchanged', async () => {
     pins = [messagePin()];
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
     const withoutReactions = savedStore?.pins[0] as { digest: string; summary: string };
 
     // A second channel rather than a rescan of this one: the first scan stamped
     // `pinsCheckedAt`, and the TTL would short-circuit the rescan before it derived
     // anything.
     pins = [messagePin({ reactions: [{ name: 'eyes', count: 3 }] })];
-    await ensureChannelPins('C_REACTED');
+    await ensureChannelPins(SLACK, 'C_REACTED');
     const withReactions = savedStore?.pins[0] as { digest: string; summary: string };
 
     expect(withReactions.summary).not.toContain('[Reactions:');
@@ -438,15 +443,15 @@ describe('ensureChannelPins', () => {
 
   // A pin index is passive — nothing about it is a state change worth a channel post.
   it('never posts to the channel on any path', async () => {
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     storesByChannel = {};
     pins = null;
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     storesByChannel = {};
     pins = [];
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(postSlackMessage).not.toHaveBeenCalled();
   });
@@ -459,7 +464,7 @@ describe('ensureChannelPins', () => {
     storesByChannel[CHANNEL] = storeWith([kept, removed]);
     pins = [messagePin()];
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(savedStore?.pins).toHaveLength(1);
     expect((savedStore?.pins[0] as { key: string }).key).toBe('1699990000.000100');
@@ -470,7 +475,7 @@ describe('ensureChannelPins', () => {
     storesByChannel[CHANNEL] = storeWith(entries);
     pins = null;
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     expect(savedStore).toBeNull();
     expect((storesByChannel[CHANNEL] as { pins: unknown[] }).pins).toHaveLength(2);
@@ -677,7 +682,7 @@ describe('ensureChannelPins — the model budget counts only what reaches the mo
       }),
     );
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     const stored = savedStore?.pins as Array<{ digest: string }>;
     expect(stored).toHaveLength(10);
@@ -697,7 +702,7 @@ describe('ensureChannelPins — the model budget counts only what reaches the mo
       messagePin({ messageTs: '1699990000.000100', pinnedAt: 1_700_000_000, ownText: long }),
     ];
 
-    await ensureChannelPins(CHANNEL);
+    await ensureChannelPins(SLACK, CHANNEL);
 
     const stored = savedStore?.pins as Array<{ key: string; digest: string }>;
     const longEntry = stored.find((p) => p.key === '1699990000.000100');

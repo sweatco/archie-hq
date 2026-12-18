@@ -39,14 +39,16 @@ vi.mock('../../connectors/slack/client.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../connectors/slack/client.js')>();
   return {
     ...actual,
-    getUserInfo: vi.fn(async (userId: string) => {
+    getUserInfo: vi.fn(async (_slack: SlackRuntime, userId: string) => {
       const run = slack.duringLookup;
       slack.duringLookup = null;
       if (run) await run();
       return { id: userId };
     }),
     isInternalMemoryUser: vi.fn((user: { id: string }) => slack.internal.has(user.id)),
-    isChannelShared: vi.fn((channelId: string) => Promise.resolve(slack.shared.has(channelId))),
+    isChannelShared: vi.fn((_slack: SlackRuntime, channelId: string) =>
+      Promise.resolve(slack.shared.has(channelId)),
+    ),
     fetchChannelIsPrivate: vi.fn().mockResolvedValue(true),
   };
 });
@@ -75,6 +77,7 @@ vi.mock('../trigger-store.js', async (importOriginal) => {
   };
 });
 
+import { isChannelShared } from '../../connectors/slack/client.js';
 import { setInputServices } from '../../incoming/access.js';
 import { createInput } from '../../incoming/inputs.js';
 import { vaultInputSecrets, type InputSecrets } from '../../incoming/secrets.js';
@@ -91,6 +94,11 @@ import {
   updatePendingTrigger,
   withdrawPendingTrigger,
 } from '../trigger-store.js';
+import { registerSlackRuntime, type SlackRuntime } from '../../connectors/slack/runtime.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master');
+registerSlackRuntime(MASTER);
 
 const DANA: InputActor = { kind: 'slack_user', userId: 'U0DANA' };
 const EVE: InputActor = { kind: 'slack_user', userId: 'U0EVE' };
@@ -451,6 +459,7 @@ describe('what stops an approval', () => {
     const approval = await approve(trigger, DANA);
 
     expect(refusal(approval).reason).toBe('shared_channel');
+    expect(isChannelShared).toHaveBeenCalledWith(MASTER, 'C0NOTES');
     expect(inputs()).toEqual([]);
   });
 

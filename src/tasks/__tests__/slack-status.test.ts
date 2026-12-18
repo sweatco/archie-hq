@@ -6,17 +6,24 @@ vi.mock('../../system/logger.js', () => ({
 vi.mock('../../agents/spawn.js', () => ({ spawnAgent: vi.fn() }));
 vi.mock('../../connectors/slack/status.js', () => ({ setSlackThreadStatus: vi.fn() }));
 vi.mock('../../connectors/slack/title.js', () => ({ setAssistantThreadTitle: vi.fn() }));
-vi.mock('../../connectors/slack/client.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../connectors/slack/client.js')>()),
-  getSlackClient: vi.fn(() => SLACK),
+vi.mock('../persistence.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../persistence.js')>()),
+  findThreadBots: vi.fn(),
 }));
 
 import { Task } from '../task.js';
 import type { TaskStatusController } from '../status.js';
 import { setSlackThreadStatus } from '../../connectors/slack/status.js';
 import { setAssistantThreadTitle } from '../../connectors/slack/title.js';
+import { findThreadBots } from '../persistence.js';
 import type { TaskMetadata } from '../../types/task.js';
 import type { AgentDef } from '../../types/agent.js';
+import {
+  __resetSlackRuntimesForTests,
+  registerSlackRuntime,
+} from '../../connectors/slack/runtime.js';
+import { logger } from '../../system/logger.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
 
 const TaskCtor = Task as unknown as new (
   taskId: string,
@@ -25,7 +32,8 @@ const TaskCtor = Task as unknown as new (
 ) => Task;
 const PM_DEF = { id: 'pm-agent', key: 'pm', role: 'PM', isPm: true } as AgentDef;
 const THREAD = '1750000000.000100';
-const SLACK = {};
+const SLACK = fakeSlackRuntime('master');
+registerSlackRuntime(SLACK);
 
 function newTask(channelId: string, muted = false): Task {
   const key = `slack:${channelId}:${THREAD}`;
@@ -58,6 +66,7 @@ describe('the Slack working indicator', () => {
     vi.useFakeTimers();
     vi.mocked(setSlackThreadStatus).mockReset();
     vi.mocked(setAssistantThreadTitle).mockReset();
+    vi.mocked(findThreadBots).mockResolvedValue({ bots: ['master'], owner: 'master' });
   });
   afterEach(() => vi.useRealTimers());
 
@@ -65,13 +74,51 @@ describe('the Slack working indicator', () => {
     const task = newTask('D1');
     const status = statusOf(task);
     status.clear();
-    await vi.waitFor(() => expect(setSlackThreadStatus).toHaveBeenLastCalledWith('D1', THREAD, ''));
+    await vi.waitFor(() =>
+      expect(setSlackThreadStatus).toHaveBeenLastCalledWith(SLACK, 'D1', THREAD, ''),
+    );
 
     status.setActive();
     status.note('running some checks');
     await vi.advanceTimersByTimeAsync(5_000);
     expect(setSlackThreadStatus).toHaveBeenCalledOnce();
     status.dispose();
+  });
+
+  it('stays best-effort when the task’s Slack app is not running', async () => {
+    __resetSlackRuntimesForTests();
+    try {
+      const task = newTask('D1');
+      const status = statusOf(task);
+      status.clear();
+      await vi.waitFor(() =>
+        expect(logger.warn).toHaveBeenCalledWith('task', expect.stringContaining('suppressed')),
+      );
+      expect(setSlackThreadStatus).not.toHaveBeenCalled();
+      status.dispose();
+    } finally {
+      registerSlackRuntime(SLACK);
+    }
+  });
+
+  it('moves an acknowledgement without throwing when the task’s Slack app is not running', async () => {
+    __resetSlackRuntimesForTests();
+    try {
+      const task = newTask('D1');
+      const key = `slack:D1:${THREAD}`;
+      const ch = task.metadata.channels[key];
+      if (ch?.type === 'slack') ch.ack_ts = '1.0';
+      task.ackMessage(key, '2.0');
+      await vi.waitFor(() =>
+        expect(logger.warn).toHaveBeenCalledWith(
+          'task',
+          'Could not remove acknowledgement',
+          expect.any(Error),
+        ),
+      );
+    } finally {
+      registerSlackRuntime(SLACK);
+    }
   });
 
   it('is not shown on a muted thread', async () => {
@@ -163,6 +210,19 @@ describe('the Slack working indicator', () => {
       const task = activeDmTask();
       await pushStatus(task, true);
       expect(setAssistantThreadTitle).not.toHaveBeenCalled();
+      statusOf(task).dispose();
+    });
+
+    it('is not sent by a bot that does not own the thread', async () => {
+      vi.mocked(findThreadBots).mockResolvedValue({
+        bots: ['master', 'engineering'],
+        owner: 'engineering',
+      });
+      vi.mocked(setAssistantThreadTitle).mockResolvedValue(true);
+      const task = activeDmTask({ slack_title_pending: KEY });
+      await pushStatus(task, true);
+      expect(setAssistantThreadTitle).not.toHaveBeenCalled();
+      expect(task.metadata.slack_title_pending).toBe(KEY);
       statusOf(task).dispose();
     });
 

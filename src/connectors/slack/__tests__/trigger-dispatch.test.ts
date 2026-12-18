@@ -54,11 +54,8 @@ vi.mock('module', async (importOriginal) => {
 vi.mock('../client.js', () => ({
   initSlackClient: vi.fn(),
   updateMessage: vi.fn().mockResolvedValue(undefined),
-  getBotUserId: vi.fn().mockReturnValue('U_BOT'),
   fetchSlackThread: vi.fn(),
-  getBotId: vi.fn().mockReturnValue('B_OURS'),
   addReaction: vi.fn().mockResolvedValue(undefined),
-  setSlackDryRun: vi.fn(),
   getUserInfo: vi.fn().mockResolvedValue({
     name: 'dev',
     realName: 'A Dev',
@@ -71,10 +68,12 @@ vi.mock('../client.js', () => ({
   isExternalUser: vi.fn().mockReturnValue(false),
   isChannelShared: vi.fn().mockResolvedValue(false),
   postEphemeral: vi.fn(),
-  getSlackClient: vi.fn(),
   cleanSlackText: vi.fn((s: string) => s),
   extractMessageContent: vi.fn(
-    async (message: unknown): Promise<{ text: string; attachments?: SlackAttachment[] }> => {
+    async (
+      _slack: unknown,
+      message: unknown,
+    ): Promise<{ text: string; attachments?: SlackAttachment[] }> => {
       const raw = (message ?? {}) as { text?: string; attachments?: Array<{ text?: string }> };
       const attachments = (raw.attachments ?? []).map((a) => ({
         text: a.text ?? '',
@@ -136,7 +135,7 @@ vi.mock('../../../system/logger.js', () => ({
 import { handleSlackEvent, mountSlackApp } from '../events.js';
 import {
   fetchSlackThread,
-  getBotUserId,
+  initSlackClient,
   isExternalUser,
   extractMessageContent,
 } from '../client.js';
@@ -145,8 +144,12 @@ import { logger } from '../../../system/logger.js';
 import { Task } from '../../../tasks/task.js';
 import { findTaskByThread } from '../../../tasks/persistence.js';
 import { expectDefined } from '../../../test-support/assertions.js';
+import { fakeSlackRuntime } from '../../../test-support/slack-runtime.js';
 
 const CHANNEL = 'C0WATCHED';
+const MASTER = fakeSlackRuntime('master', {
+  identity: { botUserId: 'U_BOT', botId: 'B_OURS', teamId: 'T_HOME' },
+});
 
 function makeTrigger(contains?: string, from_user?: string): Trigger {
   return {
@@ -180,13 +183,17 @@ async function deliverAmbientPost(raw: Record<string, unknown>): Promise<void> {
     messages: [],
   });
 
-  await handleSlackEvent({
-    type: 'message',
-    channel: CHANNEL,
-    user: (raw.user as string) ?? '',
-    raw,
-    ts: raw.ts as string,
-  });
+  await handleSlackEvent(
+    MASTER,
+    {
+      type: 'message',
+      channel: CHANNEL,
+      user: (raw.user as string) ?? '',
+      raw,
+      ts: raw.ts as string,
+    },
+    { triggers: true },
+  );
 }
 
 /**
@@ -206,7 +213,7 @@ beforeEach(() => {
   // describe leaks into the next and makes failures depend on test order. Reset the stateful ones here.
   vi.mocked(findTaskByThread).mockResolvedValue(null);
   vi.mocked(isExternalUser).mockReturnValue(false);
-  vi.mocked(getBotUserId).mockReturnValue('U_BOT');
+  vi.mocked(initSlackClient).mockResolvedValue(MASTER);
 });
 
 describe('channel-message trigger dispatch matches the rendered body', () => {
@@ -227,6 +234,7 @@ describe('channel-message trigger dispatch matches the rendered body', () => {
     });
 
     expect(vi.mocked(fireTrigger)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(extractMessageContent).mock.calls[0]?.[0]).toBe(MASTER);
     // ...and the rendered body is what the filter was matched against. It is also what `fireTrigger` now reads: the body is passed as `FireContext.body`, and a fire whose fetched thread is missing the triggering message writes exactly this string to the task's knowledge log, so the same render both decides which posts FIRE and reaches the spawned agent.
     expect(vi.mocked(fireTrigger).mock.calls[0][1]).toMatchObject({
       kind: 'message',
@@ -366,6 +374,7 @@ describe('routing-gate drop log', () => {
 
   beforeEach(async () => {
     await mountSlackApp({} as Application, {
+      key: 'master',
       slackBotToken: 'xoxb-test',
       slackAppToken: 'xapp-test',
     });
@@ -436,18 +445,22 @@ describe('the content floor on task creation', () => {
       messages: [],
     });
 
-    await handleSlackEvent({
-      type: 'message',
-      channel: 'D0USER',
-      user: '',
-      raw: {
+    await handleSlackEvent(
+      MASTER,
+      {
         type: 'message',
-        subtype: 'assistant_app_thread',
         channel: 'D0USER',
+        user: '',
+        raw: {
+          type: 'message',
+          subtype: 'assistant_app_thread',
+          channel: 'D0USER',
+          ts: '1700000000.001000',
+        },
         ts: '1700000000.001000',
       },
-      ts: '1700000000.001000',
-    });
+      { triggers: false },
+    );
 
     expect(vi.mocked(Task.create)).not.toHaveBeenCalled();
   });
@@ -478,19 +491,23 @@ describe('the content floor on task creation', () => {
       ],
     });
 
-    await handleSlackEvent({
-      type: 'message',
-      channel: 'D0USER',
-      user: 'U1',
-      raw: {
+    await handleSlackEvent(
+      MASTER,
+      {
         type: 'message',
         channel: 'D0USER',
         user: 'U1',
-        text: 'hello',
+        raw: {
+          type: 'message',
+          channel: 'D0USER',
+          user: 'U1',
+          text: 'hello',
+          ts: '1700000000.001100',
+        },
         ts: '1700000000.001100',
       },
-      ts: '1700000000.001100',
-    });
+      { triggers: false },
+    );
 
     expect(vi.mocked(Task.create)).toHaveBeenCalledTimes(1);
     // The wake carries what was ingested. The router is the seam where the
@@ -512,7 +529,11 @@ describe('self-loop guard', () => {
   let messageHandler: (arg: { event: unknown }) => unknown;
 
   beforeEach(async () => {
+    vi.mocked(initSlackClient).mockResolvedValue(
+      fakeSlackRuntime('master', { identity: { botUserId: 'U_ARCHIE', botId: 'B_OURS' } }),
+    );
     await mountSlackApp({} as Application, {
+      key: 'master',
       slackBotToken: 'xoxb-test',
       slackAppToken: 'xapp-test',
     });
@@ -520,7 +541,6 @@ describe('self-loop guard', () => {
   });
 
   it('discards an event Slack attributes to our own bot user', async () => {
-    vi.mocked(getBotUserId).mockReturnValue('U_ARCHIE');
     vi.mocked(getChannelMessageTriggers).mockReturnValue([makeTrigger()]);
     vi.mocked(fetchSlackThread).mockResolvedValue({
       threadId: '1700000000.001200',
@@ -546,7 +566,6 @@ describe('self-loop guard', () => {
   });
 
   it('still routes an event from a different user in the same channel', async () => {
-    vi.mocked(getBotUserId).mockReturnValue('U_ARCHIE');
     vi.mocked(getChannelMessageTriggers).mockReturnValue([makeTrigger()]);
     vi.mocked(fetchSlackThread).mockResolvedValue({
       threadId: '1700000000.001300',
@@ -585,6 +604,7 @@ describe('the message-edit entry point renders through the shared module', () =>
 
   beforeEach(async () => {
     await mountSlackApp({} as Application, {
+      key: 'master',
       slackBotToken: 'xoxb-test',
       slackAppToken: 'xapp-test',
     });
@@ -663,6 +683,7 @@ describe('an app post from another workspace never fires a trigger', () => {
 
     await deliverAmbientPost({ ...foreignPost });
 
+    expect(isExternalUser).toHaveBeenCalledWith({ teamId: 'T_OTHER' }, 'T_HOME');
     expect(vi.mocked(fireTrigger)).not.toHaveBeenCalled();
     // Dropped BEFORE the render, so it costs no extraction either.
     expect(vi.mocked(extractMessageContent)).not.toHaveBeenCalled();

@@ -102,7 +102,10 @@ describe('renderAttachmentsSuffix â€” agreement with the inbound [Attachments: â
       localPath: p,
     }));
 
-    const inbound = renderMessageBody({ ownText: 'here you go', files }, { redacted: false });
+    const inbound = renderMessageBody(
+      { ownText: 'here you go', files },
+      { redacted: false, homeTeamId: null },
+    );
     const suffix = renderAttachmentsSuffix(paths);
 
     expect(suffix).toBe(
@@ -118,7 +121,10 @@ describe('renderAttachmentsSuffix â€” agreement with the inbound [Attachments: â
       { id: 'F1', name: 'report.pdf', mimetype: 'application/pdf', url_private: '' },
     ];
 
-    const inbound = renderMessageBody({ ownText: 'here you go', files }, { redacted: false });
+    const inbound = renderMessageBody(
+      { ownText: 'here you go', files },
+      { redacted: false, homeTeamId: null },
+    );
 
     expect(inbound).toBe('here you go\n  [Attachments: report.pdf]');
     expect(inbound).not.toBe(`here you go${renderAttachmentsSuffix(['report.pdf'])}`);

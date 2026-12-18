@@ -4,11 +4,11 @@ Slack is the primary user experience layer for Archie. All human interaction flo
 
 ## Connection Method
 
-Archie supports two ways of receiving Slack events. The mode is selected at startup by which Slack credentials are present in the environment — there is no separate `SLACK_MODE` switch.
+Archie supports two ways of receiving Slack events. The mode is selected at startup by which Slack credentials are present in the environment — there is no separate `SLACK_MODE` switch. Each Slack app has its own connection, so a second bot gets its own path or its own WebSocket. Today only the master app is configured and mounted.
 
 ### HTTP webhook mode (default)
 
-When only `SLACK_BOT_TOKEN` and `SLACK_SIGNING_SECRET` are set, Archie uses Slack Bolt's `ExpressReceiver`. Events arrive as POST requests on `/webhooks/slack` and are verified against the signing secret.
+When only `SLACK_BOT_TOKEN` and `SLACK_SIGNING_SECRET` are set, Archie uses Slack Bolt's `ExpressReceiver`. Events arrive as POST requests on the app's webhook path and are verified against the signing secret. `slackWebhookPath(key)` gives master `/webhooks/slack` and any other bot `/webhooks/slack/<key>`.
 
 ```
 # From slack-manifest.yaml
@@ -28,7 +28,7 @@ settings:
   socket_mode_enabled: false
 ```
 
-The Bolt app is mounted by `mountSlackApp()` in `src/connectors/slack/events.ts`, which constructs an `ExpressReceiver` against an existing Express app with the Slack signing secret and the `/webhooks/slack` endpoint, then attaches a Bolt `App` to that receiver.
+One Bolt app per Slack app is mounted by `mountSlackApp()` in `src/connectors/slack/events.ts`, which constructs an `ExpressReceiver` against an existing Express app with the Slack signing secret and the app's webhook path, then attaches a Bolt `App` to that receiver.
 
 ### Socket Mode (no inbound webhook URL)
 
@@ -54,12 +54,22 @@ The manifest declares Slack's Agent surface (`agent_view`). Switching an existin
 - Each thread Archie works in is an agent session: Slack shows "Archie is working" with a stop button (see [Live Status Indicator](#live-status-indicator)).
 - DM titles go through `agents.sessions.rename`, which works once the status indicator has created the session, so with `ARCHIE_LIVE_STATUS=false` a DM gets no title.
 
-## Bot Identity Detection
+## Bot Identity
 
-On startup, `initSlackClient()` in `src/connectors/slack/client.ts` calls `auth.test()` to retrieve both the bot's `user_id` and `bot_id`. These two identifiers serve different purposes:
+Each Slack app has one `SlackRuntime` (`src/connectors/slack/runtime.ts`): its bot key, Web API client, identity, dry-run flag and caches. Runtimes live in a registry. `mountSlackApp()` creates its app's runtime, and `auth.test()` supplies the identity: the bot's `user_id` and `bot_id`. All apps must be in one workspace; registering an app from another team fails.
 
-- **`botUserId`** is used to detect `@Archie` mentions in message text (the `<@U...>` pattern).
-- **`botId`** is used by the event router in `src/connectors/slack/events.ts` to discard the bot's own messages, preventing infinite feedback loops. The router compares `event.bot_id` against the stored `botId` and returns a `discard` action on match.
+- `slackFor(botKey?)` returns the runtime for a bot key; no key means master. A key with no running app throws.
+- `slackIfConfigured(botKey?)` does the same but returns `undefined` when no Slack app is configured at all (CLI mode).
+- `isArchieIdentity({ user, botId })` says whether a user id or bot id belongs to any Archie app.
+
+No Slack helper reads a module-level client or identity: each takes the runtime of the app that acts. A Slack handler uses the app that received the event, task code uses the task's bot (`Task.slack`), a trigger uses its own bot, and a run with no record uses master.
+
+Each identity serves two purposes:
+
+- **`botUserId`** is used to detect mentions of that bot in message text (the `<@U...>` pattern).
+- **`botId`** is used with `botUserId` by `isArchieIdentity` to recognise Archie's own posts, so one bot never answers itself or a sibling.
+
+Records carry the key of their bot: `TaskMetadata.bot`, `Trigger.bot`, and a `bot_key` column on the proactivity `deliveries`, `matters` and `channels` tables. A record without a key is master's (`botKeyOf` in `src/agents/bots.ts`).
 
 ## Event Handling
 
@@ -73,7 +83,7 @@ The server registers three Bolt event handlers:
 
    **The subtype filter is a denylist, not an allowlist.** `MESSAGE_NOISE_SUBTYPES` names 17 subtypes that carry no human-authored body — the join/leave, archive, convert and posting-permissions families, the pin/unpin notices, the body-less markers `message_deleted` and `message_replied`, `ekm_access_denied` where Slack withholds the content, and `message_changed` which has its own handler. **Everything else is forwarded, including subtypes nobody has enumerated yet.** This is the inverse of the earlier three-entry allowlist (empty / `file_share` / `thread_broadcast`), which silently dropped every subtype nobody had thought of: `bot_message`, `me_message`, `huddle_thread`, `channel_topic` and anything Slack ships next. A dropped event in a channel that has a watching trigger is logged at `debug`, so "why didn't my trigger fire?" is answerable.
 
-   **App posts are treated like any other content.** A bot reply in a thread Archie is already working in wakes the task, which is usually the point — CI reporting a failed build in the very thread Archie is fixing is exactly what the PM should see. This mirrors the line thread ingestion draws: `fetchSlackThread` keeps internal bots such as bug-tracker integrations and drops only bots from another workspace. Archie's own posts never reach the predicates at all; `routeSlackEvent` discards them by `bot_id` and by our bot user id, which is what closes the feedback loop.
+   **App posts are treated like any other content.** A bot reply in a thread Archie is already working in wakes the task, which is usually the point — CI reporting a failed build in the very thread Archie is fixing is exactly what the PM should see. This mirrors the line thread ingestion draws: `fetchSlackThread` keeps internal bots such as bug-tracker integrations and drops only bots from another workspace. Posts by any Archie app never reach the predicates at all; `routeSlackEvent` discards them by `bot_id` and bot user id through `isArchieIdentity`, which is what closes the feedback loop. A sibling bot's posts still appear in thread history as named participants.
 
    The asymmetry between the two questions is narrower than "bots": a **top-level** app post reaches triggers but does not wake a task, because no top-level post does — that arm is thread-replies-and-DMs only. A foreign-workspace bot is refused explicitly on the trigger path; on the task path it needs no guard, since `fetchSlackThread` already drops its message so the content never reaches an agent (the residue is that such a reply can wake the task to find nothing new — a wasted turn in a Slack Connect channel, not a leak).
 
@@ -85,11 +95,23 @@ The server registers three Bolt event handlers:
 
 3. **`agent_session_stopped`** -- Fires when a person presses the stop button on an agent session; `handleAgentSessionStopped` calls `Task.stop()` on the thread's task, and the next message in the thread resumes it. For an unknown thread or a task that is not running it only ends the session; an external or guest presser is ignored.
 
+### Who handles an event
+
+Every Archie app in a channel receives its own copy of an event, and exactly one must act. Before any Slack call, `decideSlackEvent` (`src/connectors/slack/task-routing.ts`) decides what the receiving app does with its copy:
+
+- A post by any Archie app is never routed.
+- A mention or DM goes to the app that received it.
+- A thread reply with no mention goes to the receiver only if it has a task in the thread and owns the thread. A reply that mentions another Archie bot is ignored.
+- A top-level message is handled only for the receiver's own triggers.
+- Proactivity observes master's copy only.
+
+The thread's owner is the bot addressed or posting last, stored as `engaged_at` on the task's Slack channel entry. Only the owner renames the Slack agent session.
+
 The `app_mention` and `message` handlers run the same pipeline:
 
 ```
 Slack webhook
-  -> routeSlackEvent()  [discard own bot messages by bot_id]
+  -> routeSlackEvent()  [discard Archie apps' own messages by bot_id]
   -> handleSlackEvent() [inline, fire-and-forget]
 ```
 
@@ -102,8 +124,8 @@ When a user edits a message, Slack delivers a `message` event with subtype `mess
 `handleSlackEdit` only acts when **all** of these hold, otherwise it returns silently:
 
 - **The text actually changed.** Slack fires `message_changed` for link unfurls and attachment re-renders too, where `message.text === previous_message.text`. These are dropped up front — they're the dominant source of edit-event noise. Note the comparison is on the raw `text` field, deliberately, not on the rendered body: an edit that touched *only* an attachment card is indistinguishable from an unfurl re-render at this point, so it is dropped with them.
-- **The edit is not bot-authored.** Edits carrying a `bot_id`, a `bot_message` subtype, or authored by Archie's own user are skipped.
-- **A task already follows the thread.** Resolved via `findTaskByThread(message.thread_ts || message.ts)`; an edit only wakes a thread that already has a task — an edit never *creates* one (unlike a fresh reply, which can seed a task for an @mention, a DM, or a bot-started thread).
+- **The edit is not bot-authored.** Edits carrying a `bot_id`, a `bot_message` subtype, or authored by an Archie app are skipped.
+- **A task already follows the thread.** Resolved via `findTaskByThread(message.thread_ts || message.ts, botKey)` for the app that received the edit; an edit only wakes a thread that already has a task — an edit never *creates* one (unlike a fresh reply, which can seed a task for an @mention, a DM, or a bot-started thread).
 - **The editor is internal.** The same external/guest bail-out (`isExternalUser`) used by `handleSlackEvent` applies, and a muted channel is not woken.
 
 When they hold, the edited payload goes through `rawMessageBody` — the same full inbound extraction every other path uses, so blocks, attachment cards, files and mention resolution all apply, not just the flat `text` field — and `task.appendSlackEdit` writes a **fresh** knowledge-log entry — the log is append-only, so edits are never mutations of the original line. The entry reuses the original message's `msg:<ts>` id and its body, built by the pure `renderEditForContext`, is the rendered new content tagged as an edit — so an edit that added an attachment card or a file shows them, where an earlier version logged only the flat text:
@@ -123,11 +145,11 @@ Crucially, `appendSlackEdit` does **not** advance `last_processed_ts`: an edit r
 
 ```
 Slack webhook
-  -> routeSlackEvent()                       [drop own bot's messages]
+  -> routeSlackEvent()                       [drop Archie apps' own messages]
   -> External-author bail-out                [resolve user, skip if external/guest]
   -> Eyes reaction (ack)                     [@mention/DM: add to current msg, remove from prev]
   -> fetchSlackThread()                      [history + author resolution + shared flag + rootAuthorWasBot]
-  -> findTaskByThread(threadId):
+  -> findTaskByThread(threadId, botKey):     [the receiving app's task]
        found    -> Task.get() -> task.append(thread)
                    -> task.sendMessage(AGENT_PROMPTS.existingTask)
        not found, (app_mention OR DM OR rootAuthorWasBot) AND thread has >=1 visible message
@@ -139,7 +161,7 @@ Slack webhook
 
 `rootAuthorWasBot` (computed by `fetchSlackThread` from the raw root message, before bot-message filtering) is true when the thread's root was posted by Archie itself — i.e. a top-level message it made via the task-decoupled `post_to_channel` explore tool. A human reply to such a thread seeds a new task (and the bot's root message is kept in the thread so the task has context); a reply in a thread Archie merely posted into, or never touched, has a non-bot root and is ignored.
 
-A muted thread (`SlackChannel.muted = true`, set by the PM's `mute_channel` tool) is unmuted by an `@mention` and otherwise skipped. In DM channels, any inbound message also unmutes — there is no `@mention` path in a DM, so a DM message is treated as the equivalent. `mute_channel` mutes a single channel — the one the PM names, or the task's `default_channel` if omitted; it refuses to mute DM channels (channel IDs starting with `D`) up front, but the DM-as-unmute rule above is the backstop that recovers any legacy task whose DM channel was muted before this restriction existed. Title generation runs as a fire-and-forget Haiku call after the first append; for DM-rooted tasks the resulting title is pushed to Slack via `agents.sessions.rename` (see `src/connectors/slack/title.ts`). External users (different `team_id`, or `is_restricted` / `is_ultra_restricted` guests) are filtered out before any work is spawned; their messages are still re-read on later events because `fetchSlackThread` refreshes full history each time.
+Thread lookup and muting are per bot (`findTaskByThread(threadId, botKey)`, `isThreadMuted(..., botKey)`), so one thread can hold a task for each bot. A muted thread (`SlackChannel.muted = true`, set by the PM's `mute_channel` tool) is unmuted by an `@mention` and otherwise skipped. In DM channels, any inbound message also unmutes — there is no `@mention` path in a DM, so a DM message is treated as the equivalent. `mute_channel` mutes a single channel — the one the PM names, or the task's `default_channel` if omitted; it refuses to mute DM channels (channel IDs starting with `D`) up front, but the DM-as-unmute rule above is the backstop that recovers any legacy task whose DM channel was muted before this restriction existed. Title generation runs as a fire-and-forget Haiku call after the first append; for DM-rooted tasks the resulting title is pushed to Slack via `agents.sessions.rename` (see `src/connectors/slack/title.ts`). External users (different `team_id`, or `is_restricted` / `is_ultra_restricted` guests) are filtered out before any work is spawned; their messages are still re-read on later events because `fetchSlackThread` refreshes full history each time.
 
 ## Group DMs (channel-like)
 
@@ -187,6 +209,7 @@ interface SlackChannel {
   isShared?: boolean;
   warnedUsers?: string[];
   forwardNotifiedUsers?: string[];
+  engaged_at?: number;
 }
 ```
 
@@ -281,10 +304,11 @@ The Slack client extracts file metadata from messages, including files shared di
 
 ## Relevant Source Files
 
-- `src/connectors/slack/client.ts` — Slack WebClient wrapper: `postSlackMessage`, `postSlackFiles`, `postInteractiveToThread(s)`, thread history, mention resolution, file downloads, shared-channel detection, user/channel lookup caches
+- `src/connectors/slack/runtime.ts` — `SlackRuntime` per Slack app and its registry: `slackFor`, `slackIfConfigured`, `isArchieIdentity`
+- `src/connectors/slack/client.ts` — Slack API helpers, each taking the acting app's runtime: `postSlackMessage`, `postSlackFiles`, `postInteractiveToThread(s)`, thread history, mention resolution, file downloads, shared-channel detection, user/channel lookup caches
 - `src/connectors/slack/api-errors.ts` — dependency-free Slack error-code parsing shared by the client and agent-facing error formatters; only safe API codes cross this boundary, with `unknown_error` used where no safe code is available
-- `src/connectors/slack/events.ts` — Bolt app setup (`mountSlackApp`), `app_mention` / `message` handlers, `routeSlackEvent` + `handleSlackEvent`, button action handlers, title pipeline, shared-channel warnings
-- `src/connectors/slack/task-routing.ts` — pure inbound-routing decisions, import-free by design: `mayWakeTask` / `mayReachTriggers` (the two questions the gate answers separately) over the `MESSAGE_NOISE_SUBTYPES` denylist, `shouldForwardMessageEvent` (their disjunction — the single call site's entry point), `isAckableEvent` (does it earn an eyes reaction), `shouldCreateNewTask` (does it seed a task) — the channel-vs-DM predicates that keep group DMs channel-like
+- `src/connectors/slack/events.ts` — Bolt app setup (`mountSlackApp`), `app_mention` / `message` handlers, `slackWebhookPath`, `routeSlackEvent` + `handleSlackEvent`, button action handlers, title pipeline, shared-channel warnings
+- `src/connectors/slack/task-routing.ts` — pure inbound-routing decisions, import-free by design: `decideSlackEvent` (what the receiving app does with its copy), `mayWakeTask` / `mayReachTriggers` (the two questions the gate answers separately) over the `MESSAGE_NOISE_SUBTYPES` denylist, `shouldForwardMessageEvent` (their disjunction — the single call site's entry point), `isAckableEvent` (does it earn an eyes reaction), `shouldCreateNewTask` (does it seed a task) — the channel-vs-DM predicates that keep group DMs channel-like
 - `src/connectors/slack/message-body.ts` — **the one place a Slack message becomes agent-facing text**: `renderMessageBody` plus the named entry points every path uses (`messageBody` for the title transcript, `exploreBody` for explore reads, `pinBody` for the pin index, `rawMessageBody` for a raw Bolt payload). Task ingestion calls `renderMessageBody` + `shouldRedact` directly rather than `messageBody`, because it must substitute the DOWNLOADED files into the parts — only those carry a `localPath`, and the `[Attachments: …]` suffix prints the path only when it is set, so rendering from the un-downloaded files would silently drop every path an agent needs to open the file and `shouldRedact`, the single answer to the redaction question
 - `src/connectors/slack/title.ts` — `agents.sessions.rename` wrapper for DM-rooted tasks
 - `src/connectors/slack/status.ts` — Slack renderer for the status indicator: best-effort `agents.sessions.setStatus` wrapper

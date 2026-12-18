@@ -17,16 +17,12 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 vi.mock('../slack/client.js', () => ({
   initSlackClient: vi.fn(),
   updateMessage: vi.fn().mockResolvedValue(undefined),
-  getBotUserId: vi.fn(),
   fetchSlackThread: vi.fn(),
-  getBotId: vi.fn(),
   addReaction: vi.fn().mockResolvedValue(undefined),
-  setSlackDryRun: vi.fn(),
   getUserInfo: vi.fn(),
   isExternalUser: vi.fn().mockReturnValue(false),
   isChannelShared: vi.fn(),
   postEphemeral: vi.fn(),
-  getSlackClient: vi.fn(),
   cleanSlackText: vi.fn((s: string) => s),
 }));
 
@@ -78,9 +74,11 @@ import { Task } from '../../tasks/task.js';
 import { getUserInfo, isExternalUser } from '../slack/client.js';
 import { emitEvent } from '../../system/event-bus.js';
 import { expectDefined } from '../../test-support/assertions.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
 
 const EXPECTED = { github: 'org/backend', pr_number: 42 };
 const BUTTON_VALUE = 'task-123|org/backend#42';
+const MASTER = fakeSlackRuntime('master', { identity: { teamId: 'T_HOME' } });
 
 type FakeTask = {
   handleMergeApproval: Mock<Task['handleMergeApproval']>;
@@ -111,7 +109,7 @@ function captureSlackHandlers(): { approve: BoltHandler; deny: BoltHandler } {
       registrations.set(actionId, handler);
     }),
   };
-  registerMergeActionHandlers(fakeApp as unknown as Pick<AppType, 'action'>);
+  registerMergeActionHandlers(fakeApp as unknown as Pick<AppType, 'action'>, MASTER);
   return {
     approve: expectDefined(registrations.get('approve_merge')),
     deny: expectDefined(registrations.get('deny_merge')),
@@ -315,6 +313,7 @@ describe('merge approval — Slack button and API route resolve identically (AC8
     const { approve } = captureSlackHandlers();
     await approve(slackPayload() as never);
 
+    expect(isExternalUser).toHaveBeenCalledWith(expect.anything(), 'T_HOME');
     expect(task.handleMergeApproval).toHaveBeenCalledWith(undefined, EXPECTED);
   });
 

@@ -10,6 +10,7 @@ import { initializeSchema, validateSchema } from './persistence/schema.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Delivery, Job, Matter, Observation, SourceMessage, ThreadSnapshot } from './types.js';
 import { lisbonDay } from './types.js';
+import { MASTER_BOT_KEY, botKeyOf } from '../agents/bots.js';
 
 type Row = Record<string, string | number | null>;
 const evidenceIdsSchema = z.array(z.number());
@@ -162,7 +163,7 @@ export class InitiativeStore {
       return;
     this.transaction(() => {
       this.run(
-        `INSERT INTO channels VALUES (?,?,?,?,NULL,?)
+        `INSERT INTO channels VALUES (?,?,?,?,NULL,?,?)
         ON CONFLICT(id) DO UPDATE SET
           allowed=excluded.allowed,
           shared=excluded.shared,
@@ -172,6 +173,7 @@ export class InitiativeStore {
         Number(shared),
         this.setting('watermark') ?? null,
         gap ?? null,
+        MASTER_BOT_KEY,
         Number(gap !== undefined),
       );
       if (gap !== undefined)
@@ -405,6 +407,13 @@ export class InitiativeStore {
           proposal.matter,
         ).map((row) => ({ channel: String(row.channel), thread: String(row.thread) }))
       : [];
+  }
+
+  /** The bot whose app posted a delivery. */
+  deliveryBot(id: string): string {
+    const row = this.row('SELECT bot_key FROM deliveries WHERE id=?', id);
+    assert(row, `Unknown delivery ${id}`);
+    return botKeyOf(row.bot_key as string | null);
   }
 
   delivery(id: string): Delivery | null {
@@ -893,12 +902,13 @@ export class InitiativeStore {
           if (!matter.reopen || !changed) matter = { ...matter, state: 'resolved' };
         }
         this.run(
-          'INSERT INTO matters VALUES (?,?,?,?,1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body,valid=1,next_check=excluded.next_check',
+          'INSERT INTO matters VALUES (?,?,?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body,valid=1,next_check=excluded.next_check',
           matter.id,
           matter.channel,
           matter.thread,
           JSON.stringify(matter),
           matter.nextCheck,
+          MASTER_BOT_KEY,
         );
       }
       return true;
@@ -1168,8 +1178,8 @@ export class InitiativeStore {
       // A cancelled card is retryable only when it never reserved a send slot or received a timestamp.
       return (
         this.run(
-          `INSERT INTO deliveries(id,channel,thread,text,matters,evidence,digest,state,ts,created,proposal,recipient)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+          `INSERT INTO deliveries(id,channel,thread,text,matters,evidence,digest,state,ts,created,proposal,recipient,bot_key)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET channel=excluded.channel,thread=excluded.thread,text=excluded.text,
           matters=excluded.matters,evidence=excluded.evidence,created=excluded.created,state='pending'
         WHERE deliveries.state='cancelled' AND excluded.state='pending'
@@ -1188,6 +1198,7 @@ export class InitiativeStore {
           delivery.created,
           delivery.proposal ? JSON.stringify(delivery.proposal) : null,
           delivery.recipient ?? null,
+          MASTER_BOT_KEY,
         ).changes > 0
       );
     });

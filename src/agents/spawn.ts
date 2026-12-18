@@ -238,10 +238,12 @@ export function triggeredBriefCopy(brief: string): string {
  * parameters, not paragraphs. Returns '' when there is nobody to name (CLI tasks,
  * Slack unavailable) — an empty roster invites the model to invent one.
  */
-export async function buildTaskPeopleSection(taskId: string): Promise<string> {
+export async function buildTaskPeopleSection(
+  task: Pick<Task, 'taskId' | 'slack'>,
+): Promise<string> {
   let people: Awaited<ReturnType<typeof resolvePeopleFromTranscript>>;
   try {
-    people = await resolvePeopleFromTranscript(await readKnowledgeLog(taskId));
+    people = await resolvePeopleFromTranscript(task.slack, await readKnowledgeLog(task.taskId));
   } catch {
     return '';
   }
@@ -525,7 +527,7 @@ Shared folder: ${sharedPath} [READ-ONLY]
   - metadata.json — task metadata
 `;
     systemPrompt = `${systemPrompt}\n\nCurrent Task Context:\n${context}`;
-    const peopleSection = await buildTaskPeopleSection(taskId);
+    const peopleSection = await buildTaskPeopleSection(task);
     if (peopleSection) {
       systemPrompt = `${systemPrompt}\n\n${peopleSection}`;
     }

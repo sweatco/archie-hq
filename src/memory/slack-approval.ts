@@ -1,11 +1,15 @@
 import type { App, BlockAction, ButtonAction, SlackActionMiddlewareArgs } from '@slack/bolt';
 import { postEphemeral } from '../connectors/slack/client.js';
+import type { SlackRuntime } from '../connectors/slack/runtime.js';
 import { Task } from '../tasks/task.js';
 import { logger } from '../system/logger.js';
 import { resolvePreferenceApproval } from './explicit.js';
 import { isAllowedTaskId } from './paths.js';
 
-export function registerMemoryPreferenceHandlers(boltApp: Pick<App, 'action'>): void {
+export function registerMemoryPreferenceHandlers(
+  boltApp: Pick<App, 'action'>,
+  runtime: SlackRuntime,
+): void {
   const handle =
     (approve: boolean) =>
     async ({ action, ack, body }: SlackActionMiddlewareArgs<BlockAction<ButtonAction>>) => {
@@ -38,6 +42,7 @@ export function registerMemoryPreferenceHandlers(boltApp: Pick<App, 'action'>): 
           return;
         }
         await postEphemeral(
+          runtime,
           channelId,
           userId,
           outcome.message ?? 'The preference could not be saved.',
@@ -46,6 +51,7 @@ export function registerMemoryPreferenceHandlers(boltApp: Pick<App, 'action'>): 
       } catch (error) {
         logger.error('Server', 'Error handling preference approval', error);
         await postEphemeral(
+          runtime,
           channelId,
           userId,
           'The approval could not be processed. Please retry.',

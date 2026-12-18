@@ -17,6 +17,7 @@ import type { AttachedRepo, SlackThreadMessage } from '../types/task.js';
 import type { Task } from '../tasks/task.js';
 import type { Agent } from './agent.js';
 import { isAutoMergeRepo } from './registry.js';
+import { taskBotKey } from './bots.js';
 import {
   getGitHubClient,
   parseCheckRef,
@@ -115,12 +116,15 @@ function exploreChannelLabel(task: Task, channelId: string, apiName: string): st
 }
 
 /** Render explore messages in the same `@<id:name> | msg:ts` shape the PM sees elsewhere. */
-export function formatExploreMessages(messages: SlackThreadMessage[]): string {
+export function formatExploreMessages(
+  messages: SlackThreadMessage[],
+  homeTeamId: string | null,
+): string {
   return messages
     .map((m) => {
       const who = m.user.realName || m.user.username;
       // `exploreBody` is the one sanctioned never-redacted render, and it is named rather than an inline `redacted: false` so that decision is greppable and auditable in a single place. Explore is deliberately unredacted because the agent asked to look at this channel: redacting here would hand back a wall of placeholders instead of the content it went to read. `SlackChannelMessages` accordingly carries no `shared` field — there is nothing here for a redaction policy to consult.
-      const body = exploreBody(m);
+      const body = exploreBody(m, homeTeamId);
       return `<@${m.user.id}:${who}> | msg:${m.ts}\n${body}`;
     })
     .join('\n\n');
@@ -520,7 +524,7 @@ function createPostFilesToUserTool(agent: Agent, task: Task) {
   );
 }
 
-function createFindSlackUserTool() {
+function createFindSlackUserTool(task: Task) {
   return tool(
     'find_slack_user',
     'Find a Slack user by name or ID. Returns matching users with their details. Use this to find user IDs before sending DMs.',
@@ -528,7 +532,7 @@ function createFindSlackUserTool() {
       query: z.string().describe('User ID (e.g., "U1234567") or name/part of name to search for'),
     },
     async (args) => {
-      const matches = await findSlackUsers(args.query);
+      const matches = await findSlackUsers(task.slack, args.query);
       if (matches.length === 0) return ok('No users found matching that query.');
       const list = matches
         .slice(0, 10)
@@ -547,7 +551,7 @@ function createFindSlackUserTool() {
   );
 }
 
-function createFindSlackChannelTool() {
+function createFindSlackChannelTool(task: Task) {
   return tool(
     'find_slack_channel',
     'Find a Slack channel by name or ID. Returns matching channels with their details. Use this to find channel IDs before posting to new threads.',
@@ -559,7 +563,7 @@ function createFindSlackChannelTool() {
         ),
     },
     async (args) => {
-      const matches = await findSlackChannels(args.query);
+      const matches = await findSlackChannels(task.slack, args.query);
       if (matches.length === 0) return ok('No channels found matching that query.');
       const list = matches
         .slice(0, 10)
@@ -585,7 +589,7 @@ function createListChannelsTool(task: Task) {
     {},
     async () => {
       try {
-        const publicChannels = await listBotChannels();
+        const publicChannels = await listBotChannels(task.slack);
         // Append this task's OWN channels that aren't already public (its private
         // channel / DM origin) — accessible because the task lives there. Other
         // private channels / DMs are never enumerated.
@@ -989,7 +993,14 @@ function createMuteChannelTool(agent: Agent, task: Task) {
       ch.muted = true;
       task.debouncedSave();
       // A post no longer ends Slack's working state, and a muted thread gets no later clear.
-      await setSlackThreadStatus(ch.channel_id, ch.thread_id, '');
+      try {
+        await setSlackThreadStatus(task.slack, ch.channel_id, ch.thread_id, '');
+      } catch (err) {
+        logger.warn(
+          'slack-status',
+          `setStatus failed for ${ch.channel_id}/${ch.thread_id}: ${err}`,
+        );
+      }
       await appendAgentFinding(
         task.taskId,
         agentName,
@@ -1166,6 +1177,7 @@ function createReadChannelHistoryTool(task: Task) {
       }
       try {
         const { channel, messages } = await fetchChannelHistory(
+          task.slack,
           args.channel,
           args.limit ?? 30,
           allowed,
@@ -1173,7 +1185,7 @@ function createReadChannelHistoryTool(task: Task) {
         const label = exploreChannelLabel(task, args.channel, channel.name);
         if (messages.length === 0) return ok(`${label} has no readable recent messages.`);
         return ok(
-          `${label} — last ${messages.length} message(s):\n\n${formatExploreMessages(messages)}`,
+          `${label} — last ${messages.length} message(s):\n\n${formatExploreMessages(messages, task.slack.identity.teamId)}`,
         );
       } catch (e) {
         return ok(formatSlackReadError(e, args.channel));
@@ -1200,13 +1212,14 @@ function createReadThreadTool(task: Task) {
       }
       try {
         const { channel, messages } = await fetchExploreThread(
+          task.slack,
           args.channel,
           args.thread_ts,
           allowed,
         );
         if (messages.length === 0) return ok(`No messages found in that thread.`);
         return ok(
-          `${exploreChannelLabel(task, args.channel, channel.name)} thread ${args.thread_ts} — ${messages.length} message(s):\n\n${formatExploreMessages(messages)}`,
+          `${exploreChannelLabel(task, args.channel, channel.name)} thread ${args.thread_ts} — ${messages.length} message(s):\n\n${formatExploreMessages(messages, task.slack.identity.teamId)}`,
         );
       } catch (e) {
         return ok(formatSlackReadError(e, args.channel));
@@ -1302,14 +1315,17 @@ function createPostToChannelTool(agent: Agent, task: Task) {
       if (muted) return ok(formatMutedTargetRefusal(muted.channel_name));
       // Same check across OTHER tasks: the task told to go away is usually not
       // the one posting next.
-      if (args.thread_ts && (await isThreadMuted(args.channel, args.thread_ts))) {
+      if (
+        args.thread_ts &&
+        (await isThreadMuted(args.channel, args.thread_ts, taskBotKey(task.metadata)))
+      ) {
         return ok(formatCrossTaskMuteRefusal(args.channel));
       }
       task.touch();
       try {
         // The prefix check above rejects 1:1 DMs/user ids; this rejects group DMs
         // (mpims), which share the ambiguous `G…` prefix with private channels.
-        await assertPostableChannel(args.channel);
+        await assertPostableChannel(task.slack, args.channel);
         await task.prepareMemoryDelivery(args.channel);
 
         // Preflight: a channel's standing brief governs what gets said in it, and
@@ -1328,8 +1344,8 @@ function createPostToChannelTool(agent: Agent, task: Task) {
         // fresh Agent, which re-showed the same brief on every re-activation).
         const briefed = (task.metadata.briefed_channels ??= []);
         if (!briefed.includes(args.channel)) {
-          await ensureChannelCanvas(args.channel);
-          const name = await getChannelInfo(args.channel)
+          await ensureChannelCanvas(task.slack, args.channel);
+          const name = await getChannelInfo(task.slack, args.channel)
             .then((c) => c.name)
             .catch(() => undefined);
           const brief = await buildOtherChannelContextSection(args.channel, name);
@@ -1345,7 +1361,7 @@ function createPostToChannelTool(agent: Agent, task: Task) {
             );
           }
         }
-        const ts = await postSlackMessage({
+        const ts = await postSlackMessage(task.slack, {
           channel: args.channel,
           text: args.message,
           threadTs: args.thread_ts,
@@ -2761,11 +2777,11 @@ function createFetchSlackReferenceTool(agent: Agent, task: Task) {
       }
       const cwd = requireSandbox(agent).cwd;
       try {
-        const info = await getSlackFileInfo(fileId);
+        const info = await getSlackFileInfo(task.slack, fileId);
         if (!info) return err(`Could not load file ${fileId} — it may be inaccessible.`);
 
         if (info.filetype === 'quip') {
-          const read = await readCanvas(fileId, info);
+          const read = await readCanvas(task.slack, fileId, info);
           if (!read) return err(`Could not read canvas ${fileId}.`);
           const dest = join(cwd, safeReferenceFileName(read.title || fileId, '.md'));
           await writeFile(dest, read.markdown);
@@ -2776,7 +2792,7 @@ function createFetchSlackReferenceTool(agent: Agent, task: Task) {
         const url = info.url_private_download || info.url_private;
         if (!url) return err(`File ${fileId} has no downloadable URL.`);
         const dest = join(cwd, safeReferenceFileName(info.name || info.title || fileId));
-        await downloadSlackFile(url, dest);
+        await downloadSlackFile(task.slack, url, dest);
         task.touch();
         return ok(`Saved to ${dest}.`);
       } catch (e) {
@@ -2870,7 +2886,7 @@ async function resolveTriggerOrigin(task: Task): Promise<TriggerOrigin> {
     ch?.type === 'slack' ? ch.channel_id : task.metadata.home_channel?.channel_id;
   if (!conversationId) return { kind: 'operator' };
   try {
-    const info = await getChannelInfo(conversationId);
+    const info = await getChannelInfo(task.slack, conversationId);
     if (info.isIm)
       return {
         kind: 'dm',
@@ -2887,8 +2903,11 @@ async function resolveTriggerOrigin(task: Task): Promise<TriggerOrigin> {
   }
 }
 
-/** Memoized live channel-privacy resolver for one list/visibility pass. */
-function makePrivacyResolver(): (channelId: string) => Promise<boolean> {
+/**
+ * Memoized live channel-privacy resolver for one list/visibility pass. The task's Slack app is
+ * resolved inside each lookup, so a missing app fails closed like any other lookup failure.
+ */
+function makePrivacyResolver(task: Task): (channelId: string) => Promise<boolean> {
   const cache = new Map<string, Promise<boolean>>();
   // Built once per resolver: the workspace channel map (id → isPrivate), served
   // from listWorkspaceChannels()'s 10-min process-wide cache. The common case is
@@ -2897,7 +2916,7 @@ function makePrivacyResolver(): (channelId: string) => Promise<boolean> {
   let mapPromise: Promise<Map<string, boolean>> | undefined;
   const workspaceMap = () => {
     if (!mapPromise) {
-      mapPromise = listWorkspaceChannels()
+      mapPromise = (async () => listWorkspaceChannels(task.slack))()
         .then((channels) => new Map(channels.map((c) => [c.id, c.isPrivate])))
         .catch(() => new Map<string, boolean>());
     }
@@ -2915,7 +2934,7 @@ function makePrivacyResolver(): (channelId: string) => Promise<boolean> {
         // closed on any error (treat as private) so a private channel is never
         // leaked into a public/DM listing. getChannelInfo can't be used here —
         // it swallows errors and returns isPrivate:false (i.e. fails open).
-        return fetchChannelIsPrivate(channelId).catch(() => true);
+        return (async () => fetchChannelIsPrivate(task.slack, channelId))().catch(() => true);
       });
       cache.set(channelId, p);
     }
@@ -3223,7 +3242,7 @@ function createProposeTriggerTool(task: Task) {
       let defaultTz = 'UTC';
       if (createdBy) {
         try {
-          defaultTz = (await getUserInfo(createdBy)).tz || 'UTC';
+          defaultTz = (await getUserInfo(task.slack, createdBy)).tz || 'UTC';
         } catch {
           /* keep UTC */
         }
@@ -3234,7 +3253,7 @@ function createProposeTriggerTool(task: Task) {
       const inputRefusal = routineInputRefusal(built.conditions);
       if (inputRefusal) return ok(`Could not create the trigger: ${inputRefusal}.`);
       const routineRefusal = built.conditions.some(isEventCondition)
-        ? await routineDestinationRefusal(binding)
+        ? await routineDestinationRefusal(binding, taskBotKey(task.metadata))
         : null;
       if (routineRefusal) return ok(`Could not create the trigger: ${routineRefusal}.`);
 
@@ -3247,6 +3266,7 @@ function createProposeTriggerTool(task: Task) {
         created_by: createdBy || 'unknown',
         created_at: new Date().toISOString(),
         proposed_in_task: task.taskId,
+        bot: taskBotKey(task.metadata),
         binding,
         conditions: built.conditions,
         action: { prompt: args.action_prompt },
@@ -3279,7 +3299,7 @@ function createListTriggersTool(task: Task) {
       // A pending proposal is visible to the task that made it, not by its binding.
       const all = await listTriggers();
       const origin = await resolveTriggerOrigin(task);
-      const resolvePrivacy = makePrivacyResolver();
+      const resolvePrivacy = makePrivacyResolver(task);
       const visible: Trigger[] = [];
       for (const t of all) {
         if (t.status === 'pending' && !pendingTriggerIsLegacy(t)) {
@@ -3370,7 +3390,7 @@ function createGetTriggerTool(task: Task) {
       const visible =
         trigger.status === 'pending' && !pendingTriggerIsLegacy(trigger)
           ? pendingTriggerOwnedBy(trigger, task.taskId) || origin.kind === 'operator'
-          : await triggerVisibleFrom(trigger, origin, makePrivacyResolver());
+          : await triggerVisibleFrom(trigger, origin, makePrivacyResolver(task));
       if (!visible) {
         return ok(
           `Trigger ${args.id} isn't visible from here, so it can't be read from this conversation.`,
@@ -3408,8 +3428,8 @@ function createGetTriggerTool(task: Task) {
   );
 }
 
-function inventoryLookups(origin: TriggerOrigin): InventoryLookups {
-  const resolvePrivacy = makePrivacyResolver();
+function inventoryLookups(task: Task, origin: TriggerOrigin): InventoryLookups {
+  const resolvePrivacy = makePrivacyResolver(task);
   return {
     loadTrigger,
     visible: (routine) => triggerVisibleFrom(routine, origin, resolvePrivacy),
@@ -3428,7 +3448,7 @@ function createListInputsTool(task: Task) {
       const services = inputServices();
       if (!services) return ok(INCOMING_UNAVAILABLE);
       const origin = await resolveTriggerOrigin(task);
-      return ok(describeInputs(await listInputs(services, origin, inventoryLookups(origin))));
+      return ok(describeInputs(await listInputs(services, origin, inventoryLookups(task, origin))));
     },
   );
 }
@@ -3444,7 +3464,7 @@ function createShowInputsTool(task: Task) {
       const services = inputServices();
       if (!services) return ok(INCOMING_UNAVAILABLE);
       const origin = await resolveTriggerOrigin(task);
-      const visible = await listInputs(services, origin, inventoryLookups(origin));
+      const visible = await listInputs(services, origin, inventoryLookups(task, origin));
       const shown = args.input_id
         ? visible.filter((listing) => listing.input.id === args.input_id)
         : visible;
@@ -3477,7 +3497,7 @@ function createGetInputHistoryTool(task: Task) {
       if (!services) return ok(INCOMING_UNAVAILABLE);
       const origin = await resolveTriggerOrigin(task);
       return ok(
-        await describeInputHistory(services, args.input_id, origin, inventoryLookups(origin)),
+        await describeInputHistory(services, args.input_id, origin, inventoryLookups(task, origin)),
       );
     },
   );
@@ -3530,7 +3550,7 @@ function createUpdateTriggerTool(task: Task) {
       const manageable =
         trigger.status === 'pending' && !pendingTriggerIsLegacy(trigger)
           ? pendingTriggerOwnedBy(trigger, task.taskId) || origin.kind === 'operator'
-          : await triggerVisibleFrom(trigger, origin, makePrivacyResolver());
+          : await triggerVisibleFrom(trigger, origin, makePrivacyResolver(task));
       if (!manageable) {
         return ok(
           trigger.status === 'pending'
@@ -3591,7 +3611,7 @@ function createUpdateTriggerTool(task: Task) {
         const deliveryError = await authorizeTriggerChange(task, trigger);
         if (deliveryError) return err(`Proposal not updated: ${deliveryError}`);
         const routineRefusal = nextConditions?.some(isEventCondition)
-          ? await routineDestinationRefusal(trigger.binding)
+          ? await routineDestinationRefusal(trigger.binding, trigger.bot)
           : null;
         if (routineRefusal) return ok(`Proposal not updated: ${routineRefusal}.`);
 
@@ -3718,7 +3738,7 @@ function createDeleteTriggerTool(task: Task) {
           ? pendingTriggerIsLegacy(trigger) ||
             pendingTriggerOwnedBy(trigger, task.taskId) ||
             origin.kind === 'operator'
-          : await triggerVisibleFrom(trigger, origin, makePrivacyResolver());
+          : await triggerVisibleFrom(trigger, origin, makePrivacyResolver(task));
       if (!deletable) {
         return ok(
           trigger.status === 'pending'
@@ -3762,8 +3782,8 @@ export function createCommsMcpServer(agent: Agent, task: Task) {
     tools: [
       createPostToUserTool(agent, task),
       createPostFilesToUserTool(agent, task),
-      createFindSlackUserTool(),
-      createFindSlackChannelTool(),
+      createFindSlackUserTool(task),
+      createFindSlackChannelTool(task),
       createListChannelsTool(task),
       createReadChannelHistoryTool(task),
       createReadThreadTool(task),

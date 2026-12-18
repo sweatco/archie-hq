@@ -16,11 +16,8 @@ import type { App as AppType, BlockAction, ButtonAction } from '@slack/bolt';
 
 import {
   initSlackClient,
-  getBotUserId,
   fetchSlackThread,
-  getBotId,
   addReaction,
-  setSlackDryRun,
   getUserInfo,
   isExternalUser,
   isChannelShared,
@@ -29,16 +26,26 @@ import {
 } from './client.js';
 import { ensureChannelCanvas } from './channel-canvas.js';
 import { ensureChannelPins } from './channel-pins.js';
-import { shouldCreateNewTask, shouldForwardMessageEvent, isAckableEvent } from './task-routing.js';
+import {
+  shouldCreateNewTask,
+  shouldForwardMessageEvent,
+  isAckableEvent,
+  decideSlackEvent,
+  slackEventKind,
+  type SlackEventDecision,
+  type SlackEventFacts,
+} from './task-routing.js';
 import { Task, activeTasks } from '../../tasks/task.js';
 import { registerMemoryPreferenceHandlers } from '../../memory/slack-approval.js';
 import { inputServices, routineMayUseInput } from '../../incoming/access.js';
 import { registerInputControlHandlers } from '../../system/input-controls.js';
 import { inputControlBlocks } from '../../system/input-panels.js';
 import { AGENT_PROMPTS } from '../../agents/prompts.js';
+import { MASTER_BOT_KEY } from '../../agents/bots.js';
+import { isArchieIdentity, listSlackRuntimes, type SlackRuntime } from './runtime.js';
 import { logger } from '../../system/logger.js';
 import { getIsShuttingDown } from '../../system/shutdown.js';
-import { findTaskByThread } from '../../tasks/persistence.js';
+import { findTaskByThread, findThreadBots } from '../../tasks/persistence.js';
 import { rawMessageBody } from './message-body.js';
 import {
   getChannelMessageTriggers,
@@ -61,14 +68,15 @@ import { setSlackThreadStatus } from './status.js';
 import type { SlackThread, SlackAuthor } from '../../types/task.js';
 
 /**
- * Slack configuration
+ * Configuration of one Slack app, the one that speaks for bot `key`.
  *
  * If `slackAppToken` is set, the Bolt app runs in Socket Mode (outbound
  * WebSocket, no webhook URL). Otherwise it mounts an HTTP receiver on the
- * shared Express app at `/webhooks/slack` and uses `slackSigningSecret` to
- * verify inbound requests.
+ * shared Express app at `slackWebhookPath(key)` and uses `slackSigningSecret`
+ * to verify inbound requests.
  */
 export interface SlackConfig {
+  key: string;
   slackBotToken: string;
   slackSigningSecret?: string;
   slackAppToken?: string;
@@ -124,7 +132,10 @@ const agentSessionStoppedSchema = z
   })
   .passthrough();
 
-let app: AppType | null = null;
+/** Master keeps the path its Slack app is already configured with. */
+export function slackWebhookPath(botKey: string): string {
+  return botKey === MASTER_BOT_KEY ? '/webhooks/slack' : `/webhooks/slack/${botKey}`;
+}
 
 /** The input whose Settings button the card of an event routine carries: one a person owns and the routine is linked to. */
 function controlledInput(routine: Trigger): string | undefined {
@@ -145,11 +156,11 @@ async function updateTaskApprovalMessage(
 }
 
 /**
- * Mount Slack Bolt app on an existing Express app
+ * Mount one Slack app's Bolt app on an existing Express app
  *
- * Registers Bolt event/action handlers and initializes the Slack
- * client. In HTTP mode the ExpressReceiver hooks routes onto the
- * shared Express app immediately. In Socket Mode the WebSocket is
+ * Creates and registers the app's runtime, then registers Bolt event/action
+ * handlers, each bound to that runtime. In HTTP mode the ExpressReceiver
+ * hooks routes onto the shared Express app immediately. In Socket Mode the WebSocket is
  * NOT opened here — call `start()` on the returned lifecycle once
  * the rest of bootstrap (task recovery, scheduler) is ready.
  */
@@ -159,6 +170,7 @@ export async function mountSlackApp(
 ): Promise<SlackLifecycle> {
   const appToken = config.slackAppToken;
   const useSocketMode = !!appToken;
+  const webhookPath = slackWebhookPath(config.key);
 
   if (useSocketMode) {
     if (!appToken?.startsWith('xapp-')) {
@@ -171,17 +183,13 @@ export async function mountSlackApp(
     if (!config.slackSigningSecret) {
       throw new Error('SLACK_SIGNING_SECRET is required when SLACK_APP_TOKEN is not set');
     }
-    logger.plain('Slack webhook: POST /webhooks/slack');
+    logger.plain(`Slack webhook: POST ${webhookPath}`);
   }
 
-  // Enable dry-run mode (receive events, suppress outgoing messages)
-  if (config.dryRun) {
-    setSlackDryRun(true);
-    logger.plain('Slack dry-run mode: outgoing messages suppressed');
-  }
+  const dryRun = config.dryRun ?? false;
+  if (dryRun) logger.plain('Slack dry-run mode: outgoing messages suppressed');
 
-  // Initialize Slack client for outgoing messages
-  await initSlackClient(config.slackBotToken);
+  const runtime = await initSlackClient(config.slackBotToken, { key: config.key, dryRun });
 
   // Create Bolt app with the appropriate receiver
   let receiver: InstanceType<typeof SocketModeReceiver> | InstanceType<typeof ExpressReceiver>;
@@ -192,7 +200,7 @@ export async function mountSlackApp(
     if (!signingSecret) throw new Error('SLACK_SIGNING_SECRET is required in HTTP mode');
     receiver = new ExpressReceiver({
       signingSecret,
-      endpoints: '/webhooks/slack',
+      endpoints: webhookPath,
       app: expressApp,
     });
   }
@@ -202,8 +210,6 @@ export async function mountSlackApp(
     receiver,
   });
 
-  app = boltApp;
-
   // Handle app mentions - process inline
   boltApp.event('app_mention', async ({ event, body }) => {
     if (getIsShuttingDown()) {
@@ -211,23 +217,27 @@ export async function mountSlackApp(
       return;
     }
 
-    await observeSlack({ ...event, event_id: body?.event_id } as unknown as Record<
-      string,
-      unknown
-    >);
-    const route = routeSlackEvent(event);
-    if (route.action === 'discard') {
-      return;
+    const decision = decideSlackEvent(await slackEventFacts(runtime, event));
+    if (decision.observe) {
+      await observeSlack({ ...event, event_id: body?.event_id } as unknown as Record<
+        string,
+        unknown
+      >);
     }
+    if (decision.route === 'ignore') return;
 
-    handleSlackEvent({
-      type: event.type,
-      channel: event.channel,
-      user: event.user ?? '',
-      raw: event,
-      ts: event.ts,
-      thread_ts: event.thread_ts,
-    }).catch((err: unknown) => logger.error('Server', 'Error processing Slack event', err));
+    handleSlackEvent(
+      runtime,
+      {
+        type: event.type,
+        channel: event.channel,
+        user: event.user ?? '',
+        raw: event,
+        ts: event.ts,
+        thread_ts: event.thread_ts,
+      },
+      decision,
+    ).catch((err: unknown) => logger.error('Server', 'Error processing Slack event', err));
   });
 
   // Handle thread messages (replies without @mention) and DM messages
@@ -236,7 +246,8 @@ export async function mountSlackApp(
     if (!parsedEvent.success) return;
     const event = parsedEvent.data;
     if (getIsShuttingDown()) return;
-    if (await observeSlack({ ...event, event_id: body?.event_id })) return;
+    const decision = decideSlackEvent(await slackEventFacts(runtime, event));
+    if (decision.observe && (await observeSlack({ ...event, event_id: body?.event_id }))) return;
     // Message edits arrive as a `message_changed` subtype carrying both the new
     // (`message`) and prior (`previous_message`) versions. Handle these on a
     // dedicated path: we log the edit and wake the owning task so the agent can
@@ -248,7 +259,7 @@ export async function mountSlackApp(
         logger.system('Ignoring Slack edit during shutdown');
         return;
       }
-      handleSlackEdit(event).catch((err: unknown) =>
+      handleSlackEdit(runtime, event).catch((err: unknown) =>
         logger.error('Server', 'Error processing Slack message edit', err),
       );
       return;
@@ -265,7 +276,7 @@ export async function mountSlackApp(
     if (
       !shouldForwardMessageEvent(
         { ...event, ts: event.ts },
-        (ch) => getChannelMessageTriggers(ch).length > 0,
+        (ch) => getChannelMessageTriggers(ch, runtime.key).length > 0,
       )
     ) {
       // Record, for a channel someone is actively watching, that the gate dropped an event and why — from the trigger owner's side a silent drop is indistinguishable from "nothing was posted", and this line is what makes "why didn't my trigger fire?" answerable.
@@ -275,7 +286,7 @@ export async function mountSlackApp(
       // The message must not claim the denylist is the reason: `bot_message` is deliberately absent from it, so naming the denylist for a dropped bot reply would state the one fact the line exists to convey, wrongly. Report the subtype and let the reader compare it against the list.
       //
       // Consulting the trigger index here means it is no longer a lazy lookup on the dropped path; that is fine, it is an in-memory read.
-      if (getChannelMessageTriggers(event.channel).length > 0) {
+      if (getChannelMessageTriggers(event.channel, runtime.key).length > 0) {
         logger.debug(
           'Slack',
           `Dropped a message event in trigger-watched channel ${event.channel} (ts ${event.ts}): subtype "${event.subtype ?? 'none'}"${event.bot_id ? ', app-authored' : ''} is not routed, so no channel-message trigger saw it`,
@@ -284,40 +295,34 @@ export async function mountSlackApp(
       return;
     }
 
-    // In channels, @mentions are handled by app_mention handler, so skip them here
-    // to avoid double-processing. But in DMs, app_mention doesn't fire, so we must
-    // process mention-containing DMs here.
-    const isDm = event.channel?.startsWith('D');
-    const botUserId = getBotUserId();
-    if (!isDm && botUserId && event.text?.includes(`<@${botUserId}>`)) {
-      return;
-    }
-
     if (getIsShuttingDown()) {
       logger.system('Ignoring Slack event during shutdown');
       return;
     }
 
-    const route = routeSlackEvent(event);
-    if (route.action === 'discard') {
-      return;
-    }
+    // Among the copies ignored: outside DMs, a message that mentions an Archie bot, which that bot's
+    // `app_mention` handles. In DMs `app_mention` does not fire, so a mention-containing DM is processed here.
+    if (decision.route === 'ignore') return;
 
-    handleSlackEvent({
-      type: event.type,
-      channel: event.channel,
-      user: event.user || '',
-      raw: event,
-      ts: event.ts,
-      thread_ts: event.thread_ts,
-    }).catch((err: unknown) => logger.error('Server', 'Error processing Slack event', err));
+    handleSlackEvent(
+      runtime,
+      {
+        type: event.type,
+        channel: event.channel,
+        user: event.user || '',
+        raw: event,
+        ts: event.ts,
+        thread_ts: event.thread_ts,
+      },
+      decision,
+    ).catch((err: unknown) => logger.error('Server', 'Error processing Slack event', err));
   });
 
   boltApp.event('agent_session_stopped', async ({ event: rawEvent }) => {
     if (getIsShuttingDown()) return;
     const parsedEvent = agentSessionStoppedSchema.safeParse(rawEvent);
     if (!parsedEvent.success) return;
-    handleAgentSessionStopped(parsedEvent.data).catch((err: unknown) =>
+    handleAgentSessionStopped(runtime, parsedEvent.data).catch((err: unknown) =>
       logger.error('Server', 'Error handling Slack stop button', err),
     );
   });
@@ -336,19 +341,21 @@ export async function mountSlackApp(
   // self-join check here is load-bearing.
   boltApp.event('member_joined_channel', async ({ event }) => {
     if (getIsShuttingDown()) return;
-    const botUserId = getBotUserId();
+    const botUserId = runtime.identity.botUserId;
     if (!botUserId || event.user !== botUserId) return;
     if (typeof event.channel !== 'string' || event.channel.startsWith('D')) return;
-    Promise.all([ensureChannelCanvas(event.channel), ensureChannelPins(event.channel)]).catch(
-      (err: unknown) =>
-        logger.error('Server', 'Error scanning channel context on channel join', err),
+    Promise.all([
+      ensureChannelCanvas(runtime, event.channel),
+      ensureChannelPins(runtime, event.channel),
+    ]).catch((err: unknown) =>
+      logger.error('Server', 'Error scanning channel context on channel join', err),
     );
   });
 
   for (const eventName of ['user_change', 'team_join'] as const) {
     boltApp.event(eventName, async ({ event }) => {
       const userId = event.user?.id;
-      if (typeof userId === 'string') invalidateMemoryMemberTrust(userId);
+      if (typeof userId === 'string') invalidateMemoryMemberTrust(runtime, userId);
     });
   }
 
@@ -378,8 +385,8 @@ export async function mountSlackApp(
       let approver: { id: string; name: string; email?: string } | undefined;
       if (userId && userId !== 'unknown') {
         try {
-          const info = await getUserInfo(userId);
-          if (isExternalUser(info)) {
+          const info = await getUserInfo(runtime, userId);
+          if (isExternalUser(info, runtime.identity.teamId)) {
             logger.system(
               `Edit-mode approver ${userId} is external/guest — commits stay bot-authored`,
             );
@@ -436,7 +443,7 @@ export async function mountSlackApp(
       let approverName: string | undefined;
       if (userId && userId !== 'unknown') {
         try {
-          approverName = (await getUserInfo(userId)).realName;
+          approverName = (await getUserInfo(runtime, userId)).realName;
         } catch (error) {
           logger.warn('Slack', `Failed to resolve max-mode approver ${userId}`, error);
         }
@@ -521,10 +528,10 @@ export async function mountSlackApp(
     },
   );
 
-  registerMergeActionHandlers(app);
-  registerToolApprovalHandlers(app);
-  registerMemoryPreferenceHandlers(app);
-  registerInputControlHandlers(app);
+  registerMergeActionHandlers(boltApp, runtime);
+  registerToolApprovalHandlers(boltApp, runtime);
+  registerMemoryPreferenceHandlers(boltApp, runtime);
+  registerInputControlHandlers(boltApp, runtime);
 
   // Handle trigger approval button
   boltApp.action<BlockAction<ButtonAction>>('approve_trigger', async ({ action, ack, body }) => {
@@ -542,6 +549,7 @@ export async function mountSlackApp(
     const tellApprover = async (text: string) => {
       if (body.channel?.id)
         await postEphemeral(
+          runtime,
           body.channel.id,
           userId,
           text,
@@ -552,7 +560,7 @@ export async function mountSlackApp(
     logger.server(`Trigger ${triggerId} approved by ${userId}`);
 
     try {
-      const taskId = threadId ? await findTaskByThread(threadId) : null;
+      const taskId = threadId ? await findTaskByThread(threadId, runtime.key) : null;
       let trigger: Trigger | null = null;
       let routineNote = '';
       // The input an approved event routine is linked to, whose owner gets the next step as a button.
@@ -651,7 +659,7 @@ export async function mountSlackApp(
 
     try {
       // Resolve before rendering: a stale card may hit an already-approved trigger.
-      const taskId = threadId ? await findTaskByThread(threadId) : null;
+      const taskId = threadId ? await findTaskByThread(threadId, runtime.key) : null;
       let result: Awaited<ReturnType<Task['handleTriggerDenial']>>;
       if (taskId) {
         const task = await Task.get(taskId);
@@ -694,7 +702,7 @@ export async function mountSlackApp(
       }
     },
     async stop() {
-      if (useSocketMode && app) {
+      if (useSocketMode) {
         await boltApp.stop();
         logger.plain('Slack: Socket Mode disconnected');
       }
@@ -742,7 +750,10 @@ const STALE_MERGE_PROMPT_TEXT =
  * Exported for tests, which pass a fake Bolt app recording `.action`
  * registrations; production registration happens in mountSlackApp.
  */
-export function registerMergeActionHandlers(boltApp: Pick<AppType, 'action'>): void {
+export function registerMergeActionHandlers(
+  boltApp: Pick<AppType, 'action'>,
+  runtime: SlackRuntime,
+): void {
   boltApp.action<BlockAction<ButtonAction>>('approve_merge', async ({ action, ack, body }) => {
     await ack();
 
@@ -761,8 +772,8 @@ export function registerMergeActionHandlers(boltApp: Pick<AppType, 'action'>): v
       let approver: { id: string; name: string; email?: string } | undefined;
       if (userId && userId !== 'unknown') {
         try {
-          const info = await getUserInfo(userId);
-          if (isExternalUser(info)) {
+          const info = await getUserInfo(runtime, userId);
+          if (isExternalUser(info, runtime.identity.teamId)) {
             logger.system(
               `Merge approver ${userId} is external/guest — identity omitted from the finding`,
             );
@@ -837,15 +848,18 @@ const STALE_TOOL_APPROVAL_TEXT =
  * Exported for tests, which pass a fake Bolt app recording `.action`
  * registrations; production registration happens in mountSlackApp.
  */
-export function registerToolApprovalHandlers(boltApp: Pick<AppType, 'action'>): void {
+export function registerToolApprovalHandlers(
+  boltApp: Pick<AppType, 'action'>,
+  runtime: SlackRuntime,
+): void {
   /** Resolve the clicker for attribution; never blocks resolution. */
   const resolveApprover = async (
     userId: string | undefined,
   ): Promise<{ id: string; name: string } | undefined> => {
     if (!userId) return undefined;
     try {
-      const info = await getUserInfo(userId);
-      if (isExternalUser(info)) {
+      const info = await getUserInfo(runtime, userId);
+      if (isExternalUser(info, runtime.identity.teamId)) {
         logger.system(
           `Tool-call approver ${userId} is external/guest — identity omitted from the finding`,
         );
@@ -910,23 +924,71 @@ export function registerToolApprovalHandlers(boltApp: Pick<AppType, 'action'>): 
 
 type SlackRouteResult = { action: 'discard'; reason: string } | { action: 'process' };
 
-function routeSlackEvent(event: {
-  bot_id?: string;
-  user?: string;
-  type: string;
-}): SlackRouteResult {
-  const ourBotId = getBotId();
+function routeSlackEvent(
+  runtime: SlackRuntime,
+  event: {
+    bot_id?: string;
+    user?: string;
+    type: string;
+  },
+): SlackRouteResult {
+  const ourBotId = runtime.identity.botId;
   if (event.bot_id && ourBotId && event.bot_id === ourBotId) {
     return { action: 'discard', reason: 'Own bot message' };
   }
 
   // Also discard anything Slack attributes to our own bot USER rather than to a `bot_id`. This is insurance, and it has no known reachable path today: everything Archie posts goes through `postSlackMessage` with the bot token, so it carries our `bot_id` and the check above already catches it, and the canvas and pin scans are read-only (no `pins.add`, no `canvases.create`, no `conversations.setTopic` anywhere in this codebase). The reason to keep it anyway is that the cost is one comparison and the failure mode is a feedback loop: `handleSlackEvent` refreshes the canvas and pin index, so the day any of those paths starts writing, a filterless trigger in a watched channel would fire on Archie's own housekeeping and each firing would refresh again.
-  const ourBotUserId = getBotUserId();
+  const ourBotUserId = runtime.identity.botUserId;
   if (event.user && ourBotUserId && event.user === ourBotUserId) {
     return { action: 'discard', reason: 'Own bot user message' };
   }
 
+  // A sibling app's post is never routed either; Slack marks it only by its `bot_id`.
+  if (isArchieIdentity({ user: event.user, botId: event.bot_id })) {
+    return { action: 'discard', reason: 'Sibling Archie app message' };
+  }
+
   return { action: 'process' };
+}
+
+/** Keys of the Archie bots, the receiver included, whose bot user the text mentions. */
+function mentionedArchieBots(runtime: SlackRuntime, text: string | undefined): string[] {
+  if (!text) return [];
+  const apps = [runtime, ...listSlackRuntimes().filter((app) => app.key !== runtime.key)];
+  return apps
+    .filter(({ identity }) => !!identity.botUserId && text.includes(`<@${identity.botUserId}>`))
+    .map((app) => app.key);
+}
+
+/** What the receiving app knows about an event from the payload and Archie's own store, without calling Slack. */
+async function slackEventFacts(
+  runtime: SlackRuntime,
+  event: {
+    type: string;
+    channel: string;
+    ts?: string;
+    thread_ts?: string;
+    user?: string;
+    bot_id?: string;
+    text?: string;
+  },
+): Promise<SlackEventFacts> {
+  const kind = slackEventKind(event);
+  const thread =
+    kind === 'thread_reply' && event.thread_ts
+      ? await findThreadBots(event.thread_ts)
+      : { bots: [], owner: undefined };
+  return {
+    receiver: runtime.key,
+    receiverIsMaster: runtime.key === MASTER_BOT_KEY,
+    kind,
+    mentionedBots: mentionedArchieBots(runtime, event.text),
+    authorIsArchie: routeSlackEvent(runtime, event).action === 'discard',
+    receiverHasTask: thread.bots.includes(runtime.key),
+    threadOwner: thread.owner,
+    receiverWatchesChannel:
+      kind === 'top_level' && getChannelMessageTriggers(event.channel, runtime.key).length > 0,
+  };
 }
 
 // ============================================================================
@@ -934,21 +996,20 @@ function routeSlackEvent(event: {
 // ============================================================================
 
 /** Slack does not end the session itself; `Task.stop()`'s status clear does. */
-export async function handleAgentSessionStopped(event: {
-  channel: string;
-  thread_ts: string;
-  user: string;
-}): Promise<void> {
-  const taskId = await findTaskByThread(event.thread_ts);
+export async function handleAgentSessionStopped(
+  runtime: SlackRuntime,
+  event: { channel: string; thread_ts: string; user: string },
+): Promise<void> {
+  const taskId = await findTaskByThread(event.thread_ts, runtime.key);
   const task = taskId ? activeTasks.get(taskId) : undefined;
   if (!task?.isActive) {
-    await setSlackThreadStatus(event.channel, event.thread_ts, '');
+    await setSlackThreadStatus(runtime, event.channel, event.thread_ts, '');
     return;
   }
 
   try {
-    const userInfo = await getUserInfo(event.user);
-    if (isExternalUser(userInfo)) {
+    const userInfo = await getUserInfo(runtime, event.user);
+    if (isExternalUser(userInfo, runtime.identity.teamId)) {
       logger.system(`Ignoring stop from external/guest user ${event.user}`);
       return;
     }
@@ -965,14 +1026,18 @@ export async function handleAgentSessionStopped(event: {
 // Slack Event Handler
 // ============================================================================
 
-export async function handleSlackEvent(event: {
-  type: string;
-  channel: string;
-  user: string;
-  raw: unknown;
-  ts: string;
-  thread_ts?: string;
-}): Promise<void> {
+export async function handleSlackEvent(
+  runtime: SlackRuntime,
+  event: {
+    type: string;
+    channel: string;
+    user: string;
+    raw: unknown;
+    ts: string;
+    thread_ts?: string;
+  },
+  { triggers }: Pick<SlackEventDecision, 'triggers'>,
+): Promise<void> {
   const threadId = event.thread_ts || event.ts;
   // Key under which this thread is (or will be) linked in task.metadata.channels.
   const channelKey = `slack:${event.channel}:${threadId}`;
@@ -991,8 +1056,8 @@ export async function handleSlackEvent(event: {
   // `dispatchChannelMessageTriggers`.
   if (event.user) {
     try {
-      const authorInfo = await getUserInfo(event.user);
-      if (isExternalUser(authorInfo)) {
+      const authorInfo = await getUserInfo(runtime, event.user);
+      if (isExternalUser(authorInfo, runtime.identity.teamId)) {
         logger.system(`Skipping event from external/guest user ${event.user}`);
         return;
       }
@@ -1010,13 +1075,13 @@ export async function handleSlackEvent(event: {
   // messages.
   const isAckable = isAckableEvent(event.type, event.channel);
   if (isAckable) {
-    addReaction(event.channel, event.ts, 'eyes').catch((error: unknown) =>
+    addReaction(runtime, event.channel, event.ts, 'eyes').catch((error: unknown) =>
       logger.warn('Slack', 'Could not acknowledge message', error),
     );
   }
 
-  const thread = await fetchSlackThread(event.channel, threadId, event.ts);
-  const shared = await isChannelShared(event.channel);
+  const thread = await fetchSlackThread(runtime, event.channel, threadId, event.ts);
+  const shared = await isChannelShared(runtime, event.channel);
 
   // Refresh the channel's "Archie" project-context canvas before the PM wakes,
   // so the spawn-time injection reads fresh state. No-op for DMs and TTL-bounded.
@@ -1024,9 +1089,12 @@ export async function handleSlackEvent(event: {
   // never causes a scan. Never throws.
   //
   // The pinned-messages index is refreshed on exactly the same terms: before the PM wakes, no-op for DMs, TTL-bounded, after the external-author bail-out above so a purely-external trigger never causes a scan, and never throws.
-  await Promise.all([ensureChannelCanvas(event.channel), ensureChannelPins(event.channel)]);
+  await Promise.all([
+    ensureChannelCanvas(runtime, event.channel),
+    ensureChannelPins(runtime, event.channel),
+  ]);
 
-  const taskId = await findTaskByThread(threadId);
+  const taskId = await findTaskByThread(threadId, runtime.key);
   const initiative = await initiativeOrigin(event.channel, threadId);
   if (taskId) {
     logger.system(`Processing #${thread.channel.name} (thread: ${threadId})`);
@@ -1055,13 +1123,16 @@ export async function handleSlackEvent(event: {
     // just ingested; they ride along on the wake below so the PM reads the
     // messages in its own stream instead of going to fetch them.
     const { entries } = await task.append(thread);
-    if (isAckable) task.ackMessage(channelKey, event.ts);
+    if (isAckable) {
+      task.ackMessage(channelKey, event.ts);
+      noteAddressed(task, channelKey);
+    }
     if (!task.metadata.title) {
       generateTitleAndSync(task, thread).catch((err) =>
         logger.warn('title-generator', `pipeline failed: ${err}`),
       );
     }
-    await sendSharedChannelWarnings(task, event.channel, threadId, thread, shared);
+    await sendSharedChannelWarnings(runtime, task, event.channel, threadId, thread, shared);
     const initiativeContext =
       initiative && task.metadata.initiative_origin?.delivery_id !== initiative.deliveryId
         ? attachInitiativeOrigin(task.metadata, initiative)
@@ -1082,12 +1153,13 @@ export async function handleSlackEvent(event: {
     // The `thread.messages.length > 0` conjunct is a content floor on TASK CREATION specifically. Inverting the subtype gate to a denylist deliberately forwards subtypes nobody enumerated, which is what fixes the trigger arm, but this branch spends a PM turn: a payload with no author and no body (an assistant-container notice, a `tombstone`, a `bot_add`) otherwise reached `Task.create()` and woke the PM on an empty knowledge log. Checking the fetched thread rather than the subtype keeps that robust — any future subtype carrying nothing is refused for the same reason, with no list to maintain.
     //
     // It is deliberately NOT applied to the trigger branch below. That path renders from the raw event, not from the fetched thread, precisely because `fetchSlackThread` drops a message with neither a `user` nor a `botId` — gating it on `thread.messages` would reintroduce the very blindness this change removes.
-    const task = await Task.create();
+    const task = await Task.create(runtime.key);
     const { entries } = await task.append(thread);
+    if (isAckable) noteAddressed(task, channelKey);
     // Ack the triggering message. For @mention/DM the :eyes: was already added
     // before the thread fetch; for a reply to a bot-started thread, add it now.
     if (!isAckable && thread.rootAuthorWasBot)
-      addReaction(event.channel, event.ts, 'eyes').catch((error: unknown) =>
+      addReaction(runtime, event.channel, event.ts, 'eyes').catch((error: unknown) =>
         logger.warn('Slack', 'Could not acknowledge message', error),
       );
     if (isAckable || thread.rootAuthorWasBot) task.ackMessage(channelKey, event.ts);
@@ -1096,17 +1168,28 @@ export async function handleSlackEvent(event: {
         logger.warn('title-generator', `pipeline failed: ${err}`),
       );
     }
-    await sendSharedChannelWarnings(task, event.channel, threadId, thread, shared);
+    await sendSharedChannelWarnings(runtime, task, event.channel, threadId, thread, shared);
     const initiativeContext = initiative ? attachInitiativeOrigin(task.metadata, initiative) : '';
     if (initiativeContext) task.debouncedSave();
     await task.sendMessage(AGENT_PROMPTS.inboundNewTask(entries) + initiativeContext);
-  } else if (event.type === 'message' && !event.channel.startsWith('D') && !event.thread_ts) {
+  } else if (
+    triggers &&
+    event.type === 'message' &&
+    !event.channel.startsWith('D') &&
+    !event.thread_ts
+  ) {
     // Ambient top-level channel message (no task, not an @mention, not a thread
     // reply) — the only place channel-message triggers fire. @mentions and DMs
     // are excluded above so a message aimed at Archie never also fires a trigger.
-    await dispatchChannelMessageTriggers(event, thread.channel.name, thread);
+    await dispatchChannelMessageTriggers(runtime, event, thread.channel.name, thread);
   }
   // Otherwise: a reply in a human-started thread the bot wasn't part of — ignore
+}
+
+/** A mention or a DM addresses the bot, the same events that are acknowledged; the thread's owner follows it. */
+function noteAddressed(task: Task, channelKey: string): void {
+  const channel = task.metadata.channels[channelKey];
+  if (channel?.type === 'slack') task.noteEngaged(channel);
 }
 
 /**
@@ -1121,11 +1204,12 @@ export async function handleSlackEvent(event: {
  * The author filter is matched the same way — against the author the payload actually carries, which for an app post is a `bot_id` and no `user` at all. The decision itself lives in `system/trigger-match.ts`; the only thing done here is assembling both ids, and the assembled pair is what `fireTrigger` is handed too, so the id that decided the fire is the id the fired task is told about.
  */
 async function dispatchChannelMessageTriggers(
+  runtime: SlackRuntime,
   event: { channel: string; user: string; ts: string; raw: unknown },
   channelName: string,
   thread: SlackThread,
 ): Promise<void> {
-  const triggers = getChannelMessageTriggers(event.channel);
+  const triggers = getChannelMessageTriggers(event.channel, runtime.key);
   if (triggers.length === 0) return;
 
   // An app post from ANOTHER workspace never fires a trigger. The external-author bail-out earlier in
@@ -1139,7 +1223,7 @@ async function dispatchChannelMessageTriggers(
     { bot_id?: string; team?: string; bot_profile?: { team_id?: string } } | null | undefined;
   if (raw?.bot_id) {
     const botTeamId = raw.bot_profile?.team_id || raw.team;
-    if (isExternalUser({ teamId: botTeamId })) {
+    if (isExternalUser({ teamId: botTeamId }, runtime.identity.teamId)) {
       logger.system(
         `Skipping channel-message triggers for an app post from another workspace in ${channelName} (bot ${raw.bot_id}, team ${botTeamId})`,
       );
@@ -1150,7 +1234,7 @@ async function dispatchChannelMessageTriggers(
   // Rendered once, after the no-triggers short-circuit above: a channel nobody
   // is watching must stay free, and extraction resolves mentions (a network
   // read) so it is not free.
-  const body = await rawMessageBody(event.raw);
+  const body = await rawMessageBody(runtime, event.raw);
 
   // The author, as BOTH ids the payload can carry. An app post routinely has a
   // `bot_id` and no `user`, so an author filter tested against `event.user`
@@ -1169,7 +1253,7 @@ async function dispatchChannelMessageTriggers(
           authorId: author.userId || author.botId,
           channelName,
         },
-        () => Task.create(),
+        (bot) => Task.create(bot),
       );
     } catch (err) {
       logger.error('Slack', `Failed to fire channel-message trigger ${trigger.id}`, err);
@@ -1192,7 +1276,7 @@ async function dispatchChannelMessageTriggers(
  * inline, as one more piece of thread activity. The agent decides whether the
  * change is material; a cosmetic edit can simply be a no-op on its end.
  */
-async function handleSlackEdit(raw: unknown): Promise<void> {
+async function handleSlackEdit(runtime: SlackRuntime, raw: unknown): Promise<void> {
   const parsedEvent = editedMessageSchema.safeParse(raw);
   if (!parsedEvent.success) return;
   const event = parsedEvent.data;
@@ -1201,8 +1285,14 @@ async function handleSlackEdit(raw: unknown): Promise<void> {
   if (!msg.user) return;
   const authorId = msg.user;
 
-  // Skip bot-authored edits (our own messages or other integrations).
-  if (msg.bot_id || msg.subtype === 'bot_message' || msg.user === getBotUserId()) return;
+  // Skip bot-authored edits (Archie's apps or other integrations).
+  if (
+    msg.bot_id ||
+    msg.subtype === 'bot_message' ||
+    msg.user === runtime.identity.botUserId ||
+    isArchieIdentity({ user: msg.user })
+  )
+    return;
 
   const oldRaw: string = prev?.text ?? '';
   const newRaw: string = msg.text ?? '';
@@ -1214,14 +1304,14 @@ async function handleSlackEdit(raw: unknown): Promise<void> {
   const threadId: string = msg.thread_ts || msg.ts;
 
   // Only act on threads a task already follows — same rule as plain replies.
-  const taskId = await findTaskByThread(threadId);
+  const taskId = await findTaskByThread(threadId, runtime.key);
   if (!taskId) return;
 
   // External-author bail-out + author resolution in one (cached) lookup.
   let authorInfo: Awaited<ReturnType<typeof getUserInfo>> | undefined;
   try {
-    authorInfo = await getUserInfo(authorId);
-    if (isExternalUser(authorInfo)) {
+    authorInfo = await getUserInfo(runtime, authorId);
+    if (isExternalUser(authorInfo, runtime.identity.teamId)) {
       logger.system(`Skipping edit from external/guest user ${msg.user}`);
       return;
     }
@@ -1247,7 +1337,7 @@ async function handleSlackEdit(raw: unknown): Promise<void> {
   // `label (url)`, and anything carried in `blocks` was lost on the edit path.
   // Only the new text is logged — the pre-edit text already lives in the log
   // under the same `msg:<ts>` id.
-  const newText = await rawMessageBody(msg);
+  const newText = await rawMessageBody(runtime, msg);
   const author: SlackAuthor = {
     id: authorId,
     username: authorInfo?.name ?? authorId,
@@ -1289,6 +1379,7 @@ const FORWARD_NOTICE_TEXT =
  * Both lists live on the SlackChannel metadata for the thread.
  */
 async function sendSharedChannelWarnings(
+  runtime: SlackRuntime,
   task: Task,
   channelId: string,
   threadId: string,
@@ -1310,16 +1401,17 @@ async function sendSharedChannelWarnings(
   // Warning A — diff thread participants vs already-warned set.
   // Skip externals (they don't need our warning) and the bot.
   const warned = new Set(ch.warnedUsers ?? []);
-  const botUserId = getBotUserId();
+  const botUserId = runtime.identity.botUserId;
   const internalParticipants = new Set<string>();
   for (const msg of thread.messages) {
-    if (isExternalUser(msg.user)) continue;
-    if (!msg.user.id || msg.user.id === botUserId) continue;
+    if (isExternalUser(msg.user, runtime.identity.teamId)) continue;
+    if (!msg.user.id || msg.user.id === botUserId || isArchieIdentity({ user: msg.user.id }))
+      continue;
     internalParticipants.add(msg.user.id);
   }
   const toWarn = [...internalParticipants].filter((u) => !warned.has(u));
   for (const userId of toWarn) {
-    await postEphemeral(channelId, userId, SHARED_CHANNEL_WARNING_TEXT, threadId);
+    await postEphemeral(runtime, channelId, userId, SHARED_CHANNEL_WARNING_TEXT, threadId);
     warned.add(userId);
   }
   if (toWarn.length > 0) {
@@ -1334,14 +1426,14 @@ async function sendSharedChannelWarnings(
   for (const msg of thread.messages) {
     if (!msg.user.id || forwardNotified.has(msg.user.id)) continue;
     const hasExternalAttachment = (msg.attachments ?? []).some(
-      (att) => att.author && isExternalUser(att.author),
+      (att) => att.author && isExternalUser(att.author, runtime.identity.teamId),
     );
     if (hasExternalAttachment) {
       forwardersToNotify.add(msg.user.id);
     }
   }
   for (const userId of forwardersToNotify) {
-    await postEphemeral(channelId, userId, FORWARD_NOTICE_TEXT, threadId);
+    await postEphemeral(runtime, channelId, userId, FORWARD_NOTICE_TEXT, threadId);
     forwardNotified.add(userId);
   }
   if (forwardersToNotify.size > 0) {

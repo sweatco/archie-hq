@@ -94,6 +94,7 @@ interface TaskMetadata {
   research_request_count?: number;
   reminder?: { trigger_at, reason };
   triggered_by?: string;
+  bot?: string;                        // bot key; absent = master
   pending_trigger_id?: string;
   briefed_channels?: string[];
   slack_threads?: SlackThreadRef[];    // legacy — migrated to `channels` on first load

@@ -83,6 +83,14 @@ import type { Agent } from '../agent.js';
 import type { Task } from '../../tasks/task.js';
 
 import { routineDigest } from '../../system/routine-review.js';
+import {
+  __resetSlackRuntimesForTests,
+  registerSlackRuntime,
+} from '../../connectors/slack/runtime.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master');
+registerSlackRuntime(MASTER);
 
 const TRIGGER_ID = 'trg-20261124-0900-notes1';
 const ENDED = { pointer: '/type', op: 'equals', value: 'meeting.ended' } as const;
@@ -235,9 +243,23 @@ describe('propose_trigger with a new input', () => {
     const out = await call('propose_trigger', task, proposal([NEW_INPUT]));
 
     expect(out).toMatch(/cannot run in a channel shared with another organisation/);
-    expect(isChannelShared).toHaveBeenCalledWith('C0NOTES');
+    expect(isChannelShared).toHaveBeenCalledWith(MASTER, 'C0NOTES');
     expect(saveTrigger).not.toHaveBeenCalled();
     expect(task.postInteractiveToUser).not.toHaveBeenCalled();
+  });
+
+  it('treats no channel as shared without Slack', async () => {
+    isChannelShared.mockResolvedValue(true);
+    __resetSlackRuntimesForTests();
+    let out: string;
+    try {
+      out = await call('propose_trigger', makeTask(), proposal([NEW_INPUT]));
+    } finally {
+      registerSlackRuntime(MASTER);
+    }
+
+    expect(out).toMatch(/proposed/i);
+    expect(isChannelShared).not.toHaveBeenCalled();
   });
 
   it('leaves other triggers in a shared channel alone', async () => {

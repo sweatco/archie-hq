@@ -19,16 +19,12 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 vi.mock('../slack/client.js', () => ({
   initSlackClient: vi.fn(),
   updateMessage: vi.fn().mockResolvedValue(undefined),
-  getBotUserId: vi.fn(),
   fetchSlackThread: vi.fn(),
-  getBotId: vi.fn(),
   addReaction: vi.fn().mockResolvedValue(undefined),
-  setSlackDryRun: vi.fn(),
   getUserInfo: vi.fn(),
   isExternalUser: vi.fn().mockReturnValue(false),
   isChannelShared: vi.fn(),
   postEphemeral: vi.fn(),
-  getSlackClient: vi.fn(),
   cleanSlackText: vi.fn((s: string) => s),
 }));
 vi.mock('../slack/channel-canvas.js', () => ({ ensureChannelCanvas: vi.fn() }));

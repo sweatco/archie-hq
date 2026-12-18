@@ -4,6 +4,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { SlackRuntime } from '../runtime.js';
 
 const slackApi = {
   auth: { test: vi.fn() },
@@ -39,6 +40,7 @@ function slackError(code: string): Error & { data: { error: string } } {
 
 type ClientModule = typeof import('../client.js');
 let client: ClientModule;
+let slack: SlackRuntime;
 
 beforeEach(async () => {
   vi.clearAllMocks();
@@ -54,7 +56,7 @@ beforeEach(async () => {
   slackApi.users.list.mockResolvedValue({ members: [] });
 
   client = await import('../client.js');
-  await client.initSlackClient('xoxb-test');
+  slack = await client.initSlackClient('xoxb-test');
 });
 
 describe('unresolvable mention ids', () => {
@@ -64,14 +66,18 @@ describe('unresolvable mention ids', () => {
       user: { id: 'U123', name: 'jane', real_name: 'Jane Roe', team_id: 'THOME', profile: {} },
     });
 
-    expect(await client.cleanSlackText('hi <@U123>')).toBe('hi <@U123:Jane Roe>');
+    expect(await client.cleanSlackText(slack, 'hi <@U123>')).toBe('hi <@U123:Jane Roe>');
   });
 
   it('leaves an unknown id as written, without warning, and asks Slack only once', async () => {
     slackApi.users.info.mockRejectedValue(slackError('user_not_found'));
 
-    expect(await client.cleanSlackText('ping <@UKROMANOV6898>')).toBe('ping <@UKROMANOV6898>');
-    expect(await client.cleanSlackText('again <@UKROMANOV6898>')).toBe('again <@UKROMANOV6898>');
+    expect(await client.cleanSlackText(slack, 'ping <@UKROMANOV6898>')).toBe(
+      'ping <@UKROMANOV6898>',
+    );
+    expect(await client.cleanSlackText(slack, 'again <@UKROMANOV6898>')).toBe(
+      'again <@UKROMANOV6898>',
+    );
 
     expect(slackApi.users.info).toHaveBeenCalledTimes(1);
     expect(loggerWarn).not.toHaveBeenCalled();
@@ -82,8 +88,8 @@ describe('unresolvable mention ids', () => {
     const err = slackError('ratelimited');
     slackApi.users.info.mockRejectedValue(err);
 
-    expect(await client.cleanSlackText('ping <@U123>')).toBe('ping <@U123>');
-    expect(await client.cleanSlackText('ping <@U123>')).toBe('ping <@U123>');
+    expect(await client.cleanSlackText(slack, 'ping <@U123>')).toBe('ping <@U123>');
+    expect(await client.cleanSlackText(slack, 'ping <@U123>')).toBe('ping <@U123>');
 
     expect(slackApi.users.info).toHaveBeenCalledTimes(2);
     expect(loggerWarn).toHaveBeenCalledTimes(2);
@@ -97,7 +103,7 @@ describe('unresolvable mention ids', () => {
       user: { id: 'U123', name: 'jane', real_name: 'Jane Roe', team_id: 'THOME', profile: {} },
     });
 
-    expect(await client.cleanSlackText('hi <@U123>')).toBe('hi <@U123>');
-    expect(await client.cleanSlackText('hi <@U123>')).toBe('hi <@U123:Jane Roe>');
+    expect(await client.cleanSlackText(slack, 'hi <@U123>')).toBe('hi <@U123>');
+    expect(await client.cleanSlackText(slack, 'hi <@U123>')).toBe('hi <@U123:Jane Roe>');
   });
 });

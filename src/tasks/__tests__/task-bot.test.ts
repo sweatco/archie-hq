@@ -53,7 +53,7 @@ describe('the bot a new task records', () => {
     expect((await loadMetadata(task.taskId))?.bot).toBe('master');
   });
 
-  it('is master for a prepared owner start', async () => {
+  it("is the delivery's bot for a prepared owner start", async () => {
     const task = await Task.prepare({
       taskId: 'task-20261217-1000-prepared',
       correlation: 'initiative:x',
@@ -61,23 +61,25 @@ describe('the bot a new task records', () => {
       actor: 'U_OWNER',
       brief: 'Do the thing.',
       destination: { channel: 'D_OWNER', thread: '1792490400.000001', name: 'Owner' },
+      bot: 'engineering',
     });
 
-    expect((await loadMetadata(task.taskId))?.bot).toBe('master');
+    expect((await loadMetadata(task.taskId))?.bot).toBe('engineering');
   });
 
-  it('is master for a triggered start', async () => {
+  it("is the routine's bot for a triggered start", async () => {
     const task = await Task.prepareTriggered({
       taskId: 'task-20261217-1000-triggered',
       origin: 'handoff-1',
       triggerId: 'trigger-1',
       inputId: 'input-1',
+      bot: 'engineering',
       binding: { type: 'channel', channel_id: 'C_HOME', channel_name: 'home' },
       brief: (eventPath) => `Read ${eventPath}.`,
       event: new TextEncoder().encode('{}'),
     });
 
-    expect((await loadMetadata(task.taskId))?.bot).toBe('master');
+    expect((await loadMetadata(task.taskId))?.bot).toBe('engineering');
   });
 
   it('fails for a bot with no valid definition and leaves no task folder', async () => {

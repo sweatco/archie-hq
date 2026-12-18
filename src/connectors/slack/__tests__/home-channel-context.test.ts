@@ -13,7 +13,11 @@ vi.mock('../client.js', () => ({
   // channel-canvas.ts
   getChannelCanvasTabs: vi.fn(async () => []),
   getSlackFileInfo: async () => null,
-  getUserInfo: async (id: string) => ({ name: id, realName: id, teamId: 'T_HOME' }),
+  getUserInfo: async (_slack: unknown, id: string) => ({
+    name: id,
+    realName: id,
+    teamId: 'T_HOME',
+  }),
   isExternalUser: (u: { teamId?: string }) => u?.teamId === 'T_OTHER',
   postSlackMessage: vi.fn(async () => {}),
   // channel-pins.ts

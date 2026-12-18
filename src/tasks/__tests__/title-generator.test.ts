@@ -31,13 +31,16 @@ vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
 }));
 
 vi.mock('../../connectors/slack/client.js', () => ({
-  isExternalUser: (user: {
-    teamId?: string;
-    isRestricted?: boolean;
-    isUltraRestricted?: boolean;
-  }) => {
+  isExternalUser: (
+    user: {
+      teamId?: string;
+      isRestricted?: boolean;
+      isUltraRestricted?: boolean;
+    },
+    homeTeamId: string | null,
+  ) => {
     if (user.isRestricted || user.isUltraRestricted) return true;
-    if (user.teamId && user.teamId !== 'T_HOME') return true;
+    if (user.teamId && user.teamId !== homeTeamId) return true;
     return false;
   },
   formatSlackChannelRef: vi.fn(),
@@ -104,51 +107,51 @@ beforeEach(() => {
 describe('generateTaskTitle', () => {
   it('returns trimmed title on success', async () => {
     state.queryEvents = [successEvent('  Fix auth flow on Android  ')];
-    const title = await generateTaskTitle(makeThread());
+    const title = await generateTaskTitle(makeThread(), 'T_HOME');
     expect(title).toBe('Fix auth flow on Android');
   });
 
   it('strips surrounding quotes and trailing punctuation', async () => {
     state.queryEvents = [successEvent('"Fix auth flow on Android."')];
-    const title = await generateTaskTitle(makeThread());
+    const title = await generateTaskTitle(makeThread(), 'T_HOME');
     expect(title).toBe('Fix auth flow on Android');
   });
 
   it('replaces symbols Slack rejects in a session title', async () => {
     state.queryEvents = [successEvent('Release: iOS/Android #42 — “ready”?')];
-    const title = await generateTaskTitle(makeThread());
+    const title = await generateTaskTitle(makeThread(), 'T_HOME');
     expect(title).toBe('Release iOS Android 42 — “ready”');
   });
 
   it('truncates titles longer than 60 chars', async () => {
     state.queryEvents = [successEvent('A'.repeat(120))];
-    const title = await generateTaskTitle(makeThread());
+    const title = await generateTaskTitle(makeThread(), 'T_HOME');
     expect(title).not.toBeNull();
     expect(expectDefined(title).length).toBe(60);
   });
 
   it('returns null when model returns empty/whitespace', async () => {
     state.queryEvents = [successEvent('   ')];
-    const title = await generateTaskTitle(makeThread());
+    const title = await generateTaskTitle(makeThread(), 'T_HOME');
     expect(title).toBeNull();
   });
 
   it('returns null on error_during_execution and logs a warning', async () => {
     state.queryEvents = [{ type: 'result', subtype: 'error_during_execution' }];
-    const title = await generateTaskTitle(makeThread());
+    const title = await generateTaskTitle(makeThread(), 'T_HOME');
     expect(title).toBeNull();
     expect(warnSpy).toHaveBeenCalled();
   });
 
   it('returns null on error_max_structured_output_retries', async () => {
     state.queryEvents = [{ type: 'result', subtype: 'error_max_structured_output_retries' }];
-    const title = await generateTaskTitle(makeThread());
+    const title = await generateTaskTitle(makeThread(), 'T_HOME');
     expect(title).toBeNull();
   });
 
   it('returns null when query() throws', async () => {
     state.queryShouldThrow = true;
-    const title = await generateTaskTitle(makeThread());
+    const title = await generateTaskTitle(makeThread(), 'T_HOME');
     expect(title).toBeNull();
     expect(warnSpy).toHaveBeenCalled();
   });
@@ -164,7 +167,7 @@ describe('generateTaskTitle', () => {
         },
       ],
     });
-    const title = await generateTaskTitle(thread);
+    const title = await generateTaskTitle(thread, 'T_HOME');
     expect(title).toBeNull();
     expect(query).not.toHaveBeenCalled();
   });
@@ -186,7 +189,7 @@ describe('generateTaskTitle', () => {
         },
       ],
     });
-    await generateTaskTitle(thread);
+    await generateTaskTitle(thread, 'T_HOME');
     expect(query).toHaveBeenCalled();
     const transcript = expectDefined(state.lastQueryArgs).prompt as string;
     expect(transcript).toContain('[external]: [redacted: external participant in shared channel]');
@@ -212,7 +215,7 @@ describe('generateTaskTitle', () => {
         },
       ],
     });
-    await generateTaskTitle(thread);
+    await generateTaskTitle(thread, 'T_HOME');
     const transcript = expectDefined(state.lastQueryArgs).prompt as string;
     expect(transcript).toContain('[forwarded from <@UEXT:External> — external, team T_OTHER]');
     expect(transcript).toContain('forwarded body');
@@ -220,7 +223,7 @@ describe('generateTaskTitle', () => {
 
   it('uses haiku model and json_schema output format', async () => {
     state.queryEvents = [successEvent('A title')];
-    await generateTaskTitle(makeThread());
+    await generateTaskTitle(makeThread(), 'T_HOME');
     expect(expectDefined(state.lastQueryArgs?.options).model).toBe('haiku');
     expect(expectDefined(state.lastQueryArgs?.options).outputFormat?.type).toBe('json_schema');
     expect(expectDefined(state.lastQueryArgs?.options).tools).toEqual([]);

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { WORKDIR } from '../system/workdir.js';
 import { logger } from '../system/logger.js';
 import { postSlackMessage } from '../connectors/slack/client.js';
+import { slackFor } from '../connectors/slack/runtime.js';
 import { InitiativeStore } from './store.js';
 import { HandoffRejection, ProposalHandoff } from './handoff.js';
 import { ObservationRecall } from './recall.js';
@@ -22,7 +23,8 @@ export async function startInitiative(
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const store = new InitiativeStore(join(dir, 'state.sqlite'), team);
   try {
-    const slack = new PublicSlack();
+    const slackApp = slackFor();
+    const slack = new PublicSlack(slackApp);
     const gateway = new ModelGateway(store);
     const investigationModel =
       process.env.ARCHIE_PROACTIVITY_INVESTIGATION_MODEL ?? 'claude-sonnet-5-5';
@@ -101,7 +103,7 @@ export async function startInitiative(
       const action = parts[0];
       const channel = await slack.dm(user);
       if (action === 'proposal' && parts.length === 2) {
-        await postSlackMessage({
+        await postSlackMessage(slackApp, {
           channel,
           text: JSON.stringify(await handoff.describe(parts[1], user)),
         });
@@ -115,10 +117,10 @@ export async function startInitiative(
         const current = store.matter(matter.id);
         if (!access?.recipientCanRead || !current?.valid || current.owner !== user) return;
         store.feedback(matter.id, match[1], Date.now(), nextMorning(Date.now()));
-        await postSlackMessage({ channel, text: `Recorded: ${match[1]}.` });
+        await postSlackMessage(slackApp, { channel, text: `Recorded: ${match[1]}.` });
         return;
       }
-      await postSlackMessage({
+      await postSlackMessage(slackApp, {
         channel,
         text: 'Use initiative handled/later/not useful/stop following followed by a matter ID for your own matters. Inspect your linked task with initiative proposal <id>. Proactivity is configured through ARCHIE_PROACTIVITY_MODE=off|shadow|live.',
       });
@@ -221,7 +223,7 @@ export async function startInitiative(
       const raw = (event.subtype === 'message_changed' ? event.message : event) as
         Record<string, unknown> | undefined;
       if (!raw) return;
-      const source = await normalizeSlackSource(raw, channel);
+      const source = await normalizeSlackSource(slackApp, raw, channel);
       if (source)
         await service.capture({
           ...source,
@@ -248,7 +250,7 @@ export async function startInitiative(
               await control(event.user, String(event.text).replace(/^initiative\s+/i, ''));
             } catch (error) {
               logger.warn('initiative', 'Employee control rejected', error);
-              await postSlackMessage({
+              await postSlackMessage(slackApp, {
                 channel,
                 text: 'That initiative control could not be applied. Its sources or review may be unavailable or out of date. Use initiative proposal <id> to inspect your linked task.',
               });
@@ -288,7 +290,7 @@ export async function startInitiative(
               error instanceof HandoffRejection
                 ? error.message
                 : 'The task start could not be confirmed. Use initiative proposal followed by the proposal ID to inspect its linked task before retrying.';
-            await postSlackMessage({ channel: delivery.channel, text: message });
+            await postSlackMessage(slackApp, { channel: delivery.channel, text: message });
           }
         });
       },

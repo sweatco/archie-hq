@@ -9,6 +9,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Trigger } from '../../../types/trigger.js';
 import { expectDefined } from '../../../test-support/assertions.js';
+import type { SlackRuntime } from '../runtime.js';
 
 // One shared fake WebClient; methods are reconfigured per test. `WebClient` is used with `new`, so the mock implementation must be a regular (constructable) function that returns the shared fake.
 const slackApi = {
@@ -139,17 +140,20 @@ function attachmentOnlyBotPost(over: Record<string, unknown> = {}): Record<strin
 type ClientModule = typeof import('../client.js');
 
 /** Reset the registry and load a freshly-initialised client, so every dynamic import in the same test shares one module graph (and one Slack client) with it. */
+/** Master's runtime, as the last `loadClient` registered it. */
+let slack: SlackRuntime;
+
 async function loadClient(): Promise<ClientModule> {
   vi.resetModules();
   const client = await import('../client.js');
-  await client.initSlackClient('xoxb-test');
+  slack = await client.initSlackClient('xoxb-test');
   return client;
 }
 
 /** The fixture as `fetchSlackThread` hands it to task ingestion. */
 async function fetchFixtureThread() {
   const client = await loadClient();
-  const thread = await client.fetchSlackThread(CHANNEL, FIXTURE_TS, FIXTURE_TS);
+  const thread = await client.fetchSlackThread(slack, CHANNEL, FIXTURE_TS, FIXTURE_TS);
   return { client, thread };
 }
 
@@ -213,7 +217,10 @@ describe('an attachment-only bot post survives into every agent-facing entry poi
     // Asserted on `renderMessageBody` rather than through a real `Task.append`: `append` needs a session directory on disk and runs the file-download step before rendering, neither of which changes the text. These are the exact arguments `Task.append` passes (`src/tasks/task.ts`) — the fetched message's parts plus the redaction verdict from `shouldRedact` — so this is the string that would land in knowledge.log.
     const body = renderMessageBody(
       { ...msg, files: undefined },
-      { redacted: shouldRedact(msg, thread) },
+      {
+        redacted: shouldRedact(msg, { shared: thread.shared, homeTeamId: slack.identity.teamId }),
+        homeTeamId: slack.identity.teamId,
+      },
     );
 
     expect(body).toContain(PHRASE);
@@ -221,10 +228,10 @@ describe('an attachment-only bot post survives into every agent-facing entry poi
 
   it('reaches an explore read — formatExploreMessages renders the card, not a blank line', async () => {
     const client = await loadClient();
-    const { messages } = await client.fetchExploreThread(CHANNEL, FIXTURE_TS);
+    const { messages } = await client.fetchExploreThread(slack, CHANNEL, FIXTURE_TS);
     const { formatExploreMessages } = await import('../../../agents/tools.js');
 
-    const out = formatExploreMessages(messages);
+    const out = formatExploreMessages(messages, slack.identity.teamId);
 
     expect(out).toContain(PHRASE);
     expect(out).toContain(`msg:${FIXTURE_TS}`);
@@ -234,7 +241,7 @@ describe('an attachment-only bot post survives into every agent-facing entry poi
     const { thread } = await fetchFixtureThread();
     const { generateTaskTitle } = await import('../../../tasks/title-generator.js');
 
-    await generateTaskTitle(thread);
+    await generateTaskTitle(thread, slack.identity.teamId);
 
     expect(sdk.lastPrompt).toContain(PHRASE);
   });
@@ -244,14 +251,13 @@ describe('an attachment-only bot post survives into every agent-facing entry poi
     const { rawMessageBody } = await import('../message-body.js');
 
     // The edit handler has a raw payload rather than a fetched thread, so it renders through this entry point (`handleSlackEdit` in events.ts). An edit that only touched the attachment card must still re-render to the card's content.
-    const body = await rawMessageBody(attachmentOnlyBotPost());
+    const body = await rawMessageBody(slack, attachmentOnlyBotPost());
 
     expect(body).toContain(PHRASE);
   });
 
   it('reaches the pinned-message index — listChannelPins hands out parts the pin renderer folds in', async () => {
     const client = await loadClient();
-    client.__resetPinsScopeFlagForTests();
     slackApi.pins.list.mockResolvedValue({
       items: [
         {
@@ -264,13 +270,13 @@ describe('an attachment-only bot post survives into every agent-facing entry poi
     });
     const { pinBody } = await import('../message-body.js');
 
-    const pins = await client.listChannelPins(CHANNEL);
+    const pins = await client.listChannelPins(slack, CHANNEL);
     const item = expectDefined(pins)[0];
     // Calls `pinBody`, the function `channel-pins.ts:145` actually uses, rather than re-implementing its
     // options inline. Inlining `renderMessageBody(..., { includeReactions: false })` here looked equivalent
     // but left the case green against any change INSIDE `pinBody` — including dropping the reactions
     // suppression that keeps a reaction out of the pin's content digest.
-    const rendered = pinBody(item);
+    const rendered = pinBody(item, slack.identity.teamId);
 
     // The client hands the parts out structured; nothing is pre-joined, so the phrase exists only once the caller renders.
     expect(item.ownText).toBe('');
@@ -285,13 +291,17 @@ describe('an attachment-only bot post survives into every agent-facing entry poi
     // A watching trigger with no filter at all: whatever body dispatch rendered is the body a filter would have been matched against. This enters at `handleSlackEvent`, so it does NOT cross the inbound subtype gate — that `bot_message` is forwarded at all is asserted in task-routing.test.ts, and this asserts what dispatch does once it arrives. The same render is also what `fireTrigger` reads as `FireContext.body`, so this pins both the matcher's input and the text the spawned agent can be handed.
     vi.mocked(getChannelMessageTriggers).mockReturnValue([makeTrigger()]);
 
-    await handleSlackEvent({
-      type: 'message',
-      channel: CHANNEL,
-      user: '',
-      raw: attachmentOnlyBotPost(),
-      ts: FIXTURE_TS,
-    });
+    await handleSlackEvent(
+      slack,
+      {
+        type: 'message',
+        channel: CHANNEL,
+        user: '',
+        raw: attachmentOnlyBotPost(),
+        ts: FIXTURE_TS,
+      },
+      { triggers: true },
+    );
 
     expect(vi.mocked(fireTrigger)).toHaveBeenCalledTimes(1);
     expect((vi.mocked(fireTrigger).mock.calls[0][1] as { body: string }).body).toContain(PHRASE);
@@ -307,13 +317,17 @@ describe('the routing gate lets the message kinds #280 lost through', () => {
     vi.mocked(getChannelMessageTriggers).mockReturnValue([makeTrigger(PHRASE)]);
 
     // Top-level (no `thread_ts`), a real channel rather than a DM, and no task follows the thread — the exact conditions under which the ambient-post branch calls trigger dispatch.
-    await handleSlackEvent({
-      type: 'message',
-      channel: CHANNEL,
-      user: '',
-      raw: attachmentOnlyBotPost(),
-      ts: FIXTURE_TS,
-    });
+    await handleSlackEvent(
+      slack,
+      {
+        type: 'message',
+        channel: CHANNEL,
+        user: '',
+        raw: attachmentOnlyBotPost(),
+        ts: FIXTURE_TS,
+      },
+      { triggers: true },
+    );
 
     expect(vi.mocked(fireTrigger)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(fireTrigger).mock.calls[0][1]).toMatchObject({ kind: 'message' });
@@ -345,7 +359,7 @@ describe('the partial field and the message body are different things', () => {
     const msg = thread.messages[0];
 
     expect(msg.ownText).toBe('');
-    const body = renderMessageBody(msg, { redacted: false });
+    const body = renderMessageBody(msg, { redacted: false, homeTeamId: slack.identity.teamId });
     expect(body).not.toBe('');
     expect(body).toContain(PHRASE);
   });

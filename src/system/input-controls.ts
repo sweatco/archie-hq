@@ -13,12 +13,12 @@ import type {
 import {
   createFailFastSlackClient,
   fetchMessage,
-  getSlackClient,
   getUserInfo,
   isInternalMemoryUser,
   postEphemeral,
   updateMessage,
 } from '../connectors/slack/client.js';
+import type { SlackRuntime } from '../connectors/slack/runtime.js';
 import { inputServices } from '../incoming/access.js';
 import {
   connectionStatus,
@@ -66,15 +66,16 @@ function ownedInput(
 }
 
 /** A person who stopped being a member of the workspace keeps nothing they owned. */
-async function isMember(userId: string): Promise<boolean> {
-  return isInternalMemoryUser(await getUserInfo(userId));
+async function isMember(slack: SlackRuntime, userId: string): Promise<boolean> {
+  return isInternalMemoryUser(await getUserInfo(slack, userId), slack.identity.teamId);
 }
 
 /** Tells the person who clicked, and nobody else, in the thread the card is in. */
-async function tell(body: BlockAction, text: string): Promise<void> {
+async function tell(slack: SlackRuntime, body: BlockAction, text: string): Promise<void> {
   const thread: unknown = body.message?.thread_ts;
   if (body.channel?.id)
     await postEphemeral(
+      slack,
       body.channel.id,
       body.user.id,
       text,
@@ -96,40 +97,44 @@ type ViewClick = NonNullable<ButtonClick['body']['view']>;
 
 /** A failure leaves the message stale, and is only logged. */
 async function rewriteOrigin(
+  slack: SlackRuntime,
   view: ViewClick,
   rewrite: (blocks: unknown[]) => unknown[] | null,
 ): Promise<void> {
   const from = settingsOrigin(view.private_metadata);
   if (!from) return;
   try {
-    const message = await fetchMessage(from.channel_id, from.ts, from.thread_ts);
+    const message = await fetchMessage(slack, from.channel_id, from.ts, from.thread_ts);
     const blocks = message && rewrite(message.blocks);
-    if (message && blocks) await updateMessage(from.channel_id, from.ts, message.text, blocks);
+    if (message && blocks)
+      await updateMessage(slack, from.channel_id, from.ts, message.text, blocks);
   } catch (error) {
     logger.warn('incoming', 'Could not update the panel a Settings window was opened from', error);
   }
 }
 
-async function showNotice(view: ViewClick, notice: string): Promise<void> {
-  await getSlackClient().views.update({ view_id: view.id, view: settingsNoticeView(notice) });
+async function showNotice(slack: SlackRuntime, view: ViewClick, notice: string): Promise<void> {
+  await slack.client.views.update({ view_id: view.id, view: settingsNoticeView(notice) });
 }
 
 /** Null once the window has said why not. */
 async function inputToChange(
+  slack: SlackRuntime,
   userId: string,
   inputId: string,
   view: ViewClick,
 ): Promise<{ services: InputServices; input: Input } | null> {
   const owned = ownedInput(userId, inputId);
-  if (!('refusal' in owned) && (await isMember(userId))) return owned;
+  if (!('refusal' in owned) && (await isMember(slack, userId))) return owned;
   await showNotice(
+    slack,
     view,
     'refusal' in owned ? owned.refusal : 'Only the owner of this input can do that.',
   );
   return null;
 }
 
-async function openSettings({ body, action }: ButtonClick): Promise<void> {
+async function openSettings(slack: SlackRuntime, { body, action }: ButtonClick): Promise<void> {
   const inputId = action.value ?? '';
   const from = clickedMessage(body);
   const owned = ownedInput(body.user.id, inputId);
@@ -137,12 +142,12 @@ async function openSettings({ body, action }: ButtonClick): Promise<void> {
     const blocks: unknown = body.message?.blocks;
     const retired = owned.gone && Array.isArray(blocks) ? withInputDeleted(blocks, inputId) : null;
     if (from && retired)
-      await updateMessage(from.channel_id, from.ts, body.message?.text ?? '', retired);
-    return tell(body, owned.refusal);
+      await updateMessage(slack, from.channel_id, from.ts, body.message?.text ?? '', retired);
+    return tell(slack, body, owned.refusal);
   }
   const { services, input } = owned;
   // Only what is on this host is read before the window opens: Slack gives a click three seconds.
-  await createFailFastSlackClient(3000).views.open({
+  await createFailFastSlackClient(slack, 3000).views.open({
     trigger_id: body.trigger_id,
     view: settingsView({
       input,
@@ -155,19 +160,20 @@ async function openSettings({ body, action }: ButtonClick): Promise<void> {
 
 /** Redraws the Settings window in place: with the key when the owner asked for it, masked again otherwise. */
 async function redrawSettings(
+  slack: SlackRuntime,
   { body, action }: ButtonClick,
   show: 'key' | 'status',
 ): Promise<void> {
   const view = body.view;
   if (!view) return;
   const owned = ownedInput(body.user.id, action.value ?? '');
-  if ('refusal' in owned) return owned.gone ? showNotice(view, owned.refusal) : undefined;
+  if ('refusal' in owned) return owned.gone ? showNotice(slack, view, owned.refusal) : undefined;
   const { services, input } = owned;
 
   let key: string | undefined;
   let keyNotice: string | undefined;
   if (show === 'key') {
-    const reveal = (await isMember(body.user.id))
+    const reveal = (await isMember(slack, body.user.id))
       ? await revealKey(services, { kind: 'slack_user', userId: body.user.id }, input.id)
       : null;
     if (reveal?.status === 'revealed') {
@@ -180,7 +186,7 @@ async function redrawSettings(
           : 'The key can be shown only to the owner of this input.';
     }
   }
-  await getSlackClient().views.update({
+  await slack.client.views.update({
     view_id: view.id,
     hash: view.hash,
     view: settingsView({
@@ -194,11 +200,11 @@ async function redrawSettings(
   });
 }
 
-async function changeConnection({ body, action }: MenuChoice): Promise<void> {
+async function changeConnection(slack: SlackRuntime, { body, action }: MenuChoice): Promise<void> {
   const view = body.view;
   const auth = chosenAuth(action.selected_option.value);
   if (!view || !auth) return;
-  const owned = await inputToChange(body.user.id, action.block_id, view);
+  const owned = await inputToChange(slack, body.user.id, action.block_id, view);
   if (!owned) return;
   const { services } = owned;
   const input = setInputAuth(
@@ -212,7 +218,7 @@ async function changeConnection({ body, action }: MenuChoice): Promise<void> {
     logger.system(
       `Incoming events: input ${input.id} was set to ${INPUT_AUTH_WORD[input.auth]} by its owner`,
     );
-  await getSlackClient().views.update({
+  await slack.client.views.update({
     view_id: view.id,
     view: settingsView({
       input,
@@ -227,10 +233,14 @@ async function changeConnection({ body, action }: MenuChoice): Promise<void> {
   });
 }
 
-async function pauseFromSettings(args: ButtonClick, paused: boolean): Promise<void> {
+async function pauseFromSettings(
+  slack: SlackRuntime,
+  args: ButtonClick,
+  paused: boolean,
+): Promise<void> {
   const view = args.body.view;
   if (!view) return;
-  const owned = await inputToChange(args.body.user.id, args.action.value ?? '', view);
+  const owned = await inputToChange(slack, args.body.user.id, args.action.value ?? '', view);
   if (!owned) return;
   const { services } = owned;
   const input = setInputPaused(
@@ -243,7 +253,7 @@ async function pauseFromSettings(args: ButtonClick, paused: boolean): Promise<vo
   logger.system(
     `Incoming events: input ${input.id} was ${paused ? 'paused' : 'resumed'} by its owner`,
   );
-  await getSlackClient().views.update({
+  await slack.client.views.update({
     view_id: view.id,
     view: settingsView({
       input,
@@ -252,14 +262,14 @@ async function pauseFromSettings(args: ButtonClick, paused: boolean): Promise<vo
       from: settingsOrigin(view.private_metadata),
     }),
   });
-  await rewriteOrigin(view, (blocks) => withInputState(blocks, input));
+  await rewriteOrigin(slack, view, (blocks) => withInputState(blocks, input));
 }
 
 /** Slack's confirmation dialog ran before this click arrives. The new key is shown in the window and nowhere else. */
-async function rotateFromSettings(args: ButtonClick): Promise<void> {
+async function rotateFromSettings(slack: SlackRuntime, args: ButtonClick): Promise<void> {
   const view = args.body.view;
   if (!view) return;
-  const owned = await inputToChange(args.body.user.id, args.action.value ?? '', view);
+  const owned = await inputToChange(slack, args.body.user.id, args.action.value ?? '', view);
   if (!owned) return;
   const { services } = owned;
   const rotation = await rotateKey(
@@ -267,7 +277,8 @@ async function rotateFromSettings(args: ButtonClick): Promise<void> {
     { kind: 'slack_user', userId: args.body.user.id },
     owned.input.id,
   );
-  if (!rotation) return showNotice(view, 'The key could not be rotated. The input may be gone.');
+  if (!rotation)
+    return showNotice(slack, view, 'The key could not be rotated. The input may be gone.');
   const { input } = rotation;
   logger.system(`Incoming events: input ${input.id} had its key rotated by its owner`);
   if (rotation.leftBehind.length > 0)
@@ -275,7 +286,7 @@ async function rotateFromSettings(args: ButtonClick): Promise<void> {
       'incoming',
       `Input ${input.id} has a new key, but an old secret file could not be removed and is unused: ${rotation.leftBehind.join(', ')}`,
     );
-  await getSlackClient().views.update({
+  await slack.client.views.update({
     view_id: view.id,
     view: settingsView({
       input,
@@ -288,10 +299,10 @@ async function rotateFromSettings(args: ButtonClick): Promise<void> {
 }
 
 /** Slack's confirmation dialog ran before this click arrives. */
-async function deleteFromSettings(args: ButtonClick): Promise<void> {
+async function deleteFromSettings(slack: SlackRuntime, args: ButtonClick): Promise<void> {
   const view = args.body.view;
   if (!view) return;
-  const owned = await inputToChange(args.body.user.id, args.action.value ?? '', view);
+  const owned = await inputToChange(slack, args.body.user.id, args.action.value ?? '', view);
   if (!owned) return;
   const { services, input } = owned;
 
@@ -302,7 +313,7 @@ async function deleteFromSettings(args: ButtonClick): Promise<void> {
       input.id,
     );
     if (!deleted)
-      return showNotice(view, 'This input could not be deleted. It may be gone already.');
+      return showNotice(slack, view, 'This input could not be deleted. It may be gone already.');
   } catch (error) {
     // The input is marked deleted before its secrets go, so a failure after that leaves only a file behind.
     if (services.store.input(input.id)?.state !== 'deleted') throw error;
@@ -313,41 +324,44 @@ async function deleteFromSettings(args: ButtonClick): Promise<void> {
     );
   }
   logger.system(`Incoming events: input ${input.id} was deleted by its owner`);
-  await showNotice(view, deletedNotice(input));
-  await rewriteOrigin(view, (blocks) => withInputDeleted(blocks, input.id));
+  await showNotice(slack, view, deletedNotice(input));
+  await rewriteOrigin(slack, view, (blocks) => withInputDeleted(blocks, input.id));
 }
 
 /** Logs a failed control and says so to the person who clicked: in the window it was clicked in, or under its card. */
-function reportFailure({
-  action,
-  body,
-}: ButtonClick | MenuChoice): (error: unknown) => Promise<void> {
+function reportFailure(
+  slack: SlackRuntime,
+  { action, body }: ButtonClick | MenuChoice,
+): (error: unknown) => Promise<void> {
   return async (error) => {
     logger.error('incoming', `Input control ${action.action_id} failed`, error);
     const said = 'That could not be done. Please try again.';
-    await (body.view ? showNotice(body.view, said) : tell(body, said)).catch((failure: unknown) =>
-      logger.warn('incoming', 'Could not report a failed control', failure),
+    await (body.view ? showNotice(slack, body.view, said) : tell(slack, body, said)).catch(
+      (failure: unknown) => logger.warn('incoming', 'Could not report a failed control', failure),
     );
   };
 }
 
 /** Registers the buttons. Mounted beside the other approval handlers. */
-export function registerInputControlHandlers(boltApp: Pick<App, 'action'>): void {
+export function registerInputControlHandlers(
+  boltApp: Pick<App, 'action'>,
+  slack: SlackRuntime,
+): void {
   const onClick = (actionId: string, handle: (args: ButtonClick) => Promise<void>) => {
     boltApp.action<BlockAction<ButtonAction>>(actionId, async (args) => {
       await args.ack();
-      await handle(args).catch(reportFailure(args));
+      await handle(args).catch(reportFailure(slack, args));
     });
   };
-  onClick(INPUT_ACTIONS.settings, openSettings);
-  onClick(INPUT_ACTIONS.showKey, (args) => redrawSettings(args, 'key'));
-  onClick(INPUT_ACTIONS.checkConnection, (args) => redrawSettings(args, 'status'));
-  onClick(INPUT_ACTIONS.pause, (args) => pauseFromSettings(args, true));
-  onClick(INPUT_ACTIONS.resume, (args) => pauseFromSettings(args, false));
-  onClick(INPUT_ACTIONS.rotateKey, rotateFromSettings);
-  onClick(INPUT_ACTIONS.delete, deleteFromSettings);
+  onClick(INPUT_ACTIONS.settings, (args) => openSettings(slack, args));
+  onClick(INPUT_ACTIONS.showKey, (args) => redrawSettings(slack, args, 'key'));
+  onClick(INPUT_ACTIONS.checkConnection, (args) => redrawSettings(slack, args, 'status'));
+  onClick(INPUT_ACTIONS.pause, (args) => pauseFromSettings(slack, args, true));
+  onClick(INPUT_ACTIONS.resume, (args) => pauseFromSettings(slack, args, false));
+  onClick(INPUT_ACTIONS.rotateKey, (args) => rotateFromSettings(slack, args));
+  onClick(INPUT_ACTIONS.delete, (args) => deleteFromSettings(slack, args));
   boltApp.action<BlockAction<StaticSelectAction>>(INPUT_ACTIONS.chooseConnection, async (args) => {
     await args.ack();
-    await changeConnection(args).catch(reportFailure(args));
+    await changeConnection(slack, args).catch(reportFailure(slack, args));
   });
 }

@@ -38,6 +38,7 @@ interface Trigger {
   id: string;                                  // "trg-YYYYMMDD-HHMM-random6"
   status: 'pending' | 'enabled' | 'paused';   // pending = proposed, awaiting approval
   created_by: string;                          // Slack user ID who requested it
+  bot?: string;                                // bot key; absent = master
   created_at: string;
   updated_at?: string;                         // last edit while pending; the GC clock reads this
   proposed_in_task?: string;                   // owns the proposal while pending (see below)

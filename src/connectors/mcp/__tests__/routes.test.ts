@@ -35,6 +35,11 @@ import { verifyAccessAssertion, type AccessIdentity } from '../access-assertion.
 import { resolveCaller, type MemberCaller, type ServiceCaller } from '../caller.js';
 import { startAsk } from '../ask.js';
 import { callerOwnsTask, readResult, waitForResult, type AskResult } from '../result.js';
+import { registerSlackRuntime } from '../../slack/runtime.js';
+import { fakeSlackRuntime } from '../../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master');
+registerSlackRuntime(MASTER);
 
 const express = require('express') as typeof import('express');
 
@@ -205,7 +210,7 @@ describe('authentication', () => {
       error: { code: -32000, message: 'Only full members of the workspace can ask Archie' },
       id: null,
     });
-    expect(resolveCaller).toHaveBeenCalledWith('alice@example.com');
+    expect(resolveCaller).toHaveBeenCalledWith(MASTER, 'alice@example.com');
     expectNothingStarted();
   });
 
@@ -334,7 +339,7 @@ describe('tools', () => {
       arguments: { message: 'What changed in billing?' },
     });
 
-    expect(startAsk).toHaveBeenCalledExactlyOnceWith(CALLER, 'What changed in billing?');
+    expect(startAsk).toHaveBeenCalledExactlyOnceWith(MASTER, CALLER, 'What changed in billing?');
     expect(waitForResult).toHaveBeenCalledWith(RESULT.task_id);
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toEqual(RESULT);
@@ -413,7 +418,7 @@ describe('service callers', () => {
       });
 
       expect(tools.map((tool) => tool.description).join('\n')).not.toContain('your DM');
-      expect(startAsk).toHaveBeenCalledExactlyOnceWith(SERVICE, 'Weekly active users?');
+      expect(startAsk).toHaveBeenCalledExactlyOnceWith(MASTER, SERVICE, 'Weekly active users?');
       expect(resolveCaller).not.toHaveBeenCalled();
       expect(result.structuredContent).toEqual(RESULT);
     } finally {
@@ -456,7 +461,7 @@ describe('service callers', () => {
 
     try {
       await client.callTool({ name: 'ask', arguments: { message: 'Hello' } });
-      expect(startAsk).toHaveBeenCalledExactlyOnceWith(CALLER, 'Hello');
+      expect(startAsk).toHaveBeenCalledExactlyOnceWith(MASTER, CALLER, 'Hello');
     } finally {
       await client.close();
     }

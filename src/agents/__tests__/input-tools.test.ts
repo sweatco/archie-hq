@@ -69,6 +69,7 @@ import { IncomingStore } from '../../incoming/store.js';
 import { createOrchestrationMcpServer } from '../tools.js';
 import type { Agent } from '../agent.js';
 import type { Task } from '../../tasks/task.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
 
 const INPUT_ID = 'inp-AAAAAAAAAAAAAAAAAAAAAA';
 const PRIVATE_INPUT = 'inp-BBBBBBBBBBBBBBBBBBBBBB';
@@ -85,6 +86,7 @@ function makeAgent(): Agent {
 }
 
 const postPanelToUser = vi.fn();
+const TASK_SLACK = fakeSlackRuntime();
 
 function taskIn(conversationId: string): Task {
   const key = `slack:${conversationId}:1.0`;
@@ -95,6 +97,7 @@ function taskIn(conversationId: string): Task {
       channels: { [key]: { type: 'slack', channel_id: conversationId, thread_id: '1.0' } },
       default_channel: key,
     },
+    slack: TASK_SLACK,
     touch: vi.fn(),
     debouncedSave: vi.fn(),
     postPanelToUser,
@@ -173,7 +176,7 @@ beforeEach(() => {
     { id: 'C0LEADS', isPrivate: true },
     { id: 'C0GENERAL', isPrivate: false },
   ]);
-  getChannelInfo.mockImplementation((id: string) =>
+  getChannelInfo.mockImplementation((_slack: unknown, id: string) =>
     Promise.resolve(
       id === 'D0DANA'
         ? { isIm: true, imUserId: 'U0DANA', name: 'DM with Dana' }
@@ -193,6 +196,7 @@ afterEach(() => {
 it("lists from a public channel no input of a private channel's routine", async () => {
   const listed = await call('list_inputs', taskIn('C0GENERAL'));
 
+  expect(listWorkspaceChannels).toHaveBeenCalledWith(TASK_SLACK);
   expect(listed).toContain(`routine [${NOTES}] (enabled) “Meeting notes” — delivers to #notes`);
   expect(listed).not.toContain('Lead');
   expect(listed).not.toContain(PRIVATE_INPUT);

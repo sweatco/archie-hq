@@ -39,6 +39,7 @@ import { validateMasterKey } from './system/secrets-vault.js';
 import { initPlugins, getPlugins, getArchieConfig } from './system/plugin-loader.js';
 import { startContextProbe } from './system/context-probe.js';
 import { initRegistry, getPmDef } from './agents/registry.js';
+import { MASTER_BOT_KEY } from './agents/bots.js';
 import { recoverActiveTasks } from './tasks/recovery.js';
 import { initEventPersistence } from './tasks/persistence.js';
 import { initReminderScheduler } from './system/reminder-scheduler.js';
@@ -49,7 +50,7 @@ import {
   shutdownInitiative,
   startInitiativeScheduler,
 } from './proactivity/index.js';
-import { getHomeTeamId } from './connectors/slack/client.js';
+import { masterSlack } from './connectors/slack/runtime.js';
 
 /**
  * Application configuration
@@ -198,6 +199,7 @@ async function main(): Promise<void> {
     let slackLifecycle: SlackLifecycle | null = null;
     if (config.slackBotToken && (slackHttpReady || slackSocketReady)) {
       slackLifecycle = await mountSlackApp(app, {
+        key: MASTER_BOT_KEY,
         slackBotToken: config.slackBotToken,
         slackSigningSecret: config.slackSigningSecret,
         slackAppToken: config.slackAppToken,
@@ -207,8 +209,9 @@ async function main(): Promise<void> {
       logger.plain('Slack App not configured — running in CLI-only mode');
     }
 
-    await initMemory(getHomeTeamId());
-    await initInitiative(getHomeTeamId());
+    const homeTeamId = masterSlack()?.identity.teamId ?? null;
+    await initMemory(homeTeamId);
+    await initInitiative(homeTeamId);
 
     // Create the HTTP server but DO NOT listen yet — recover first so a Slack
     // event arriving on startup cannot reach a task before its agent is respawned.
@@ -216,7 +219,7 @@ async function main(): Promise<void> {
 
     await recoverActiveTasks();
     await initReminderScheduler((id) => Task.get(id));
-    await initTriggerScheduler(() => Task.create());
+    await initTriggerScheduler((bot) => Task.create(bot));
     startInitiativeScheduler();
     incomingEvents?.start();
 

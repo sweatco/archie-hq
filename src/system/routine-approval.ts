@@ -7,6 +7,8 @@ import {
   isInternalMemoryUser,
 } from '../connectors/slack/client.js';
 import { formatConversationLabel } from '../connectors/slack/channel-ids.js';
+import { slackFor, slackIfConfigured } from '../connectors/slack/runtime.js';
+import { botKeyOf } from '../agents/bots.js';
 import { inputServices } from '../incoming/access.js';
 import { createInput, discardInput, goneRoutines, linkRoutine } from '../incoming/inputs.js';
 import type { Input, InputActor } from '../incoming/types.js';
@@ -46,9 +48,17 @@ export interface RoutineInputs {
   created: string[];
 }
 
-/** Why an event routine may not be set up in this conversation, or null. Asked at proposal and again at approval. */
-export async function routineDestinationRefusal(binding: TriggerBinding): Promise<string | null> {
-  if (binding.type !== 'channel' || !(await isChannelShared(binding.channel_id))) return null;
+/**
+ * Why an event routine may not be set up in this conversation, or null. Asked at proposal and again at approval.
+ * `bot` is the routine's bot; without Slack no channel counts as shared.
+ */
+export async function routineDestinationRefusal(
+  binding: TriggerBinding,
+  bot: string | undefined,
+): Promise<string | null> {
+  if (binding.type !== 'channel') return null;
+  const slack = slackIfConfigured(botKeyOf(bot));
+  if (!slack || !(await isChannelShared(slack, binding.channel_id))) return null;
   return 'an event routine cannot run in a channel shared with another organisation';
 }
 
@@ -78,9 +88,12 @@ export async function prepareRoutineInputs(
 ): Promise<({ status: 'ready' } & RoutineInputs) | RoutineRefusal> {
   const services = inputServices();
   if (!services) return { status: 'refused', reason: 'inbox_closed' };
-  if (approver.kind === 'slack_user' && !isInternalMemoryUser(await getUserInfo(approver.userId)))
-    return { status: 'refused', reason: 'not_internal' };
-  if (await routineDestinationRefusal(pending.binding))
+  if (approver.kind === 'slack_user') {
+    const slack = slackFor(botKeyOf(pending.bot));
+    if (!isInternalMemoryUser(await getUserInfo(slack, approver.userId), slack.identity.teamId))
+      return { status: 'refused', reason: 'not_internal' };
+  }
+  if (await routineDestinationRefusal(pending.binding, pending.bot))
     return { status: 'refused', reason: 'shared_channel' };
   // The card shows one source, so more would be approved unseen.
   if (pending.conditions.filter(isEventCondition).length > 1)
@@ -147,7 +160,7 @@ export async function routineReviewBlocks(trigger: Trigger): Promise<unknown[]> 
   if (!condition) throw new Error(`Trigger ${trigger.id} is not an event routine`);
   return buildRoutineReviewBlocks(trigger, {
     source: reviewSource(condition),
-    audience: await reviewAudience(trigger.binding),
+    audience: await reviewAudience(trigger.binding, trigger.bot),
   });
 }
 
@@ -179,11 +192,12 @@ function reviewSource(
   };
 }
 
-async function reviewAudience(binding: TriggerBinding): Promise<string> {
+async function reviewAudience(binding: TriggerBinding, bot: string | undefined): Promise<string> {
   const label = formatConversationLabel(binding.channel_name);
   if (binding.type === 'user') return `${label}, a direct message`;
   // A channel Slack cannot be asked about is called private, the narrower claim.
-  const isPrivate = await fetchChannelIsPrivate(binding.channel_id).catch(() => true);
+  const isPrivate = await (async () =>
+    fetchChannelIsPrivate(slackFor(botKeyOf(bot)), binding.channel_id))().catch(() => true);
   return `${label}, a ${isPrivate ? 'private' : 'public'} channel`;
 }
 

@@ -15,6 +15,9 @@ vi.mock('../../connectors/slack/client.js', async (importOriginal) => {
 
 import { emitEvent } from '../../system/event-bus.js';
 import { Task } from '../task.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
+
+const SLACK = fakeSlackRuntime('eng');
 
 const THREAD = { type: 'slack', channel_id: 'C0NOTES', thread_id: '1795530309.733459' };
 
@@ -41,18 +44,22 @@ it('reports the conversation and the timestamp of the card it posted', async () 
     taskId: 'task-1',
     resolveSlackChannel: () => THREAD,
     prepareMemoryDelivery: vi.fn().mockResolvedValue(undefined),
+    noteEngaged: vi.fn(),
+    slack: SLACK,
   };
   const landed = vi.fn();
 
   await expect(post(task, landed)).resolves.toBe(true);
 
   expect(postInteractiveToThread).toHaveBeenCalledWith(
+    SLACK,
     'C0NOTES',
     '1795530309.733459',
     'Set up this automation?',
     [],
   );
   expect(landed).toHaveBeenCalledWith({ channel_id: 'C0NOTES', ts: '1795530311.467989' });
+  expect(task.noteEngaged).toHaveBeenCalledWith(THREAD);
 });
 
 it('reports nothing when the task has no Slack thread', async () => {
@@ -70,6 +77,8 @@ it('posts a panel in its thread without asking for an approval', async () => {
     taskId: 'task-1',
     resolveSlackChannel: () => THREAD,
     prepareMemoryDelivery: vi.fn().mockResolvedValue(undefined),
+    noteEngaged: vi.fn(),
+    slack: SLACK,
   };
   const blocks = [{ type: 'divider' }];
 
@@ -79,11 +88,13 @@ it('posts a panel in its thread without asking for an approval', async () => {
 
   expect(task.prepareMemoryDelivery).toHaveBeenCalledWith('C0NOTES');
   expect(postInteractiveToThread).toHaveBeenCalledWith(
+    SLACK,
     'C0NOTES',
     '1795530309.733459',
     'Inputs visible here (1)',
     blocks,
   );
+  expect(task.noteEngaged).toHaveBeenCalledWith(THREAD);
   expect(emitEvent).not.toHaveBeenCalled();
 });
 

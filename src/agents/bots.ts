@@ -123,9 +123,14 @@ export function isKnownBot(key: string): boolean {
   return key === MASTER_BOT_KEY || findBot(key) !== undefined;
 }
 
-/** The bot a task belongs to. Tasks created before bots existed have no record and are master's. */
+/** The bot a stored record belongs to. A record made before bots existed has none and is master's. */
+export function botKeyOf(key: string | null | undefined): string {
+  return key ?? MASTER_BOT_KEY;
+}
+
+/** The bot a task belongs to. */
 export function taskBotKey(metadata: Pick<TaskMetadata, 'bot'>): string {
-  return metadata.bot ?? MASTER_BOT_KEY;
+  return botKeyOf(metadata.bot);
 }
 
 /** The PM's base system prompt for a task's bot, given the core prompt. */

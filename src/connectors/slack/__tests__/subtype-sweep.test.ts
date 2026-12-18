@@ -54,16 +54,12 @@ vi.mock('module', async (importOriginal) => {
 vi.mock('../client.js', () => ({
   initSlackClient: vi.fn(),
   updateMessage: vi.fn().mockResolvedValue(undefined),
-  getBotUserId: vi.fn().mockReturnValue('U_BOT'),
   fetchSlackThread: vi.fn(),
-  getBotId: vi.fn().mockReturnValue('B_OURS'),
   addReaction: vi.fn().mockResolvedValue(undefined),
-  setSlackDryRun: vi.fn(),
   getUserInfo: vi.fn().mockResolvedValue({ name: 'dev', realName: 'A Dev', teamId: 'T_HOME' }),
   isExternalUser: vi.fn().mockReturnValue(false),
   isChannelShared: vi.fn().mockResolvedValue(false),
   postEphemeral: vi.fn(),
-  getSlackClient: vi.fn(),
   cleanSlackText: vi.fn((s: string) => s),
   extractMessageContent: vi.fn(
     async (message: unknown): Promise<{ text: string; attachments?: SlackAttachment[] }> => {
@@ -99,6 +95,7 @@ vi.mock('../../../tasks/task.js', () => ({
 
 vi.mock('../../../tasks/persistence.js', () => ({
   findTaskByThread: vi.fn().mockResolvedValue(undefined),
+  findThreadBots: vi.fn().mockResolvedValue({ bots: [], owner: undefined }),
   readKnowledgeLog: vi.fn(),
   loadMetadata: vi.fn(),
   appendCliMessage: vi.fn(),
@@ -126,12 +123,17 @@ vi.mock('../../../system/logger.js', () => ({
 }));
 
 import { mountSlackApp } from '../events.js';
-import { fetchSlackThread, getBotUserId, isExternalUser } from '../client.js';
+import { fetchSlackThread, initSlackClient, isExternalUser } from '../client.js';
 import { getChannelMessageTriggers } from '../../../system/trigger-scheduler.js';
 import { logger } from '../../../system/logger.js';
 import { Task } from '../../../tasks/task.js';
 import { findTaskByThread } from '../../../tasks/persistence.js';
 import { expectDefined } from '../../../test-support/assertions.js';
+import { fakeSlackRuntime } from '../../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master', {
+  identity: { botUserId: 'U_BOT', botId: 'B_OURS', teamId: 'T_HOME' },
+});
 
 const CHANNEL = 'C0SWEEP';
 const DM = 'D0SWEEP';
@@ -200,7 +202,7 @@ beforeEach(async () => {
   vi.mocked(getChannelMessageTriggers).mockReturnValue([]);
   vi.mocked(findTaskByThread).mockResolvedValue(null);
   vi.mocked(isExternalUser).mockReturnValue(false);
-  vi.mocked(getBotUserId).mockReturnValue('U_BOT');
+  vi.mocked(initSlackClient).mockResolvedValue(MASTER);
   // A thread that exists and carries one visible message — the ordinary case, so nothing is refused by the
   // content floor unless a row deliberately empties it.
   vi.mocked(fetchSlackThread).mockResolvedValue({
@@ -218,6 +220,7 @@ beforeEach(async () => {
     ],
   });
   await mountSlackApp({} as Application, {
+    key: 'master',
     slackBotToken: 'xoxb-test',
     slackAppToken: 'xapp-test',
   });

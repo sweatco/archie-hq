@@ -72,7 +72,12 @@ import {
   indexTrigger,
 } from '../trigger-scheduler.js';
 import { deleteTrigger, loadTrigger, saveTrigger, updateLiveTrigger } from '../trigger-store.js';
-import { SESSIONS_DIR, TRIGGERS_DIR, WORKDIR } from '../workdir.js';
+import { PLUGINS_DIR, SESSIONS_DIR, TRIGGERS_DIR, WORKDIR } from '../workdir.js';
+import { registerSlackRuntime } from '../../connectors/slack/runtime.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master');
+registerSlackRuntime(MASTER);
 
 const HOUR = 60 * 60_000;
 const POLICY: DispatchPolicy = {
@@ -230,6 +235,7 @@ afterEach(async () => {
   for (const mock of Object.values(fixture)) mock.mockReset();
   await rm(SESSIONS_DIR, { recursive: true, force: true });
   await rm(TRIGGERS_DIR, { recursive: true, force: true });
+  await rm(join(PLUGINS_DIR, 'bots'), { recursive: true, force: true });
 });
 
 describe('a handoff for a linked routine', () => {
@@ -304,9 +310,11 @@ describe('a handoff for a linked routine', () => {
     await task.postToUser('Here is the summary.', 'pm-agent');
     await task.postToUser('One more thing.', 'pm-agent');
 
-    expect(fixture.post.mock.calls.map(([post]) => [post.channel, post.threadTs])).toEqual([
-      ['C0NOTES', undefined],
-      ['C0NOTES', THREAD_TS],
+    expect(
+      fixture.post.mock.calls.map(([slack, post]) => [slack, post.channel, post.threadTs]),
+    ).toEqual([
+      [MASTER, 'C0NOTES', undefined],
+      [MASTER, 'C0NOTES', THREAD_TS],
     ]);
     expect(task.metadata.default_channel).toBe(`slack:C0NOTES:${THREAD_TS}`);
   });
@@ -328,6 +336,30 @@ describe('a handoff for a linked routine', () => {
     const stored = expectDefined(await loadTrigger(ROUTINE_ID));
     expect(stored.action.prompt).toBe('File a ticket instead.');
     expect(stored.last_fired_at).toBeDefined();
+  });
+
+  it('starts a master Task for a routine with no recorded bot', async () => {
+    await routine();
+    deliver();
+    await dispatch();
+
+    expect((await onlyTask()).bot).toBe('master');
+  });
+
+  it("starts a Task of the routine's bot", async () => {
+    await mkdir(join(PLUGINS_DIR, 'bots'), { recursive: true });
+    await writeFile(
+      join(PLUGINS_DIR, 'bots', 'engineering.md'),
+      '---\nname: Engineering\ndescription: Code questions.\n---\nRead the code.\n',
+    );
+    const engineering = fakeSlackRuntime('engineering');
+    registerSlackRuntime(engineering);
+    await routine({ bot: 'engineering' });
+    deliver();
+    await dispatch();
+
+    expect((await onlyTask()).bot).toBe('engineering');
+    expect(fixture.channel).toHaveBeenCalledWith(engineering, 'C0NOTES');
   });
 
   it('starts a Task homed in a DM for a DM routine', async () => {
@@ -587,7 +619,9 @@ describe('work that may no longer run is skipped with its reason', () => {
 
     expect((await loadTrigger(ROUTINE_ID))?.status).toBe('paused');
     expect(getEnabledTrigger(ROUTINE_ID)).toBeUndefined();
-    expect(fixture.post.mock.calls.map(([post]) => post.channel)).toEqual(['U0DANA']);
+    expect(fixture.post.mock.calls.map(([slack, post]) => [slack, post.channel])).toEqual([
+      [MASTER, 'U0DANA'],
+    ]);
   });
 
   it('retries, with the routine left on, when Slack cannot say whether its channel is there', async () => {

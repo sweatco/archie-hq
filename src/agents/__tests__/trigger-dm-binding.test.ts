@@ -349,6 +349,29 @@ describe('a channel binding still works', () => {
   });
 });
 
+describe('a proposed trigger records the bot of the task that proposed it', () => {
+  async function propose(task: Task): Promise<Trigger> {
+    await getOrchestrationHandler(
+      'propose_trigger',
+      task,
+    )(proposal({ type: 'channel', channel_id: PUBLIC_CHANNEL, channel_name: 'general' }));
+    return savedTrigger();
+  }
+
+  it("records the task's bot", async () => {
+    const task = makeTask({ originChannelId: PUBLIC_CHANNEL });
+    task.metadata.bot = 'engineering';
+
+    expect((await propose(task)).bot).toBe('engineering');
+  });
+
+  it('records master for a task with no recorded bot', async () => {
+    const task = makeTask({ originChannelId: PUBLIC_CHANNEL });
+
+    expect((await propose(task)).bot).toBe('master');
+  });
+});
+
 describe('a trigger-fired task is confined to the conversation it is homed in', () => {
   const publicTrigger: Trigger = {
     id: 'trg-pub',

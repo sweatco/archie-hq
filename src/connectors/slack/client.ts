@@ -23,6 +23,13 @@ import { prCardSubtitle, SLACK_PR_CARD_EMOJI } from '../../system/pr-card-format
 import { isMemoryReady } from '../../memory/paths.js';
 import { formatConversationLabel } from './channel-ids.js';
 import { slackErrorCode } from './api-errors.js';
+import {
+  createSlackRuntime,
+  isArchieIdentity,
+  registerSlackRuntime,
+  type SlackRuntime,
+} from './runtime.js';
+import { MASTER_BOT_KEY } from '../../agents/bots.js';
 
 /**
  * Internal raw shape produced by `fetchThreadHistory`. Carries the unresolved
@@ -102,74 +109,16 @@ type SlackHistoryMessage = NonNullable<
   Awaited<ReturnType<WebClient['conversations']['history']>>['messages']
 >[number];
 
-let slackClient: WebClient | null = null;
-let botUserId: string | null = null;
-let botId: string | null = null;
-let workspaceUrl: string | null = null;
-let homeTeamId: string | null = null;
-let dryRun = false;
-
 /**
- * Enable dry-run mode: receive and process events but suppress all outgoing Slack messages.
+ * Create and register the runtime of one Slack app, fetching its bot identity.
  */
-export function setSlackDryRun(enabled: boolean): void {
-  dryRun = enabled;
-}
-
-export function isSlackDryRun(): boolean {
-  return dryRun;
-}
-
-/**
- * Initialize the Slack client and fetch bot user ID
- */
-export async function initSlackClient(token: string): Promise<void> {
-  slackClient = new WebClient(token);
-  memoryMemberTrustCache.clear();
-
-  // Fetch bot's user ID and bot ID for filtering bot messages
-  try {
-    const authResult = await slackClient.auth.test();
-    botUserId = authResult.user_id as string;
-    botId = (authResult.bot_id as string | undefined) ?? null;
-    workspaceUrl = (authResult.url as string | undefined)?.replace(/\/$/, '') ?? null;
-    homeTeamId = (authResult.team_id as string | undefined) ?? null;
-    logger.slack(
-      `Bot user ID: ${botUserId}, bot ID: ${botId}, workspace: ${workspaceUrl}, home team: ${homeTeamId}`,
-    );
-    if (!homeTeamId) {
-      logger.warn(
-        'Slack',
-        'auth.test did not return team_id — external-user filtering will fail open (no filtering applied)',
-      );
-    }
-  } catch (error) {
-    logger.warn('Slack', 'Failed to get bot user ID', error);
-  }
-}
-
-/**
- * Get the bot's user ID
- */
-export function getBotUserId(): string | null {
-  return botUserId;
-}
-
-/**
- * Get the bot's bot ID (different from user ID)
- */
-export function getBotId(): string | null {
-  return botId;
-}
-
-/**
- * Get the bot's home Slack workspace team ID (from auth.test).
- * Used as the reference point for classifying users as internal vs external.
- * May be null if auth.test() did not return team_id — in that case external
- * filtering fails open (treats everyone as internal).
- */
-export function getHomeTeamId(): string | null {
-  return homeTeamId;
+export async function initSlackClient(
+  token: string,
+  { key = MASTER_BOT_KEY, dryRun = false }: { key?: string; dryRun?: boolean } = {},
+): Promise<SlackRuntime> {
+  const runtime = await createSlackRuntime(key, token, { dryRun });
+  registerSlackRuntime(runtime);
+  return runtime;
 }
 
 /**
@@ -177,25 +126,20 @@ export function getHomeTeamId(): string | null {
  * Format: https://{workspace}.slack.com/archives/{channel}/p{ts_without_dot}
  * Returns null if workspace URL is not available.
  */
-export function buildThreadUrl(channelId: string, threadTs: string): string | null {
+export function buildThreadUrl(
+  slack: SlackRuntime,
+  channelId: string,
+  threadTs: string,
+): string | null {
+  const workspaceUrl = slack.identity.workspaceUrl;
   if (!workspaceUrl) return null;
   const tsNoDot = threadTs.replace('.', '');
   return `${workspaceUrl}/archives/${channelId}/p${tsNoDot}`;
 }
 
-/**
- * Get the Slack client instance
- */
-export function getSlackClient(): WebClient {
-  if (!slackClient) {
-    throw new Error('Slack client not initialized. Call initSlackClient first.');
-  }
-  return slackClient;
-}
-
 /** Use when a late answer is useless; every other call waits out a rate limit. */
-export function createFailFastSlackClient(timeoutMs: number): WebClient {
-  const client = getSlackClient();
+export function createFailFastSlackClient(slack: SlackRuntime, timeoutMs: number): WebClient {
+  const { client } = slack;
   return new WebClient(client.token, {
     slackApiUrl: client.slackApiUrl,
     timeout: timeoutMs,
@@ -218,6 +162,7 @@ export function createFailFastSlackClient(timeoutMs: number): WebClient {
  * Returns `undefined` in dry-run mode.
  */
 export async function postSlackMessage(
+  slack: SlackRuntime,
   args: {
     channel: string;
     text: string;
@@ -233,20 +178,20 @@ export async function postSlackMessage(
   notice = false,
 ): Promise<string | undefined> {
   const { channel, text, threadTs, footer } = args;
-  if (dryRun) {
+  if (slack.dryRun) {
     const target = threadTs ? `${channel}:${threadTs}` : channel;
     logger.system(`[DRY RUN] postSlackMessage ${target} — ${text.slice(0, 120)}`);
     return undefined;
   }
   const renderedText = restoreMentions(text);
   assertSlackMarkdownLength(renderedText);
-  const client = notice ? createFailFastSlackClient(5000) : getSlackClient();
+  const client = notice ? createFailFastSlackClient(slack, 5000) : slack.client;
   const blocks: Array<Block & Record<string, unknown>> = markdownBlock(renderedText);
   if (footer) {
     blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: footer }] });
   }
   if (args.actions?.length) blocks.push({ type: 'actions', elements: args.actions });
-  const sender = args.correlationId ? createFailFastSlackClient(15_000) : client;
+  const sender = args.correlationId ? createFailFastSlackClient(slack, 15_000) : client;
   const result = await sender.chat.postMessage({
     channel,
     ...(threadTs ? { thread_ts: threadTs } : {}),
@@ -274,22 +219,25 @@ export async function postSlackMessage(
  *
  * Returns `undefined` in dry-run mode.
  */
-export async function postSlackFiles(args: {
-  channel: string;
-  threadTs?: string;
-  files: { path: string; filename: string }[];
-}): Promise<void> {
+export async function postSlackFiles(
+  slack: SlackRuntime,
+  args: {
+    channel: string;
+    threadTs?: string;
+    files: { path: string; filename: string }[];
+  },
+): Promise<void> {
   const { channel, threadTs, files } = args;
   if (files.length === 0) {
     throw new Error('postSlackFiles called with no files');
   }
-  if (dryRun) {
+  if (slack.dryRun) {
     const target = threadTs ? `${channel}:${threadTs}` : channel;
     const names = files.map((f) => f.filename).join(', ');
     logger.system(`[DRY RUN] postSlackFiles ${target} — ${files.length} file(s): ${names}`);
     return;
   }
-  const client = getSlackClient();
+  const { client } = slack;
   try {
     const uploads = await Promise.all(
       files.map(async (file) => {
@@ -346,18 +294,19 @@ export async function postSlackFiles(args: {
  * Used for messages with buttons (e.g., edit mode approval)
  */
 export async function postInteractiveToThread(
+  slack: SlackRuntime,
   channel: string,
   threadTs: string,
   text: string,
   blocks: unknown[],
 ): Promise<string | undefined> {
-  if (dryRun) {
+  if (slack.dryRun) {
     logger.system(
       `[DRY RUN] postInteractiveToThread ${channel}:${threadTs} — ${text.slice(0, 120)}`,
     );
     return undefined;
   }
-  const client = getSlackClient();
+  const { client } = slack;
 
   const result = await client.chat.postMessage({
     channel,
@@ -374,13 +323,14 @@ export async function postInteractiveToThread(
  * An existing reaction already satisfies the request; other failures propagate.
  */
 export async function addReaction(
+  slack: SlackRuntime,
   channel: string,
   timestamp: string,
   emoji: string,
 ): Promise<void> {
-  if (dryRun) return;
+  if (slack.dryRun) return;
   try {
-    const client = createFailFastSlackClient(5000);
+    const client = createFailFastSlackClient(slack, 5000);
     await client.reactions.add({ channel, timestamp, name: emoji });
   } catch (error) {
     if (slackErrorCode(error) !== 'already_reacted') throw error;
@@ -392,13 +342,14 @@ export async function addReaction(
  * An absent reaction already satisfies the request; other failures propagate.
  */
 export async function removeReaction(
+  slack: SlackRuntime,
   channel: string,
   timestamp: string,
   emoji: string,
 ): Promise<void> {
-  if (dryRun) return;
+  if (slack.dryRun) return;
   try {
-    const client = createFailFastSlackClient(5000);
+    const client = createFailFastSlackClient(slack, 5000);
     await client.reactions.remove({ channel, timestamp, name: emoji });
   } catch (error) {
     if (slackErrorCode(error) !== 'no_reaction') throw error;
@@ -420,12 +371,13 @@ export type SlackReactionsResult =
  * empty list, so callers can tell "couldn't read" from "nothing there".
  */
 export async function getMessageReactions(
+  slack: SlackRuntime,
   channel: string,
   timestamp: string,
 ): Promise<SlackReactionsResult> {
-  if (dryRun) return { ok: true, reactions: [] };
+  if (slack.dryRun) return { ok: true, reactions: [] };
   try {
-    const client = getSlackClient();
+    const { client } = slack;
     // `full: true` returns the complete user list per reaction (not truncated).
     const result = await client.reactions.get({ channel, timestamp, full: true });
     const message = result.message as
@@ -439,7 +391,7 @@ export async function getMessageReactions(
     // External/Connect users, bots, and deactivated accounts aren't listed and
     // surface as their raw ID — fine here, and consistent with how we leave
     // external participants unresolved elsewhere.
-    const nameById = new Map((await listWorkspaceUsers()).map((u) => [u.id, u.realName]));
+    const nameById = new Map((await listWorkspaceUsers(slack)).map((u) => [u.id, u.realName]));
     const reactions = raw
       .filter(
         (r): r is { name: string; count?: number; users?: string[] } =>
@@ -463,16 +415,17 @@ export async function getMessageReactions(
  * Update an existing message (e.g., to remove buttons after action)
  */
 export async function updateMessage(
+  slack: SlackRuntime,
   channel: string,
   ts: string,
   text: string,
   blocks?: unknown[],
 ): Promise<void> {
-  if (dryRun) {
+  if (slack.dryRun) {
     logger.system(`[DRY RUN] updateMessage ${channel}:${ts} — ${text.slice(0, 120)}`);
     return;
   }
-  const client = getSlackClient();
+  const { client } = slack;
 
   await client.chat.update({
     channel,
@@ -484,11 +437,12 @@ export async function updateMessage(
 
 /** Null when the message is gone. A reply needs `threadTs`. */
 export async function fetchMessage(
+  slack: SlackRuntime,
   channel: string,
   ts: string,
   threadTs?: string,
 ): Promise<{ text: string; blocks: unknown[] } | null> {
-  const result = await getSlackClient().conversations.replies({
+  const result = await slack.client.conversations.replies({
     channel,
     ts: threadTs ?? ts,
     oldest: ts,
@@ -505,14 +459,17 @@ export async function fetchMessage(
  * (message already gone, missing scope, etc.) so a failed delete never blocks
  * the repost.
  */
-export async function deleteMessage(channel: string, ts: string): Promise<void> {
-  if (dryRun) {
+export async function deleteMessage(
+  slack: SlackRuntime,
+  channel: string,
+  ts: string,
+): Promise<void> {
+  if (slack.dryRun) {
     logger.system(`[DRY RUN] deleteMessage ${channel}:${ts}`);
     return;
   }
   try {
-    const client = getSlackClient();
-    await client.chat.delete({ channel, ts });
+    await slack.client.chat.delete({ channel, ts });
   } catch (error) {
     logger.warn('Slack', `Failed to delete message ${channel}:${ts}`, error);
   }
@@ -537,17 +494,11 @@ export function buildPrCardBlocks(card: PrCardData): unknown[] {
 }
 
 /**
- * Ids Slack has rejected as `user_not_found`, so we stop re-asking on every
- * thread read. Only permanent failures land here — caching a rate limit would
- * permanently stop resolving a real person.
- */
-const unresolvableUserIds = new Set<string>();
-
-/**
  * Helper: Fetch user, group, and channel info for all mentions in messages
  * Returns maps that can be used to replace IDs with names
  */
 async function fetchMentionInfo(
+  slack: SlackRuntime,
   messages: Array<{ text: string }>,
   channelIds: Set<string> = new Set(),
 ): Promise<{
@@ -555,7 +506,10 @@ async function fetchMentionInfo(
   groupInfoMap: Map<string, string>;
   channelInfoMap: Map<string, string>;
 }> {
-  const client = getSlackClient();
+  const { client } = slack;
+  // Ids Slack has rejected as `user_not_found`, so we stop re-asking on every thread read. Only
+  // permanent failures land here — caching a rate limit would permanently stop resolving a real person.
+  const { unresolvableUserIds } = slack.caches;
 
   // Collect all unique user and group IDs
   const userIds = new Set<string>();
@@ -584,7 +538,7 @@ async function fetchMentionInfo(
       Array.from(userIds).map(async (userId) => {
         if (unresolvableUserIds.has(userId)) return;
         try {
-          const info = await getUserInfo(userId);
+          const info = await getUserInfo(slack, userId);
           userInfoMap.set(userId, info);
         } catch (error) {
           const code = slackErrorCode(error);
@@ -711,11 +665,12 @@ function decodeSlackEntities(text: string): string {
  * which resolves authors and packages everything into a `SlackThread`.
  */
 async function fetchThreadHistory(
+  slack: SlackRuntime,
   channel: string,
   threadTs: string,
   oldest?: string,
 ): Promise<RawSlackMessage[]> {
-  const client = getSlackClient();
+  const { client } = slack;
 
   // `conversations.replies` returns oldest-first and pages, so ignoring
   // `next_cursor` would drop the NEWEST replies — including, on a long enough
@@ -745,7 +700,7 @@ async function fetchThreadHistory(
     }
   } while (cursor);
 
-  return resolveRawMessages(raw);
+  return resolveRawMessages(slack, raw);
 }
 
 /** Max `conversations.replies` pages per thread fetch (1000 messages each). */
@@ -1026,7 +981,10 @@ function collectUnrenderedText(
  * (resolveAuthorsAndMap / fetchSlackThread). Order is preserved, so the caller
  * controls chronology (history is newest-first and must be reversed first).
  */
-async function resolveRawMessages(rawMessages: SlackHistoryMessage[]): Promise<RawSlackMessage[]> {
+async function resolveRawMessages(
+  slack: SlackRuntime,
+  rawMessages: SlackHistoryMessage[],
+): Promise<RawSlackMessage[]> {
   if (rawMessages.length === 0) {
     return [];
   }
@@ -1477,7 +1435,7 @@ async function resolveRawMessages(rawMessages: SlackHistoryMessage[]): Promise<R
       text: [ownText, ...attachments.map((a) => a.text)].filter(Boolean).join('\n'),
     };
   });
-  const { userInfoMap, groupInfoMap, channelInfoMap } = await fetchMentionInfo(messages);
+  const { userInfoMap, groupInfoMap, channelInfoMap } = await fetchMentionInfo(slack, messages);
 
   // Extract files from a message (including from attachments/forwarded messages)
   const extractFiles = (msg: SlackHistoryMessage): SlackFile[] | undefined => {
@@ -1588,7 +1546,7 @@ async function resolveRawMessages(rawMessages: SlackHistoryMessage[]): Promise<R
     Array.from(attachmentAuthorIds).map(
       async (uid): Promise<readonly [string, SlackAuthor | null]> => {
         try {
-          const info = await getUserInfo(uid);
+          const info = await getUserInfo(slack, uid);
           return [
             uid,
             {
@@ -1679,12 +1637,15 @@ async function resolveRawMessages(rawMessages: SlackHistoryMessage[]): Promise<R
  * which messages to pass in (fetchSlackThread filters bot chatter; explore
  * reads pass everything).
  */
-async function resolveAuthorsAndMap(messages: RawSlackMessage[]): Promise<SlackThreadMessage[]> {
+async function resolveAuthorsAndMap(
+  slack: SlackRuntime,
+  messages: RawSlackMessage[],
+): Promise<SlackThreadMessage[]> {
   const authorIds = new Set(messages.flatMap((m) => (m.user ? [m.user] : [])));
   const userInfoEntries = await Promise.all(
     Array.from(authorIds).map(async (uid): Promise<readonly [string, SlackAuthor]> => {
       try {
-        const info = await getUserInfo(uid);
+        const info = await getUserInfo(slack, uid);
         return [
           uid,
           {
@@ -1764,10 +1725,11 @@ export class DmPostError extends Error {
  * un-gated path — a task may legitimately live in a private channel.)
  */
 async function assertAccessibleChannel(
+  slack: SlackRuntime,
   channelId: string,
   allowedIds: ReadonlySet<string> = new Set(),
 ): Promise<{ id: string; name: string }> {
-  const client = getSlackClient();
+  const { client } = slack;
   const info = await client.conversations.info({ channel: channelId });
   const ch = info.channel as
     | { id?: string; name?: string; is_private?: boolean; is_im?: boolean; is_mpim?: boolean }
@@ -1790,9 +1752,9 @@ async function assertAccessibleChannel(
  * (the `D…`/`U…`/`W…` prefix pre-check in the tool handles obvious 1:1 DMs without
  * a round-trip; this catches the group-DM case it can't see).
  */
-export async function assertPostableChannel(channelId: string): Promise<void> {
-  if (dryRun) return;
-  const client = getSlackClient();
+export async function assertPostableChannel(slack: SlackRuntime, channelId: string): Promise<void> {
+  if (slack.dryRun) return;
+  const { client } = slack;
   const info = await client.conversations.info({ channel: channelId });
   const ch = info.channel as { is_im?: boolean; is_mpim?: boolean } | undefined;
   if (!ch) throw new Error('channel_not_found');
@@ -1807,19 +1769,21 @@ export async function assertPostableChannel(channelId: string): Promise<void> {
  * first). Bot messages are NOT filtered — exploration shows everything.
  */
 export async function fetchChannelHistory(
+  slack: SlackRuntime,
   channelId: string,
   limit = 30,
   allowedIds?: ReadonlySet<string>,
 ): Promise<SlackChannelMessages> {
-  const client = getSlackClient();
+  const { client } = slack;
   // Gate BEFORE fetching, so disallowed history is never read into memory.
-  const channelInfo = await assertAccessibleChannel(channelId, allowedIds);
+  const channelInfo = await assertAccessibleChannel(slack, channelId, allowedIds);
   const result = await client.conversations.history({ channel: channelId, limit });
   // conversations.history returns newest-first; reverse to chronological.
   const raw = await resolveRawMessages(
+    slack,
     (result.messages ?? []).slice().reverse() as SlackHistoryMessage[],
   );
-  return { channel: channelInfo, messages: await resolveAuthorsAndMap(raw) };
+  return { channel: channelInfo, messages: await resolveAuthorsAndMap(slack, raw) };
 }
 
 /**
@@ -1829,21 +1793,25 @@ export async function fetchChannelHistory(
  * bot messages.
  */
 export async function fetchExploreThread(
+  slack: SlackRuntime,
   channelId: string,
   threadTs: string,
   allowedIds?: ReadonlySet<string>,
 ): Promise<SlackChannelMessages> {
-  const client = getSlackClient();
-  const channelInfo = await assertAccessibleChannel(channelId, allowedIds);
+  const { client } = slack;
+  const channelInfo = await assertAccessibleChannel(slack, channelId, allowedIds);
   const result = await client.conversations.replies({ channel: channelId, ts: threadTs });
-  const raw = await resolveRawMessages((result.messages ?? []) as SlackHistoryMessage[]);
-  return { channel: channelInfo, messages: await resolveAuthorsAndMap(raw) };
+  const raw = await resolveRawMessages(slack, (result.messages ?? []) as SlackHistoryMessage[]);
+  return { channel: channelInfo, messages: await resolveAuthorsAndMap(slack, raw) };
 }
 
 /**
  * Get user info
  */
-export async function getUserInfo(userId: string): Promise<{
+export async function getUserInfo(
+  slack: SlackRuntime,
+  userId: string,
+): Promise<{
   name: string;
   realName: string;
   email?: string;
@@ -1854,7 +1822,7 @@ export async function getUserInfo(userId: string): Promise<{
   isBot?: boolean;
   isAppUser?: boolean;
 }> {
-  const client = getSlackClient();
+  const { client } = slack;
 
   const result = await client.users.info({ user: userId });
   const user = result.user as
@@ -1908,26 +1876,32 @@ export async function getUserInfo(userId: string): Promise<{
  * Fails open when homeTeamId is unknown (returns false) so the bot remains
  * usable rather than filtering everyone — see startup warning in initSlackClient.
  */
-export function isExternalUser(user: {
-  teamId?: string;
-  isRestricted?: boolean;
-  isUltraRestricted?: boolean;
-}): boolean {
-  const home = getHomeTeamId();
+export function isExternalUser(
+  user: {
+    teamId?: string;
+    isRestricted?: boolean;
+    isUltraRestricted?: boolean;
+  },
+  homeTeamId: string | null,
+): boolean {
+  const home = homeTeamId;
   if (!home) return false;
   if (user.isRestricted || user.isUltraRestricted) return true;
   if (user.teamId && user.teamId !== home) return true;
   return false;
 }
 
-export function isInternalMemoryUser(user: {
-  teamId?: string;
-  isRestricted?: boolean;
-  isUltraRestricted?: boolean;
-  isBot?: boolean;
-  isAppUser?: boolean;
-}): boolean {
-  const home = getHomeTeamId();
+export function isInternalMemoryUser(
+  user: {
+    teamId?: string;
+    isRestricted?: boolean;
+    isUltraRestricted?: boolean;
+    isBot?: boolean;
+    isAppUser?: boolean;
+  },
+  homeTeamId: string | null,
+): boolean {
+  const home = homeTeamId;
   return (
     !!home &&
     user.teamId === home &&
@@ -1944,11 +1918,6 @@ export function isInternalMemoryUser(user: {
 // the transition promptly. 1 min is well under Slack's tier-3 rate limit
 // (50+/min) even for >50 simultaneously active threads.
 
-interface ChannelSharedCacheEntry {
-  isShared: boolean;
-  fetchedAt: number;
-}
-const channelSharedCache = new Map<string, ChannelSharedCacheEntry>();
 const CHANNEL_SHARED_TTL_MS = 60_000;
 
 /**
@@ -1956,17 +1925,16 @@ const CHANNEL_SHARED_TTL_MS = 60_000;
  * workspaces (Slack Connect). DMs are never shared. Result is cached for
  * 1 minute. On API failure, returns false (fail-open).
  */
-export async function isChannelShared(channelId: string): Promise<boolean> {
+export async function isChannelShared(slack: SlackRuntime, channelId: string): Promise<boolean> {
   if (channelId.startsWith('D')) return false;
 
-  const cached = channelSharedCache.get(channelId);
+  const cached = slack.caches.channelShared.get(channelId);
   if (cached && Date.now() - cached.fetchedAt < CHANNEL_SHARED_TTL_MS) {
     return cached.isShared;
   }
 
   try {
-    const client = getSlackClient();
-    const result = await client.conversations.info({ channel: channelId });
+    const result = await slack.client.conversations.info({ channel: channelId });
     const channel = result.channel as
       | {
           is_ext_shared?: boolean;
@@ -1978,7 +1946,7 @@ export async function isChannelShared(channelId: string): Promise<boolean> {
       !!channel?.is_ext_shared ||
       !!channel?.is_pending_ext_shared ||
       (channel?.connected_team_ids?.length ?? 0) > 1;
-    channelSharedCache.set(channelId, { isShared, fetchedAt: Date.now() });
+    slack.caches.channelShared.set(channelId, { isShared, fetchedAt: Date.now() });
     return isShared;
   } catch (error) {
     logger.warn('Slack', `Failed to fetch shared-channel status for ${channelId}`, error);
@@ -1991,20 +1959,20 @@ export async function isChannelShared(channelId: string): Promise<boolean> {
  * Used for shared-channel and forwarding warnings.
  */
 export async function postEphemeral(
+  slack: SlackRuntime,
   channel: string,
   user: string,
   text: string,
   threadTs?: string,
 ): Promise<void> {
-  if (dryRun) {
+  if (slack.dryRun) {
     logger.system(`[DRY RUN] postEphemeral ${channel} → ${user} — ${text.slice(0, 120)}`);
     return;
   }
   try {
     const renderedText = restoreMentions(text);
     assertSlackMarkdownLength(renderedText);
-    const client = getSlackClient();
-    await client.chat.postEphemeral({
+    await slack.client.chat.postEphemeral({
       channel,
       user,
       text: renderedText,
@@ -2020,9 +1988,10 @@ export async function postEphemeral(
  * Get channel info
  */
 export async function getChannelInfo(
+  slack: SlackRuntime,
   channelId: string,
 ): Promise<{ id: string; name: string; isPrivate: boolean; isIm: boolean; imUserId?: string }> {
-  const client = getSlackClient();
+  const { client } = slack;
 
   try {
     const result = await client.conversations.info({ channel: channelId });
@@ -2035,7 +2004,7 @@ export async function getChannelInfo(
 
     // For DMs, resolve the other user's name instead of showing a raw ID
     if (isIm && channel?.user) {
-      const userInfo = await getUserInfo(channel.user);
+      const userInfo = await getUserInfo(slack, channel.user);
       return {
         id: channelId,
         name: `DM with ${userInfo.realName}`,
@@ -2064,15 +2033,21 @@ export async function getChannelInfo(
  * where an unresolvable channel must be treated as private, never public —
  * distinguish a genuine public channel from an unreachable one. A DM is private.
  */
-export async function fetchChannelIsPrivate(channelId: string): Promise<boolean> {
-  const client = getSlackClient();
+export async function fetchChannelIsPrivate(
+  slack: SlackRuntime,
+  channelId: string,
+): Promise<boolean> {
+  const { client } = slack;
   const result = await client.conversations.info({ channel: channelId });
   const channel = result.channel as { is_im?: boolean; is_private?: boolean } | undefined;
   return channel?.is_im === true || channel?.is_private === true;
 }
 
-async function fetchConversationMemberIds(channelId: string): Promise<string[]> {
-  const client = getSlackClient();
+async function fetchConversationMemberIds(
+  slack: SlackRuntime,
+  channelId: string,
+): Promise<string[]> {
+  const { client } = slack;
   const members: string[] = [];
   let cursor: string | undefined;
   do {
@@ -2083,7 +2058,7 @@ async function fetchConversationMemberIds(channelId: string): Promise<string[]> 
   return members;
 }
 
-interface MemoryMemberTrust {
+export interface MemoryMemberTrust {
   teamId: string;
   isRestricted: false;
   isUltraRestricted: false;
@@ -2091,44 +2066,32 @@ interface MemoryMemberTrust {
 
 const MEMORY_MEMBER_TRUST_TTL_MS = 60_000;
 const MEMORY_MEMBER_LOOKUP_CONCURRENCY = 8;
-const memoryMemberTrustCache = new Map<
-  string,
-  {
-    value: MemoryMemberTrust | null;
-    expiresAt: number;
-  }
->();
-const memoryMemberTrustGeneration = new Map<string, number>();
-const memoryMemberTrustInFlight = new Map<
-  string,
-  {
-    generation: number;
-    promise: Promise<MemoryMemberTrust | null>;
-  }
->();
-const memoryMemberLookupWaiters: Array<() => void> = [];
-let activeMemoryMemberLookups = 0;
 
-export function invalidateMemoryMemberTrust(userId: string): void {
-  memoryMemberTrustCache.delete(userId);
-  memoryMemberTrustGeneration.set(userId, (memoryMemberTrustGeneration.get(userId) ?? 0) + 1);
+export function invalidateMemoryMemberTrust(slack: SlackRuntime, userId: string): void {
+  const trust = slack.caches.memoryMemberTrust;
+  trust.entries.delete(userId);
+  trust.generation.set(userId, (trust.generation.get(userId) ?? 0) + 1);
 }
 
-async function fetchMemoryMemberTrust(userId: string): Promise<MemoryMemberTrust | null> {
-  const cached = memoryMemberTrustCache.get(userId);
+async function fetchMemoryMemberTrust(
+  slack: SlackRuntime,
+  userId: string,
+): Promise<MemoryMemberTrust | null> {
+  const trust = slack.caches.memoryMemberTrust;
+  const cached = trust.entries.get(userId);
   if (cached && cached.expiresAt > Date.now()) return cached.value;
 
-  const generation = memoryMemberTrustGeneration.get(userId) ?? 0;
-  const pending = memoryMemberTrustInFlight.get(userId);
+  const generation = trust.generation.get(userId) ?? 0;
+  const pending = trust.inFlight.get(userId);
   if (pending?.generation === generation) return pending.promise;
 
   const lookup = (async () => {
-    if (activeMemoryMemberLookups >= MEMORY_MEMBER_LOOKUP_CONCURRENCY) {
-      await new Promise<void>((resolve) => memoryMemberLookupWaiters.push(resolve));
+    if (trust.activeLookups >= MEMORY_MEMBER_LOOKUP_CONCURRENCY) {
+      await new Promise<void>((resolve) => trust.waiters.push(resolve));
     }
-    activeMemoryMemberLookups += 1;
+    trust.activeLookups += 1;
     try {
-      const result = await getSlackClient().users.info({ user: userId });
+      const result = await slack.client.users.info({ user: userId });
       const user = result.user as
         | {
             team_id?: string;
@@ -2149,29 +2112,27 @@ async function fetchMemoryMemberTrust(userId: string): Promise<MemoryMemberTrust
               isUltraRestricted: false as const,
             }
           : null;
-      if ((memoryMemberTrustGeneration.get(userId) ?? 0) !== generation) return null;
-      memoryMemberTrustCache.set(userId, {
+      if ((trust.generation.get(userId) ?? 0) !== generation) return null;
+      trust.entries.set(userId, {
         value,
         expiresAt: Date.now() + MEMORY_MEMBER_TRUST_TTL_MS,
       });
       return value;
     } finally {
-      activeMemoryMemberLookups -= 1;
-      memoryMemberLookupWaiters.shift()?.();
+      trust.activeLookups -= 1;
+      trust.waiters.shift()?.();
     }
   })();
   const inFlight = { generation, promise: lookup };
-  memoryMemberTrustInFlight.set(userId, inFlight);
+  trust.inFlight.set(userId, inFlight);
   try {
     return await lookup;
   } finally {
-    if (memoryMemberTrustInFlight.get(userId) === inFlight)
-      memoryMemberTrustInFlight.delete(userId);
+    if (trust.inFlight.get(userId) === inFlight) trust.inFlight.delete(userId);
   }
 }
 
-function isTrustedMemoryChannelMember(user: MemoryMemberTrust): boolean {
-  const home = getHomeTeamId();
+function isTrustedMemoryChannelMember(user: MemoryMemberTrust, home: string | null): boolean {
   return (
     !!home &&
     user.teamId === home &&
@@ -2181,12 +2142,14 @@ function isTrustedMemoryChannelMember(user: MemoryMemberTrust): boolean {
 }
 
 export async function classifySlackMemoryScope(
+  slack: SlackRuntime,
   channelId: string,
 ): Promise<SlackMemoryClassification> {
+  const homeTeamId = slack.identity.teamId;
   try {
-    if (!isMemoryReady() || !getHomeTeamId()) return { kind: 'none' };
+    if (!isMemoryReady() || !homeTeamId) return { kind: 'none' };
 
-    const result = await getSlackClient().conversations.info({ channel: channelId });
+    const result = await slack.client.conversations.info({ channel: channelId });
     const channel = result.channel as
       | {
           id?: string;
@@ -2204,8 +2167,8 @@ export async function classifySlackMemoryScope(
 
     if (channel.is_im === true) {
       if (!channel.user) return { kind: 'none' };
-      const user = await getUserInfo(channel.user);
-      return isInternalMemoryUser(user)
+      const user = await getUserInfo(slack, channel.user);
+      return isInternalMemoryUser(user, homeTeamId)
         ? { kind: 'user', user_id: channel.user }
         : { kind: 'none' };
     }
@@ -2230,10 +2193,10 @@ export async function classifySlackMemoryScope(
       return { kind: 'none' };
     }
 
-    const memberIds = await fetchConversationMemberIds(channelId);
+    const memberIds = await fetchConversationMemberIds(slack, channelId);
     if (memberIds.length === 0) return { kind: 'none' };
-    const members = await Promise.all(memberIds.map((id) => fetchMemoryMemberTrust(id)));
-    if (members.some((member) => !member || !isTrustedMemoryChannelMember(member))) {
+    const members = await Promise.all(memberIds.map((id) => fetchMemoryMemberTrust(slack, id)));
+    if (members.some((member) => !member || !isTrustedMemoryChannelMember(member, homeTeamId))) {
       return { kind: 'none' };
     }
 
@@ -2253,11 +2216,6 @@ export async function classifySlackMemoryScope(
 // FILE (files.info → url_private_download → bot Bearer GET → HTML); there is no
 // markdown read API for bots. Only `files:read` is required.
 
-interface CanvasTabsCacheEntry {
-  tabs: CanvasTab[];
-  fetchedAt: number;
-}
-const canvasTabsCache = new Map<string, CanvasTabsCacheEntry>();
 const CANVAS_TABS_TTL_MS = 60_000;
 
 /** A canvas tab pinned in a channel header. `title` is best-effort; the
@@ -2287,17 +2245,19 @@ export interface SlackFileInfo {
  * list, so conflating the two would let one transient API error look like "every
  * canvas was removed" and discard standing channel context.
  */
-export async function getChannelCanvasTabs(channelId: string): Promise<CanvasTab[] | null> {
+export async function getChannelCanvasTabs(
+  slack: SlackRuntime,
+  channelId: string,
+): Promise<CanvasTab[] | null> {
   if (channelId.startsWith('D')) return [];
 
-  const cached = canvasTabsCache.get(channelId);
+  const cached = slack.caches.canvasTabs.get(channelId);
   if (cached && Date.now() - cached.fetchedAt < CANVAS_TABS_TTL_MS) {
     return cached.tabs;
   }
 
   try {
-    const client = getSlackClient();
-    const result = await client.conversations.info({ channel: channelId });
+    const result = await slack.client.conversations.info({ channel: channelId });
     // `properties` (canvas tabs) isn't in the WebClient types — cast to read it.
     const channel = result.channel as
       | {
@@ -2312,7 +2272,7 @@ export async function getChannelCanvasTabs(channelId: string): Promise<CanvasTab
         tabs.push({ file_id: tab.data.file_id, title: tab.label });
       }
     }
-    canvasTabsCache.set(channelId, { tabs, fetchedAt: Date.now() });
+    slack.caches.canvasTabs.set(channelId, { tabs, fetchedAt: Date.now() });
     return tabs;
   } catch (error) {
     logger.warn('Slack', `Failed to fetch canvas tabs for ${channelId}`, error);
@@ -2354,15 +2314,7 @@ export interface PinnedItem {
   fileCreated?: number;
 }
 
-interface ChannelPinsCacheEntry {
-  items: PinnedItem[];
-  fetchedAt: number;
-}
-const channelPinsCache = new Map<string, ChannelPinsCacheEntry>();
 const CHANNEL_PINS_TTL_MS = 60_000;
-
-/** Latched once `pins.list` reports `missing_scope` — see `listChannelPins`. */
-let pinsScopeMissing = false;
 
 /**
  * List the items pinned in a channel. Cached for 1 minute, mirroring
@@ -2374,7 +2326,7 @@ let pinsScopeMissing = false;
  * removed" and blank standing channel context — the same contract
  * `getChannelCanvasTabs` documents above.
  *
- * A `missing_scope` failure latches a process-level flag instead of being retried.
+ * A `missing_scope` failure latches a flag on the app's runtime instead of being retried.
  * The canvas's retry-on-every-call behaviour is the right response to a transient
  * error and the wrong one to a permanent one: in a workspace installed without
  * `pins:read`, retrying would issue one `pins.list` per inbound message, forever.
@@ -2382,17 +2334,20 @@ let pinsScopeMissing = false;
  * and restarting anyway — there is nothing this process could observe that would
  * make the next call succeed.
  */
-export async function listChannelPins(channelId: string): Promise<PinnedItem[] | null> {
+export async function listChannelPins(
+  slack: SlackRuntime,
+  channelId: string,
+): Promise<PinnedItem[] | null> {
   if (channelId.startsWith('D')) return [];
-  if (pinsScopeMissing) return null;
+  if (slack.caches.pinsScopeMissing) return null;
 
-  const cached = channelPinsCache.get(channelId);
+  const cached = slack.caches.channelPins.get(channelId);
   if (cached && Date.now() - cached.fetchedAt < CHANNEL_PINS_TTL_MS) {
     return cached.items;
   }
 
   try {
-    const result = await getSlackClient().pins.list({ channel: channelId });
+    const result = await slack.client.pins.list({ channel: channelId });
     // The pinned-item shape isn't in the WebClient types — cast to read it.
     const raw = result as {
       items?: Array<{
@@ -2420,6 +2375,7 @@ export async function listChannelPins(channelId: string): Promise<PinnedItem[] |
     // outside content from an app's own, so the caller fails closed on it.
     const messageItems = (raw.items ?? []).filter((i) => i.type === 'message' && i.message?.ts);
     const resolved = await resolveRawMessages(
+      slack,
       messageItems.map((i) => i.message as SlackHistoryMessage),
     );
     const byTs = new Map(resolved.map((m) => [m.ts, m]));
@@ -2456,12 +2412,12 @@ export async function listChannelPins(channelId: string): Promise<PinnedItem[] |
         });
       }
     }
-    channelPinsCache.set(channelId, { items, fetchedAt: Date.now() });
+    slack.caches.channelPins.set(channelId, { items, fetchedAt: Date.now() });
     return items;
   } catch (error) {
     const code = slackErrorCode(error);
     if (code === 'missing_scope' || String(error).includes('missing_scope')) {
-      pinsScopeMissing = true;
+      slack.caches.pinsScopeMissing = true;
       logger.warn(
         'Slack',
         'pins:read not granted — pinned-message context is dormant until the app is reinstalled with the scope',
@@ -2473,21 +2429,13 @@ export async function listChannelPins(channelId: string): Promise<PinnedItem[] |
   }
 }
 
-/**
- * Clear the latched missing-scope flag (and the pins cache) between tests. The
- * flag is process-scoped by design, so a test that trips it would otherwise
- * poison every case that runs after it.
- */
-export function __resetPinsScopeFlagForTests(): void {
-  pinsScopeMissing = false;
-  channelPinsCache.clear();
-}
-
 /** Fetch metadata for a Slack file via `files.info`. Returns null on failure. */
-export async function getSlackFileInfo(fileId: string): Promise<SlackFileInfo | null> {
+export async function getSlackFileInfo(
+  slack: SlackRuntime,
+  fileId: string,
+): Promise<SlackFileInfo | null> {
   try {
-    const client = getSlackClient();
-    const result = await client.files.info({ file: fileId });
+    const result = await slack.client.files.info({ file: fileId });
     const f = result.file as
       | {
           url_private?: string;
@@ -2523,8 +2471,8 @@ export async function getSlackFileInfo(fileId: string): Promise<SlackFileInfo | 
  * is legitimately HTML (that guard in `downloadSlackFile` exists to catch Slack
  * auth/login pages, which is a different case).
  */
-export async function fetchSlackFileBody(fileUrl: string): Promise<string> {
-  const client = getSlackClient();
+export async function fetchSlackFileBody(slack: SlackRuntime, fileUrl: string): Promise<string> {
+  const { client } = slack;
   const token = (client as unknown as { token: string }).token;
 
   const response = await fetch(fileUrl, {
@@ -2548,10 +2496,10 @@ export async function fetchSlackFileBody(fileUrl: string): Promise<string> {
  * catches the deleted/archived cases — the strongest signal available without
  * actually posting.
  */
-export async function isChannelReachable(channelId: string): Promise<boolean> {
+export async function isChannelReachable(slack: SlackRuntime, channelId: string): Promise<boolean> {
   // An unanswered probe counts as unreachable here, so fireTrigger pauses the
   // trigger rather than error-looping every tick.
-  return (await channelReachability(channelId)) === 'reachable';
+  return (await channelReachability(slack, channelId)) === 'reachable';
 }
 
 /**
@@ -2559,12 +2507,12 @@ export async function isChannelReachable(channelId: string): Promise<boolean> {
  * `unknown` when Slack could not be asked or answered with any other error.
  */
 export async function channelReachability(
+  slack: SlackRuntime,
   channelId: string,
 ): Promise<'reachable' | 'gone' | 'unknown'> {
   let result: Awaited<ReturnType<WebClient['conversations']['info']>>;
   try {
-    // getSlackClient() throws when the client isn't initialized, which is also `unknown`.
-    result = await getSlackClient().conversations.info({ channel: channelId });
+    result = await slack.client.conversations.info({ channel: channelId });
   } catch (error) {
     return slackErrorCode(error) === 'channel_not_found' ? 'gone' : 'unknown';
   }
@@ -2577,6 +2525,7 @@ export async function channelReachability(
  * This is a simplified implementation - in production you'd use Slack's interactive features
  */
 export async function askUserInThread(
+  slack: SlackRuntime,
   channel: string,
   threadTs: string,
   question: string,
@@ -2589,23 +2538,23 @@ export async function askUserInThread(
     message += options.map((opt, i) => `${i + 1}. ${opt}`).join('\n');
   }
 
-  await postSlackMessage({ channel, threadTs, text: message });
+  await postSlackMessage(slack, { channel, threadTs, text: message });
 }
 
 /**
  * Extract bot mention from message text
  */
-export function extractMentionText(text: string, botUserId: string): string {
+export function extractMentionText(slack: SlackRuntime, text: string): string {
   // Remove the bot mention from the text
-  const mentionPattern = new RegExp(`<@${botUserId}>\\s*`, 'g');
+  const mentionPattern = new RegExp(`<@${slack.identity.botUserId}>\\s*`, 'g');
   return text.replace(mentionPattern, '').trim();
 }
 
 /**
  * Check if a message mentions the bot
  */
-export function isBotMention(text: string, botUserId: string): boolean {
-  return text.includes(`<@${botUserId}>`);
+export function isBotMention(slack: SlackRuntime, text: string): boolean {
+  return text.includes(`<@${slack.identity.botUserId}>`);
 }
 
 /**
@@ -2620,9 +2569,10 @@ export function isBotMention(text: string, botUserId: string): boolean {
  * living in `blocks` or `attachments` did not survive at all.
  */
 export async function extractMessageContent(
+  slack: SlackRuntime,
   message: unknown,
 ): Promise<{ text: string; attachments?: SlackAttachment[]; files?: SlackFile[] }> {
-  const [resolved] = await resolveRawMessages([message as SlackHistoryMessage]);
+  const [resolved] = await resolveRawMessages(slack, [message as SlackHistoryMessage]);
   if (!resolved) return { text: '' };
   const authorless = (resolved.attachments ?? []).map((a) => ({ text: a.text }));
   return {
@@ -2635,9 +2585,14 @@ export async function extractMessageContent(
 /**
  * Clean a single Slack message text by replacing mentions with <@ID:Name> format
  */
-export async function cleanSlackText(text: string, channelId?: string): Promise<string> {
+export async function cleanSlackText(
+  slack: SlackRuntime,
+  text: string,
+  channelId?: string,
+): Promise<string> {
   const channelIds = channelId ? new Set<string>([channelId]) : new Set<string>();
   const { userInfoMap, groupInfoMap, channelInfoMap } = await fetchMentionInfo(
+    slack,
     [{ text }],
     channelIds,
   );
@@ -2648,8 +2603,12 @@ export async function cleanSlackText(text: string, channelId?: string): Promise<
  * Download a Slack file to a local path
  * Requires files:read scope in the bot token
  */
-export async function downloadSlackFile(fileUrl: string, destPath: string): Promise<void> {
-  const client = getSlackClient();
+export async function downloadSlackFile(
+  slack: SlackRuntime,
+  fileUrl: string,
+  destPath: string,
+): Promise<void> {
+  const { client } = slack;
   const token = (client as unknown as { token: string }).token;
 
   logger.slack(`Downloading file from: ${fileUrl}`);
@@ -2701,19 +2660,21 @@ export async function downloadSlackFile(fileUrl: string, destPath: string): Prom
  * Returns a fully-resolved SlackThread ready for consumption by triage and Task.
  */
 export async function fetchSlackThread(
+  slack: SlackRuntime,
   channelId: string,
   threadTs: string,
   currentMessageTs: string,
 ): Promise<SlackThread> {
   const [channelInfo, rawMessages, shared] = await Promise.all([
-    getChannelInfo(channelId),
-    fetchThreadHistory(channelId, threadTs),
-    isChannelShared(channelId),
+    getChannelInfo(slack, channelId),
+    fetchThreadHistory(slack, channelId, threadTs),
+    isChannelShared(slack, channelId),
   ]);
 
   // Detect whether OUR bot authored the thread root, computed BEFORE filtering.
   // This is the signal the router uses to seed a task when a human replies to a
   // thread Archie itself started (see handleSlackEvent).
+  const { botUserId, botId, teamId: homeTeamId } = slack.identity;
   const root = rawMessages[0];
   const rootAuthorWasBot =
     !!root && ((!!root.user && root.user === botUserId) || (!!root.botId && root.botId === botId));
@@ -2739,7 +2700,7 @@ export async function fetchSlackThread(
     return false;
   });
 
-  const messages = await resolveAuthorsAndMap(visibleMessages);
+  const messages = await resolveAuthorsAndMap(slack, visibleMessages);
 
   return {
     threadId: threadTs,
@@ -2794,20 +2755,19 @@ export interface SlackUserInfo {
   isUltraRestricted?: boolean; // Single-channel guest
 }
 
-let userCache: SlackUserInfo[] = [];
-let userCacheTimestamp = 0;
 const USER_CACHE_TTL = 10 * 60 * 1000; // 10 minutes
 
 /**
  * List all workspace users (cached, refreshed every 10 minutes).
  * Filters out bots and deactivated accounts.
  */
-export async function listWorkspaceUsers(): Promise<SlackUserInfo[]> {
-  if (userCache.length > 0 && Date.now() - userCacheTimestamp < USER_CACHE_TTL) {
-    return userCache;
+export async function listWorkspaceUsers(slack: SlackRuntime): Promise<SlackUserInfo[]> {
+  const cache = slack.caches.users;
+  if (cache.list.length > 0 && Date.now() - cache.fetchedAt < USER_CACHE_TTL) {
+    return cache.list;
   }
 
-  const client = getSlackClient();
+  const { client } = slack;
   const users: SlackUserInfo[] = [];
   let cursor: string | undefined;
 
@@ -2833,8 +2793,8 @@ export async function listWorkspaceUsers(): Promise<SlackUserInfo[]> {
     cursor = result.response_metadata?.next_cursor || undefined;
   } while (cursor);
 
-  userCache = users;
-  userCacheTimestamp = Date.now();
+  cache.list = users;
+  cache.fetchedAt = Date.now();
   logger.slack(`Cached ${users.length} workspace users`);
   return users;
 }
@@ -2844,8 +2804,8 @@ export async function listWorkspaceUsers(): Promise<SlackUserInfo[]> {
  * - If query looks like a Slack user ID (starts with U), returns exact match
  * - Otherwise, case-insensitive substring match against name, realName, displayName
  */
-export async function findSlackUsers(query: string): Promise<SlackUserInfo[]> {
-  const users = await listWorkspaceUsers();
+export async function findSlackUsers(slack: SlackRuntime, query: string): Promise<SlackUserInfo[]> {
+  const users = await listWorkspaceUsers(slack);
 
   // Exact ID match
   if (/^U[A-Z0-9]+$/.test(query)) {
@@ -2910,18 +2870,19 @@ function sanitizeJobTitle(title: string): string {
  * empty and nobody gets a title. Same on any Slack failure — a missing title is
  * a cosmetic loss, and this feeds prompt context that must never block a spawn.
  */
-async function loadTrustedJobTitles(): Promise<Map<string, string>> {
+async function loadTrustedJobTitles(slack: SlackRuntime): Promise<Map<string, string>> {
   const titles = new Map<string, string>();
-  if (getHomeTeamId() === null) return titles;
+  const homeTeamId = slack.identity.teamId;
+  if (homeTeamId === null) return titles;
   let users: SlackUserInfo[];
   try {
-    users = await listWorkspaceUsers();
+    users = await listWorkspaceUsers(slack);
   } catch (error) {
     logger.warn('Slack', 'Failed to load job titles — omitting them', error);
     return titles;
   }
   for (const user of users) {
-    if (isExternalUser(user) || !user.title) continue;
+    if (isExternalUser(user, homeTeamId) || !user.title) continue;
     titles.set(user.id, sanitizeJobTitle(user.title));
   }
   return titles;
@@ -2937,22 +2898,26 @@ async function loadTrustedJobTitles(): Promise<Map<string, string>> {
  * from user records would undo that.
  *
  * The only thing looked up is the job title, and only for people we will vouch
- * for (see `loadTrustedJobTitles`). Bots are skipped: `B…` ids and Archie's own
- * user id, so a workflow like "Report a bug" never reads as a colleague.
+ * for (see `loadTrustedJobTitles`). Bots are skipped: `B…` ids and every Archie
+ * app's user id, so a workflow like "Report a bug" never reads as a colleague.
  * Order is first-seen.
  */
-export async function resolvePeopleFromTranscript(transcript: string): Promise<TaskPerson[]> {
+export async function resolvePeopleFromTranscript(
+  slack: SlackRuntime,
+  transcript: string,
+): Promise<TaskPerson[]> {
   const seen = new Map<string, string>();
   const re = /(?:@<|<@)([A-Z0-9]+):[^>]+>/g;
   let match: RegExpExecArray | null;
   while ((match = re.exec(transcript)) !== null) {
     const [marker, id] = match;
-    if (id.startsWith('B') || id === getBotUserId()) continue;
+    if (id.startsWith('B') || id === slack.identity.botUserId || isArchieIdentity({ user: id }))
+      continue;
     if (!seen.has(id)) seen.set(id, marker);
   }
   if (seen.size === 0) return [];
 
-  const titles = await loadTrustedJobTitles();
+  const titles = await loadTrustedJobTitles(slack);
   return Array.from(seen, ([id, marker]) => ({ id, marker, title: titles.get(id) ?? '' }));
 }
 
@@ -2970,19 +2935,17 @@ export interface SlackChannelInfo {
   isArchived: boolean;
 }
 
-let channelCache: SlackChannelInfo[] = [];
-let channelCacheTimestamp = 0;
-
 /**
  * List all workspace channels the bot can see (cached, refreshed every 10 minutes).
  * Filters out archived channels.
  */
-export async function listWorkspaceChannels(): Promise<SlackChannelInfo[]> {
-  if (channelCache.length > 0 && Date.now() - channelCacheTimestamp < USER_CACHE_TTL) {
-    return channelCache;
+export async function listWorkspaceChannels(slack: SlackRuntime): Promise<SlackChannelInfo[]> {
+  const cache = slack.caches.channels;
+  if (cache.list.length > 0 && Date.now() - cache.fetchedAt < USER_CACHE_TTL) {
+    return cache.list;
   }
 
-  const client = getSlackClient();
+  const { client } = slack;
   const channels: SlackChannelInfo[] = [];
   let cursor: string | undefined;
 
@@ -3008,8 +2971,8 @@ export async function listWorkspaceChannels(): Promise<SlackChannelInfo[]> {
     cursor = result.response_metadata?.next_cursor || undefined;
   } while (cursor);
 
-  channelCache = channels;
-  channelCacheTimestamp = Date.now();
+  cache.list = channels;
+  cache.fetchedAt = Date.now();
   logger.slack(`Cached ${channels.length} workspace channels`);
   return channels;
 }
@@ -3026,8 +2989,8 @@ export async function listWorkspaceChannels(): Promise<SlackChannelInfo[]> {
  * from task metadata, so a public-channel or DM requester never learns that
  * other private channels exist.
  */
-export async function listBotChannels(): Promise<SlackChannelInfo[]> {
-  const client = getSlackClient();
+export async function listBotChannels(slack: SlackRuntime): Promise<SlackChannelInfo[]> {
+  const { client } = slack;
   const channels: SlackChannelInfo[] = [];
   let cursor: string | undefined;
 
@@ -3061,8 +3024,11 @@ export async function listBotChannels(): Promise<SlackChannelInfo[]> {
  * - If query looks like a Slack channel ID (starts with C), returns exact match
  * - Otherwise, case-insensitive substring match against name, topic, purpose
  */
-export async function findSlackChannels(query: string): Promise<SlackChannelInfo[]> {
-  const channels = await listWorkspaceChannels();
+export async function findSlackChannels(
+  slack: SlackRuntime,
+  query: string,
+): Promise<SlackChannelInfo[]> {
+  const channels = await listWorkspaceChannels(slack);
 
   // Exact ID match
   if (/^C[A-Z0-9]+$/.test(query)) {

@@ -45,6 +45,13 @@ import { logger } from '../../system/logger.js';
 import type { TaskMetadata } from '../../types/task.js';
 import type { AgentDef } from '../../types/agent.js';
 import { expectDefined } from '../../test-support/assertions.js';
+import { registerSlackRuntime } from '../../connectors/slack/runtime.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master');
+const ENG = fakeSlackRuntime('eng');
+registerSlackRuntime(MASTER);
+registerSlackRuntime(ENG);
 
 const TaskCtor = Task as unknown as new (
   taskId: string,
@@ -94,7 +101,9 @@ function linkedChannel(threadTs: string) {
 }
 
 function lastPostArgs(): { channel: string; text: string; threadTs?: string } {
-  return expectDefined(postMock.mock.calls[postMock.mock.calls.length - 1])[0];
+  const [slack, args] = expectDefined(postMock.mock.calls[postMock.mock.calls.length - 1]);
+  expect(slack).toBe(MASTER);
+  return args;
 }
 
 describe('postToUser opens the task thread in home_channel', () => {
@@ -103,6 +112,15 @@ describe('postToUser opens the task thread in home_channel', () => {
     postMock.mockResolvedValue(TS);
     vi.mocked(logger.warn).mockClear();
     vi.mocked(appendMessageToUser).mockClear();
+  });
+
+  it("posts through its own bot's app, not master's", async () => {
+    await newTask(metadata({ home_channel: HOME, bot: 'eng' })).postToUser('report', 'pm-agent');
+
+    expect(postMock).toHaveBeenCalledExactlyOnceWith(
+      ENG,
+      expect.objectContaining({ channel: HOME.channel_id, text: 'report' }),
+    );
   });
 
   it('posts the agent message top-level and adopts it as the task thread', async () => {
@@ -310,7 +328,7 @@ describe('opening the home thread is single-flight', () => {
 
     expect(postMock).toHaveBeenCalledTimes(2);
     const rootPosts = postMock.mock.calls.filter(
-      (c) => (c[0] as { threadTs?: string }).threadTs === undefined,
+      (c) => (c[1] as { threadTs?: string }).threadTs === undefined,
     );
     // The assertion that matters: exactly one of the two posts rooted a thread.
     expect(rootPosts).toHaveLength(1);
@@ -348,7 +366,7 @@ describe('opening the home thread is single-flight', () => {
 
     expect(results[0].status).toBe('rejected');
     const rootPosts = postMock.mock.calls.filter(
-      (c) => (c[0] as { threadTs?: string }).threadTs === undefined,
+      (c) => (c[1] as { threadTs?: string }).threadTs === undefined,
     );
     // Two of the three legitimately tried to root a thread — the failed opener and the first waiter after it,
     // which found none. What must never happen is a THIRD root, or two roots that both linked.

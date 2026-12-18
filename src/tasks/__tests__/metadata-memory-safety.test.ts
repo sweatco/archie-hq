@@ -26,7 +26,6 @@ vi.mock('../../memory/paths.js', async (importOriginal) => ({
 vi.mock('../../connectors/slack/client.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../connectors/slack/client.js')>()),
   classifySlackMemoryScope: classifyMock,
-  getBotUserId: () => 'U07ARCHIE1',
   isInternalMemoryUser: () => true,
 }));
 vi.mock('../../agents/spawn.js', () => ({ spawnAgent: vi.fn() }));
@@ -43,6 +42,10 @@ vi.mock('../../system/logger.js', () => ({
 
 import { Task } from '../task.js';
 import { getKnowledgeLogPath, getMetadataPath, persistTaskMetadata } from '../persistence.js';
+import { registerSlackRuntime } from '../../connectors/slack/runtime.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
+
+registerSlackRuntime(fakeSlackRuntime('master', { identity: { botUserId: 'U07ARCHIE1' } }));
 
 const TaskCtor = Task as unknown as new (
   taskId: string,

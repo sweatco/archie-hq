@@ -5,6 +5,7 @@ import { serviceRequestAuthor, Task } from '../../tasks/task.js';
 import { generateTitleAndSync } from '../../tasks/title-generator.js';
 import type { SlackAuthor, SlackThread } from '../../types/task.js';
 import { getChannelInfo, postSlackMessage } from '../slack/client.js';
+import type { SlackRuntime } from '../slack/runtime.js';
 import type { Caller } from './caller.js';
 
 /**
@@ -22,18 +23,25 @@ function renderRequestRoot(message: string): string {
   return plain(copy);
 }
 
-/** Posts the request as a new thread (a member's DM, a service's channel) and starts a task in it. */
-export async function startAsk(caller: Caller, message: string): Promise<{ taskId: string }> {
+/**
+ * Posts the request as a new thread (a member's DM, a service's channel) through `slack`, the app
+ * the caller was resolved through, and starts a task of that app's bot in it.
+ */
+export async function startAsk(
+  slack: SlackRuntime,
+  caller: Caller,
+  message: string,
+): Promise<{ taskId: string }> {
   const channelId = caller.kind === 'member' ? caller.dmChannelId : caller.channelId;
-  const channel = await getChannelInfo(channelId);
-  const rootTs = await postSlackMessage({
+  const channel = await getChannelInfo(slack, channelId);
+  const rootTs = await postSlackMessage(slack, {
     channel: channelId,
     text: renderRequestRoot(message),
     footer: caller.kind === 'member' ? 'Asked through MCP' : `Asked through MCP by ${caller.name}`,
   });
   if (!rootTs) throw new Error('Slack returned no timestamp for the request post');
 
-  const task = await Task.create();
+  const task = await Task.create(slack.key);
   const threadChannel = { id: channel.id, name: channel.name };
   let entries: string[];
   let author: SlackAuthor;

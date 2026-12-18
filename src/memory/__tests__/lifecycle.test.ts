@@ -142,6 +142,11 @@ import type { Input } from '../../incoming/types.js';
 import { classifySlackMemoryScope, postSlackMessage } from '../../connectors/slack/client.js';
 import { logger } from '../../system/logger.js';
 import { expectDefined } from '../../test-support/assertions.js';
+import { registerSlackRuntime } from '../../connectors/slack/runtime.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master');
+registerSlackRuntime(MASTER);
 
 // ============================================================================
 // Test data
@@ -265,6 +270,7 @@ describe('handleTaskCompleted() — end-to-end integration', () => {
     handleTaskCompleted(TASK_ID);
     await drain();
 
+    expect(classifySlackMemoryScope).toHaveBeenCalledWith(MASTER, 'C1');
     expect(existsSync(join(memoryDir, 'org.md'))).toBe(false);
     const entityPath = join(memoryDir, 'entities', 'backend.md');
     expect(existsSync(entityPath)).toBe(true);

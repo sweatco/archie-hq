@@ -6,6 +6,7 @@
 
 import type { SlackFile, SlackAttachment, SlackReaction, SlackAuthor } from '../../types/index.js';
 import { isExternalUser, extractMessageContent } from './client.js';
+import type { SlackRuntime } from './runtime.js';
 
 /**
  * The exact text substituted for a redacted message body. Consumers that need to recognise a redacted body (e.g. deciding whether a transcript has usable content) must compare against this constant rather than re-declaring the literal, so the placeholder text stays a single fact.
@@ -34,7 +35,7 @@ export interface SlackMessageParts {
  */
 export function renderMessageBody(
   parts: SlackMessageParts,
-  options: { redacted: boolean; includeReactions?: boolean },
+  options: { redacted: boolean; includeReactions?: boolean; homeTeamId: string | null },
 ): string {
   if (options.redacted) {
     return REDACTION_PLACEHOLDER;
@@ -45,7 +46,7 @@ export function renderMessageBody(
 
   let forwardedBlock = '';
   for (const att of parts.attachments ?? []) {
-    if (att.author && isExternalUser(att.author)) {
+    if (att.author && isExternalUser(att.author, options.homeTeamId)) {
       // Render the externally-authored attachment under a provenance label.
       // Only the first one gets the label block; subsequent ones (rare)
       // fold inline so the agent still sees them.
@@ -87,8 +88,11 @@ export function renderMessageBody(
  *
  * Routing every path through this predicate is what lets the redaction rule change in one edit — no call site re-derives `shared && isExternalUser(...)` for itself.
  */
-export function shouldRedact(msg: { user: SlackAuthor }, ctx: { shared: boolean }): boolean {
-  return ctx.shared && isExternalUser(msg.user);
+export function shouldRedact(
+  msg: { user: SlackAuthor },
+  ctx: { shared: boolean; homeTeamId: string | null },
+): boolean {
+  return ctx.shared && isExternalUser(msg.user, ctx.homeTeamId);
 }
 
 /**
@@ -98,9 +102,12 @@ export function shouldRedact(msg: { user: SlackAuthor }, ctx: { shared: boolean 
  */
 export function messageBody(
   msg: SlackMessageParts & { user: SlackAuthor },
-  ctx: { shared: boolean },
+  ctx: { shared: boolean; homeTeamId: string | null },
 ): string {
-  return renderMessageBody(msg, { redacted: shouldRedact(msg, ctx) });
+  return renderMessageBody(msg, {
+    redacted: shouldRedact(msg, ctx),
+    homeTeamId: ctx.homeTeamId,
+  });
 }
 
 /**
@@ -108,8 +115,8 @@ export function messageBody(
  *
  * Explore reads are deliberately never redacted: the agent asked to look at a channel, and redacting there would hand back a wall of placeholders instead of the content it went to read. This is the one sanctioned unredacted path, and it exists as a named function so the decision is greppable in a single place rather than scattered as inline `redacted: false` literals whose intent nobody can audit.
  */
-export function exploreBody(msg: SlackMessageParts): string {
-  return renderMessageBody(msg, { redacted: false });
+export function exploreBody(msg: SlackMessageParts, homeTeamId: string | null): string {
+  return renderMessageBody(msg, { redacted: false, homeTeamId });
 }
 
 /**
@@ -128,6 +135,7 @@ export function pinBody(
         attachments?: SlackAttachment[];
         reactions?: SlackReaction[];
       },
+  homeTeamId: string | null,
 ): string {
   return renderMessageBody(
     {
@@ -136,7 +144,7 @@ export function pinBody(
       files: pin.files,
       reactions: pin.reactions,
     },
-    { redacted: false, includeReactions: false },
+    { redacted: false, includeReactions: false, homeTeamId },
   );
 }
 
@@ -145,10 +153,10 @@ export function pinBody(
  *
  * This path cannot emit the forwarded-from-external provenance label: `extractMessageContent` strips attachment authors, handing back an authorless `{ text }` shape, so `renderMessageBody` has no author to classify. Extraction may also yield neither attachments nor files at all (a bare `{ text: '' }` when the resolver produces nothing), which renders as an empty body.
  */
-export async function rawMessageBody(raw: unknown): Promise<string> {
-  const extracted = await extractMessageContent(raw);
+export async function rawMessageBody(slack: SlackRuntime, raw: unknown): Promise<string> {
+  const extracted = await extractMessageContent(slack, raw);
   return renderMessageBody(
     { ownText: extracted.text, attachments: extracted.attachments, files: extracted.files },
-    { redacted: false },
+    { redacted: false, homeTeamId: slack.identity.teamId },
   );
 }
