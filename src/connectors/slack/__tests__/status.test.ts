@@ -35,6 +35,26 @@ describe('setSlackThreadStatus', () => {
     });
   });
 
+  it('names the session and its person when given', async () => {
+    await setSlackThreadStatus('C123', '123.456', '', { initiatorUserId: 'U1', title: 'Daily' });
+    expect(setStatus).toHaveBeenCalledExactlyOnceWith({
+      channel_id: 'C123',
+      thread_ts: '123.456',
+      status: 'active',
+      initiator_user_id: 'U1',
+      title: 'Daily',
+    });
+  });
+
+  it('sends neither session key when the details are empty', async () => {
+    await setSlackThreadStatus('C123', '123.456', '', {});
+    expect(setStatus).toHaveBeenCalledExactlyOnceWith({
+      channel_id: 'C123',
+      thread_ts: '123.456',
+      status: 'active',
+    });
+  });
+
   it('does not call Slack in dry-run mode', async () => {
     vi.mocked(isSlackDryRun).mockReturnValue(true);
     await setSlackThreadStatus('D123', '123.456', '');

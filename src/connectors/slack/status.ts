@@ -14,6 +14,12 @@
 import { getSlackClient, isSlackDryRun } from './client.js';
 import { logger } from '../../system/logger.js';
 
+/** Who an agent session is for and what it is called; Slack reads both only when it creates the session. */
+export interface SlackSessionDetails {
+  initiatorUserId?: string;
+  title?: string;
+}
+
 /**
  * Set (or, with an empty string, clear) the loading status on a Slack thread.
  * Never throws; resolves to whether Slack accepted the call.
@@ -22,6 +28,7 @@ export async function setSlackThreadStatus(
   channel_id: string,
   thread_ts: string,
   status: string,
+  session?: SlackSessionDetails,
 ): Promise<boolean> {
   if (isSlackDryRun()) {
     logger.debug('slack-status', `[DRY RUN] setStatus ${channel_id}/${thread_ts} — "${status}"`);
@@ -32,6 +39,8 @@ export async function setSlackThreadStatus(
       channel_id,
       thread_ts,
       status: status ? 'processing' : 'active',
+      ...(session?.initiatorUserId && { initiator_user_id: session.initiatorUserId }),
+      ...(session?.title && { title: session.title }),
     });
     return true;
   } catch (err) {

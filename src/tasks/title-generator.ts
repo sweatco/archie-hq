@@ -59,7 +59,7 @@ function buildTranscript(thread: SlackThread): { transcript: string; hasUsableCo
 }
 
 // Slack's agents.sessions.rename rejects other symbols (e.g. : / # @ * $) with invalid_name.
-const RENAME_UNSAFE = /[^\p{L}\p{M}\p{N}\s.,'"&|_!=?()\-–—‘’“”…«»]/gu;
+export const RENAME_UNSAFE = /[^\p{L}\p{M}\p{N}\s.,'"&|_!=?()\-–—‘’“”…«»]/gu;
 
 function cleanTitle(raw: string): string | null {
   let t = raw.trim();
