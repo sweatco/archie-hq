@@ -8,6 +8,7 @@ import { InitiativeStore } from '../store.js';
 import { InitiativeService, nextMorning, notificationWindow } from '../service.js';
 import { SourceCollector } from '../collection.js';
 import type { BackgroundModel } from '../model.js';
+import type { RecordFact } from '../records.js';
 import type { ObservationSlack } from '../slack.js';
 import type { TaskMetadata } from '../../types/task.js';
 import { expectDefined } from '../../test-support/assertions.js';
@@ -787,6 +788,125 @@ describe('initiative flow', () => {
     expect(store.setting('stop')).toBeUndefined();
     expect(store.setting('pause')).toBeUndefined();
     expect(store['rows']('SELECT kind FROM jobs')).not.toHaveLength(0);
+  });
+});
+
+describe('investigation records', () => {
+  const REPLY_TS = '1792490402.000001';
+  const PR_URL = 'https://github.com/acme/api/pull/12';
+  const pullRequest = (state: string): RecordFact => ({
+    ref: 'acme/api#12',
+    kind: 'pull_request',
+    state,
+    at: null,
+  });
+  let facts: RecordFact[];
+  let lookup: ReturnType<
+    typeof vi.fn<(texts: string[], signal: AbortSignal) => Promise<RecordFact[]>>
+  >;
+
+  beforeEach(() => {
+    facts = [];
+    lookup = vi.fn(async () => facts);
+    service.stop();
+    service = new InitiativeService(
+      store,
+      slack,
+      model,
+      { mode: 'shadow', extractionModel: 'haiku', investigationModel: 'sonnet' },
+      () => NOW,
+      lookup,
+    );
+  });
+
+  async function extractWithBotLink(): Promise<string> {
+    store.record(
+      {
+        channel: 'C1',
+        thread: TS,
+        ts: REPLY_TS,
+        version: REPLY_TS,
+        author: 'B1',
+        text: `Fix ready: ${PR_URL}`,
+        bot: true,
+      },
+      NOW,
+    );
+    return await extract();
+  }
+
+  const lastInput = () =>
+    vi.mocked(model.complete).mock.calls.at(-1)?.[0].input as {
+      records?: RecordFact[];
+      instruction: string;
+    };
+
+  it('looks up references in every message, bot posts included, and gives the facts to the model', async () => {
+    facts = [pullRequest('merged')];
+    await extractWithBotLink();
+    await service.tick(NOW + 60_000);
+    expect(lookup.mock.calls[0]?.[0].join(' ')).toContain(PR_URL);
+    expect(lastInput().records).toEqual(facts);
+    expect(lastInput().instruction).toContain('Records are current states');
+  });
+
+  it('sends the unchanged request when nothing is configured or nothing was found', async () => {
+    await extractWithBotLink();
+    await service.tick(NOW + 60_000);
+    expect(lastInput()).not.toHaveProperty('records');
+    expect(lastInput().instruction).not.toContain('Records are current states');
+
+    service.stop();
+    service = new InitiativeService(
+      store,
+      slack,
+      model,
+      { mode: 'shadow', extractionModel: 'haiku', investigationModel: 'sonnet' },
+      () => NOW,
+    );
+    vi.mocked(model.complete).mockClear();
+    await service.tick(NOW + 60_000 + 3_600_000);
+    expect(model.complete).not.toHaveBeenCalled();
+  });
+
+  it('re-runs an otherwise unchanged check when a cited state changes', async () => {
+    const id = await extractWithBotLink();
+    facts = [pullRequest('open')];
+    await service.tick(NOW + 60_000);
+    vi.mocked(model.complete).mockClear();
+    const first = NOW + 60_000 + 3_600_000;
+    await service.tick(first);
+    expect(model.complete).not.toHaveBeenCalled();
+    expect(store.explain(id).decisions[0].code).toBe('unchanged');
+    facts = [pullRequest('merged')];
+    await service.tick(first + 3_600_000);
+    expect(model.complete).toHaveBeenCalledTimes(1);
+    expect(lastInput().records).toEqual(facts);
+  });
+
+  it('resolves on a host fact only when the result still cites human evidence', async () => {
+    facts = [pullRequest('merged')];
+    const id = await extractWithBotLink();
+    const evidence = expectDefined(store.snapshot('C1', TS)).evidence;
+    const bot = expectDefined(evidence.find((e) => e.bot));
+    vi.mocked(model.complete).mockResolvedValueOnce({
+      resolved: true,
+      help: null,
+      public: false,
+      evidence: [bot.id],
+    });
+    await service.tick(NOW + 60_000);
+    expect(store.matter(id)?.state).toBe('open');
+
+    const human = expectDefined(evidence.find((e) => !e.bot));
+    vi.mocked(model.complete).mockResolvedValueOnce({
+      resolved: true,
+      help: null,
+      public: false,
+      evidence: [human.id, bot.id],
+    });
+    await service.tick(NOW + 60_000 + 5 * 60_000);
+    expect(store.matter(id)?.state).toBe('resolved');
   });
 });
 

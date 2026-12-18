@@ -417,6 +417,28 @@ export class GitHubClient {
   }
 
   /**
+   * Get a PR's state and when it was merged or closed, without reviews or the diff.
+   */
+  async getPRLifecycle(
+    githubRepo: string,
+    prNumber: number,
+    signal?: AbortSignal,
+  ): Promise<{ state: 'open' | 'merged' | 'closed'; at: string | null }> {
+    const octokit = await this.getOctokit();
+    const { owner, repo } = this.parseRepo(githubRepo);
+    const { data: pr } = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
+      owner,
+      repo,
+      pull_number: prNumber,
+      request: { signal },
+    });
+    return {
+      state: pr.merged ? 'merged' : (pr.state as 'open' | 'closed'),
+      at: pr.merged_at ?? pr.closed_at,
+    };
+  }
+
+  /**
    * Get PR details: title, body, diff, state, head/base branches
    */
   async getPRDetails(githubRepo: string, prNumber: number): Promise<PRDetails> {

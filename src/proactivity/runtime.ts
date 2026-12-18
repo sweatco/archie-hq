@@ -11,6 +11,8 @@ import { drainObservationReads, installObservationAPI } from './api.js';
 import { InitiativeService, nextMorning } from './service.js';
 import { PublicSlack, normalizeSlackSource } from './slack.js';
 import { ModelGateway } from './model.js';
+import { createRecordLookup } from './records.js';
+import { getGitHubClient } from '../connectors/github/client.js';
 import { getArchieConfig } from '../system/plugin-loader.js';
 import type { InitiativeRuntime } from './index.js';
 
@@ -37,6 +39,10 @@ export async function startInitiative(
         repositories: Object.keys(getArchieConfig().repos),
       },
       Date.now,
+      createRecordLookup({
+        github: getGitHubClient(),
+        linearApiKey: process.env.ARCHIE_PROACTIVITY_LINEAR_API_KEY,
+      }),
     );
     const handoff = new ProposalHandoff(
       store,
