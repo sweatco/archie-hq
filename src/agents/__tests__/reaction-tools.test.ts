@@ -54,7 +54,7 @@ vi.mock('../../system/logger.js', () => ({
 
 import { Agent } from '../agent.js';
 import { Task } from '../../tasks/task.js';
-import { initSlackClient, setSlackDryRun } from '../../connectors/slack/client.js';
+import { initSlackClient } from '../../connectors/slack/client.js';
 import { createCommsMcpServer, createOrchestrationMcpServer } from '../tools.js';
 import { mcpToolHandler } from '../../test-support/mcp.js';
 
@@ -67,7 +67,6 @@ beforeEach(async () => {
   fixture.add.mockReset().mockResolvedValue({ ok: true });
   fixture.remove.mockReset().mockResolvedValue({ ok: true });
   await mkdir(fixture.root, { recursive: true });
-  setSlackDryRun(false);
   await initSlackClient('xoxb-test');
 });
 
@@ -269,6 +268,7 @@ describe('react_to_message through Task and the Slack client', () => {
       actor: 'UOWNER',
       brief: 'Investigate the approved work.',
       destination: { channel: 'D1', thread: '1790000000.000001', name: 'Owner' },
+      bot: 'master',
     });
     task.isActive = true;
     await react(task)({ message_id: MESSAGE, emoji: 'thumbsup' });

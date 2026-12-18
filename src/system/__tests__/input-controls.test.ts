@@ -27,12 +27,11 @@ vi.mock('../../connectors/slack/client.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../connectors/slack/client.js')>();
   return {
     ...actual,
-    getSlackClient: () => ({ views: { update: slack.update } }),
-    createFailFastSlackClient: (timeoutMs: number) => {
-      slack.failFast(timeoutMs);
+    createFailFastSlackClient: (app: unknown, timeoutMs: number) => {
+      slack.failFast(app, timeoutMs);
       return { views: { open: slack.open } };
     },
-    getUserInfo: vi.fn((userId: string) => Promise.resolve({ id: userId })),
+    getUserInfo: vi.fn((_app: unknown, userId: string) => Promise.resolve({ id: userId })),
     isInternalMemoryUser: vi.fn((user: { id: string }) => slack.members.has(user.id)),
     postEphemeral: slack.postEphemeral,
     fetchMessage: slack.fetchMessage,
@@ -48,8 +47,16 @@ import { vaultInputSecrets, type InputSecrets } from '../../incoming/secrets.js'
 import { IncomingStore } from '../../incoming/store.js';
 import type { Input } from '../../incoming/types.js';
 import { registerInputControlHandlers } from '../input-controls.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
 import { inputsPanelBlocks } from '../input-panels.js';
 import { logger } from '../logger.js';
+import type { WebClient } from '@slack/web-api';
+
+/** Not master: every call must go through the app that was clicked. */
+const APP = fakeSlackRuntime('eng', {
+  identity: { teamId: 'T1' },
+  client: { views: { update: slack.update } } as unknown as WebClient,
+});
 
 type Handler = (args: Record<string, unknown>) => Promise<void>;
 const actions = new Map<string, Handler>();
@@ -130,9 +137,12 @@ beforeEach(async () => {
   slack.updateMessage.mockResolvedValue(undefined);
   slack.members = new Set(['U0DANA', 'U0EVE']);
   actions.clear();
-  registerInputControlHandlers({
-    action: (id: string, handler: Handler) => actions.set(id, handler),
-  } as unknown as Pick<App, 'action'>);
+  registerInputControlHandlers(
+    {
+      action: (id: string, handler: Handler) => actions.set(id, handler),
+    } as unknown as Pick<App, 'action'>,
+    APP,
+  );
 
   root = mkdtempSync(join(tmpdir(), 'archie-input-controls-'));
   store = new IncomingStore(join(root, 'state.sqlite'));
@@ -154,7 +164,7 @@ describe('Settings', () => {
   it('opens the window for the owner, with the callback URL and without the key', async () => {
     await clickCard('input_settings', input.id, 'U0DANA');
 
-    expect(slack.failFast).toHaveBeenCalledExactlyOnceWith(3000);
+    expect(slack.failFast).toHaveBeenCalledExactlyOnceWith(APP, 3000);
     expect(slack.open).toHaveBeenCalledOnce();
     const [opened] = slack.open.mock.calls[0] as [{ trigger_id: string; view: unknown }];
     expect(opened.trigger_id).toBe('trigger-1');
@@ -182,14 +192,16 @@ describe('Settings', () => {
     await clickCard('input_settings', input.id, 'U0DANA', blocks);
 
     expect(slack.open).not.toHaveBeenCalled();
-    expect(slack.postEphemeral.mock.calls[0]?.[2]).toBe('This input no longer exists.');
-    const [channel, ts, text, retired] = slack.updateMessage.mock.calls[0] as [
+    expect(slack.postEphemeral.mock.calls[0]?.[0]).toBe(APP);
+    expect(slack.postEphemeral.mock.calls[0]?.[3]).toBe('This input no longer exists.');
+    const [app, channel, ts, text, retired] = slack.updateMessage.mock.calls[0] as [
+      unknown,
       string,
       string,
       string,
       unknown[],
     ];
-    expect([channel, ts, text]).toEqual([PANEL.channel_id, PANEL.ts, 'Inputs']);
+    expect([app, channel, ts, text]).toEqual([APP, PANEL.channel_id, PANEL.ts, 'Inputs']);
     expect(shown(retired)).toContain('~Meetings~ · deleted');
     expect(shown(retired)).not.toContain('input_settings');
   });
@@ -205,6 +217,7 @@ describe('Settings', () => {
 
     expect(slack.open).not.toHaveBeenCalled();
     expect(slack.postEphemeral).toHaveBeenCalledWith(
+      APP,
       'C0NOTES',
       'U0EVE',
       'Only <@U0DANA>, who owns this input, can do that.',
@@ -218,7 +231,7 @@ describe('Settings', () => {
     await clickCard('input_settings', operators.id, 'U0DANA');
 
     expect(slack.open).not.toHaveBeenCalled();
-    expect(slack.postEphemeral.mock.calls[0]?.[2]).toMatch(/managed by the operator/);
+    expect(slack.postEphemeral.mock.calls[0]?.[3]).toMatch(/managed by the operator/);
   });
 
   it('says so when the window cannot be opened', async () => {
@@ -227,7 +240,7 @@ describe('Settings', () => {
     await clickCard('input_settings', input.id, 'U0DANA');
 
     expect(logger.error).toHaveBeenCalled();
-    expect(slack.postEphemeral.mock.calls[0]?.[2]).toBe(
+    expect(slack.postEphemeral.mock.calls[0]?.[3]).toBe(
       'That could not be done. Please try again.',
     );
   });
@@ -323,7 +336,13 @@ describe('Pause and Resume', () => {
     expect(shown(updated.view)).toContain('*Meetings* · ⏸️ Paused');
     expect(shown(updated.view)).toContain('input_resume');
     expect(shown(updated.view)).not.toContain('input_pause');
-    const [, , , row] = slack.updateMessage.mock.calls[0] as [string, string, string, unknown[]];
+    const [, , , , row] = slack.updateMessage.mock.calls[0] as [
+      unknown,
+      string,
+      string,
+      string,
+      unknown[],
+    ];
     expect(shown(row)).toContain('*Meetings*\\n⏸️ Paused · owned by <@U0DANA>');
     expect(shown(vi.mocked(logger.system).mock.calls)).toContain('was paused by its owner');
   });
@@ -434,14 +453,20 @@ describe('Delete', () => {
 
     await clickWindow('input_delete', input.id, 'U0DANA');
 
-    expect(slack.fetchMessage).toHaveBeenCalledWith(PANEL.channel_id, PANEL.ts, PANEL.thread_ts);
-    const [channel, ts, , retired] = slack.updateMessage.mock.calls[0] as [
+    expect(slack.fetchMessage).toHaveBeenCalledWith(
+      APP,
+      PANEL.channel_id,
+      PANEL.ts,
+      PANEL.thread_ts,
+    );
+    const [app, channel, ts, , retired] = slack.updateMessage.mock.calls[0] as [
+      unknown,
       string,
       string,
       string,
       unknown[],
     ];
-    expect([channel, ts]).toEqual([PANEL.channel_id, PANEL.ts]);
+    expect([app, channel, ts]).toEqual([APP, PANEL.channel_id, PANEL.ts]);
     expect(shown(retired)).toContain('~Meetings~ · deleted');
     expect(shown(retired)).not.toContain('input_settings');
   });

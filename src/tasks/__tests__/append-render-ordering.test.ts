@@ -39,7 +39,6 @@ vi.mock('../../connectors/slack/client.js', async (importOriginal) => {
     ...actual,
     isExternalUser: (user: { teamId?: string }) => user.teamId === 'T_OTHER',
     classifySlackMemoryScope: vi.fn().mockResolvedValue({ kind: 'public' }),
-    getBotUserId: () => 'U07ARCHIE1',
     isInternalMemoryUser: (user: {
       teamId?: string;
       isRestricted?: boolean;
@@ -65,6 +64,11 @@ import { Task } from '../task.js';
 import type { TaskMetadata, SlackThread } from '../../types/task.js';
 import type { AgentDef } from '../../types/agent.js';
 import { expectDefined } from '../../test-support/assertions.js';
+import { registerSlackRuntime } from '../../connectors/slack/runtime.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master', { identity: { botUserId: 'U07ARCHIE1' } });
+registerSlackRuntime(MASTER);
 
 const TaskCtor = Task as unknown as new (
   taskId: string,
@@ -123,7 +127,7 @@ describe('Task.append renders after the file download', () => {
     appendMock.mockResolvedValue(undefined);
     // The download returns the file with `localPath` filled in — the only source of that value.
     downloadMock.mockImplementation(
-      async (_taskId: string, files: Array<Record<string, unknown>>) =>
+      async (_slack: unknown, _taskId: string, files: Array<Record<string, unknown>>) =>
         files.map((f) => ({ ...f, localPath: LOCAL_PATH })),
     );
   });
@@ -147,6 +151,7 @@ describe('Task.append renders after the file download', () => {
   it('puts the downloaded localPath into the logged body, which only holds if the render follows the await', async () => {
     await newTask().append(threadWithFile());
 
+    expect(expectDefined(downloadMock.mock.calls[0])[0]).toBe(MASTER);
     expect(appendMock).toHaveBeenCalledTimes(1);
     const body = expectDefined(appendMock.mock.calls[0])[4] as string;
 
@@ -158,7 +163,7 @@ describe('Task.append renders after the file download', () => {
   it('waits for the download to resolve before rendering', async () => {
     let downloadResolved = false;
     downloadMock.mockImplementation(
-      async (_taskId: string, files: Array<Record<string, unknown>>) => {
+      async (_slack: unknown, _taskId: string, files: Array<Record<string, unknown>>) => {
         await new Promise((r) => setTimeout(r, 0));
         downloadResolved = true;
         return files.map((f) => ({ ...f, localPath: LOCAL_PATH }));

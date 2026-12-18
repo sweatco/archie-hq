@@ -22,12 +22,15 @@ vi.mock('../paths.js', () => ({
   isValidEntitySlug: (slug: string) => /^[a-z0-9][a-z0-9-]*$/.test(slug),
 }));
 vi.mock('../../connectors/slack/client.js', () => ({
-  classifySlackMemoryScope: async (channelId: string) =>
+  classifySlackMemoryScope: async (_slack: unknown, channelId: string) =>
     state.scope === 'user'
       ? { kind: 'user', user_id: 'U07AUTHOR1' }
       : { kind: state.scope, channel_id: channelId },
-  getUserInfo: async (id: string) => ({ teamId: id === 'U07AUTHOR1' ? 'T1' : 'T2' }),
-  isInternalMemoryUser: (user: { teamId: string }) => user.teamId === 'T1',
+  getUserInfo: async (_slack: unknown, id: string) => ({
+    teamId: id === 'U07AUTHOR1' ? 'T1' : 'T2',
+  }),
+  isInternalMemoryUser: (user: { teamId: string }, homeTeamId: string | null) =>
+    user.teamId === homeTeamId,
   postInteractiveToThread: (...args: unknown[]): unknown => state.postInteractiveToThread(...args),
 }));
 vi.mock('../lifecycle.js', () => ({
@@ -80,6 +83,9 @@ vi.mock('../../system/logger.js', () => ({ logger: { warn: vi.fn() } }));
 import { rememberFact, rememberPreference, resolvePreferenceApproval } from '../explicit.js';
 import { setOpenInbox } from '../../incoming/access.js';
 import { expectDefined } from '../../test-support/assertions.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
+
+const TASK_SLACK = fakeSlackRuntime('master', { identity: { teamId: 'T1' } });
 
 function task(channelId = 'C07PUBLIC1'): Task {
   const metadata = {
@@ -98,6 +104,7 @@ function task(channelId = 'C07PUBLIC1'): Task {
       state.pending = metadata.pending_memory_preference;
     }),
     prepareMemoryDelivery: vi.fn().mockResolvedValue(undefined),
+    slack: TASK_SLACK,
   } as unknown as Task;
 }
 
@@ -137,6 +144,7 @@ describe('explicit memory', () => {
     expect(state.writeUser).not.toHaveBeenCalled();
     expect(current.prepareMemoryDelivery).toHaveBeenCalledWith('D07PRIVATE1');
     expect(state.postInteractiveToThread).toHaveBeenCalledWith(
+      TASK_SLACK,
       'D07PRIVATE1',
       '100.0',
       'Approve sharing this preference across conversations?',

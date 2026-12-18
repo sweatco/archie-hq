@@ -147,3 +147,73 @@ export function shouldForwardMessageEvent(
     event.type === 'message' && (mayWakeTask(event) || mayReachTriggers(event, hasWatchingTrigger))
   );
 }
+
+export type SlackEventKind = 'mention' | 'dm' | 'thread_reply' | 'top_level';
+
+export function slackEventKind(event: {
+  type: string;
+  channel: string;
+  ts?: string;
+  thread_ts?: string;
+}): SlackEventKind {
+  if (event.type === 'app_mention') return 'mention';
+  if (event.channel.startsWith('D')) return 'dm';
+  return event.thread_ts && event.thread_ts !== event.ts ? 'thread_reply' : 'top_level';
+}
+
+/** What the app that received a Slack event knows about it before any Slack call. */
+export interface SlackEventFacts {
+  /** Bot key of the app that received this copy. */
+  receiver: string;
+  receiverIsMaster: boolean;
+  kind: SlackEventKind;
+  /** Keys of the Archie bots whose user the text mentions. */
+  mentionedBots: readonly string[];
+  /** The author is one of Archie's apps, the receiver or a sibling. */
+  authorIsArchie: boolean;
+  receiverHasTask: boolean;
+  /** The bot addressed or posting last in the thread; undefined when no task is on it. */
+  threadOwner: string | undefined;
+  /** An enabled channel-message trigger of the receiver watches the channel. */
+  receiverWatchesChannel: boolean;
+}
+
+export interface SlackEventDecision {
+  /** `task` hands the copy to the receiver's task routing: its task, a new task, or its triggers. */
+  route: 'task' | 'ignore';
+  /** The receiver's channel-message triggers are evaluated on this copy. */
+  triggers: boolean;
+  /** Proactivity observes this copy. */
+  observe: boolean;
+}
+
+/**
+ * What one app does with its copy of an event. Every Archie app in a channel receives its own copy, and exactly one
+ * must act (#382, "Who handles an event"). Whether the receiver started a thread is known only once the thread is
+ * read, so a reply in a thread nobody owns yet still reaches task routing, where `shouldCreateNewTask` decides.
+ */
+export function decideSlackEvent(facts: SlackEventFacts): SlackEventDecision {
+  const route = routeCopy(facts);
+  return {
+    route,
+    triggers: route === 'task' && facts.kind === 'top_level',
+    observe: facts.receiverIsMaster,
+  };
+}
+
+function routeCopy(facts: SlackEventFacts): SlackEventDecision['route'] {
+  if (facts.authorIsArchie) return 'ignore';
+  switch (facts.kind) {
+    case 'mention':
+    case 'dm':
+      return 'task';
+    case 'top_level':
+      // A mentioned bot handles the message through its own `app_mention`.
+      return facts.mentionedBots.length === 0 && facts.receiverWatchesChannel ? 'task' : 'ignore';
+    case 'thread_reply':
+      if (facts.mentionedBots.length > 0) return 'ignore';
+      if (facts.receiverHasTask) return facts.threadOwner === facts.receiver ? 'task' : 'ignore';
+      // Without a task, only a thread no bot owns can be one the receiver started and may now take up.
+      return facts.threadOwner === undefined ? 'task' : 'ignore';
+  }
+}

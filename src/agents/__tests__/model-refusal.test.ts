@@ -67,6 +67,11 @@ import { logger } from '../../system/logger.js';
 import { postSlackMessage } from '../../connectors/slack/client.js';
 import { onEvent, offEvent, type SystemEvent } from '../../system/event-bus.js';
 import { expectDefined } from '../../test-support/assertions.js';
+import { registerSlackRuntime } from '../../connectors/slack/runtime.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master');
+registerSlackRuntime(MASTER);
 
 const TaskCtor = Task as unknown as new (id: string, metadata: TaskMetadata, def: AgentDef) => Task;
 const PM = {
@@ -511,7 +516,11 @@ describe('model refusal in the production SDK loop', () => {
     await run();
     expect(logger.error).not.toHaveBeenCalled();
     expect(task.metadata.default_channel).toBe('slack:C1:1750000000.000100');
-    expect(postSlackMessage).toHaveBeenCalledWith(expect.objectContaining({ channel: 'C1' }), true);
+    expect(postSlackMessage).toHaveBeenCalledWith(
+      MASTER,
+      expect.objectContaining({ channel: 'C1' }),
+      true,
+    );
     expect(task.metadata.status).toBe('stopped');
   });
 

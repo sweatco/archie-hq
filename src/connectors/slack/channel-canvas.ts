@@ -17,6 +17,7 @@ import {
   isExternalUser,
   postSlackMessage,
 } from './client.js';
+import type { SlackRuntime } from './runtime.js';
 import { readCanvas } from './canvas-read.js';
 import { taskSlackChannelIds, taskSlackChannelLabels } from './channel-ids.js';
 import {
@@ -82,14 +83,14 @@ const CANVAS_TTL_MS = 60_000;
  * in-memory merge + dedup + persist, so announce-once survives concurrent
  * fire-and-forget events.
  */
-export async function ensureChannelCanvas(channelId: string): Promise<void> {
+export async function ensureChannelCanvas(slack: SlackRuntime, channelId: string): Promise<void> {
   if (channelId.startsWith('D')) return;
 
   try {
     const pre = await loadChannelStore(channelId);
     if (pre && Date.now() - pre.checkedAt < CANVAS_TTL_MS) return;
 
-    const tabs = await getChannelCanvasTabs(channelId);
+    const tabs = await getChannelCanvasTabs(slack, channelId);
     // null = the tab lookup failed. Reconciling against it would read as "every
     // canvas was removed" and blank the channel's standing context. Leave the store
     // untouched — `checkedAt` stays put too, so the next event retries immediately
@@ -105,7 +106,7 @@ export async function ensureChannelCanvas(channelId: string): Promise<void> {
     const resolved: Resolved[] = [];
 
     for (const tab of tabs) {
-      const info = await getSlackFileInfo(tab.file_id);
+      const info = await getSlackFileInfo(slack, tab.file_id);
       const { display: title, matches } = canvasNames(tab.title, info?.title);
       if (!info || !matches) continue;
 
@@ -137,7 +138,7 @@ export async function ensureChannelCanvas(channelId: string): Promise<void> {
       let external: boolean | null = null;
       if (creator) {
         try {
-          external = isExternalUser(await getUserInfo(creator));
+          external = isExternalUser(await getUserInfo(slack, creator), slack.identity.teamId);
         } catch {
           external = null;
         }
@@ -158,7 +159,7 @@ export async function ensureChannelCanvas(channelId: string): Promise<void> {
         continue;
       }
 
-      const read = await readCanvas(tab.file_id, info);
+      const read = await readCanvas(slack, tab.file_id, info);
       const entry: ChannelCanvasEntry = {
         file_id: tab.file_id,
         // `title` already resolves label-over-document-title; readCanvas only ever
@@ -213,7 +214,7 @@ export async function ensureChannelCanvas(channelId: string): Promise<void> {
     });
 
     for (const a of announcements) {
-      await announceCanvas(channelId, a.kind, a.title);
+      await announceCanvas(slack, channelId, a.kind, a.title);
     }
   } catch (err) {
     logger.warn('channel-canvas', `ensureChannelCanvas failed for ${channelId}: ${err}`);
@@ -231,11 +232,16 @@ const ANNOUNCE_TEXT: Record<AnnounceKind, (name: string) => string> = {
     `:no_entry_sign: No longer using canvas *${name}* as context for this channel.`,
 };
 
-async function announceCanvas(channelId: string, kind: AnnounceKind, title: string): Promise<void> {
+async function announceCanvas(
+  slack: SlackRuntime,
+  channelId: string,
+  kind: AnnounceKind,
+  title: string,
+): Promise<void> {
   const name = title || 'a canvas';
   const text = ANNOUNCE_TEXT[kind](name);
   try {
-    await postSlackMessage({ channel: channelId, text });
+    await postSlackMessage(slack, { channel: channelId, text });
   } catch (err) {
     logger.warn('channel-canvas', `Failed to announce canvas in ${channelId}: ${err}`);
   }

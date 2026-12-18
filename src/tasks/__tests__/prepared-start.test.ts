@@ -55,6 +55,11 @@ import { SourceAccess } from '../../proactivity/access.js';
 import type { BackgroundModel } from '../../proactivity/model.js';
 import type { ProposalSlack } from '../../proactivity/slack.js';
 import { expectDefined } from '../../test-support/assertions.js';
+import { registerSlackRuntime } from '../../connectors/slack/runtime.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master');
+registerSlackRuntime(MASTER);
 
 const input = {
   taskId: 'task-20261021-1000-prepared',
@@ -67,6 +72,7 @@ const input = {
     thread: '1792490400.000001',
     name: 'Owner proposal discussion',
   },
+  bot: 'master',
 };
 
 beforeEach(async () => {
@@ -240,6 +246,7 @@ describe('durable prepared task starts', () => {
         await call(comms(task).post_to_user, { message: 'Checklist ACK' });
         await call(completion(task), {});
         expect(fixture.post).toHaveBeenCalledExactlyOnceWith(
+          MASTER,
           expect.objectContaining({
             channel: `D_${actor}`,
             threadTs: card.ts,
@@ -269,6 +276,7 @@ describe('durable prepared task starts', () => {
     expect(task.metadata.approved_start?.owner_reply_delivered).toBeUndefined();
     await call(finish, { message: 'ACK' });
     expect(fixture.post).toHaveBeenCalledExactlyOnceWith(
+      MASTER,
       expect.objectContaining({
         channel: 'D_OWNER',
         threadTs: input.destination.thread,
@@ -373,6 +381,7 @@ describe('durable prepared task starts', () => {
     expect(tools.post_to_user.inputKeys).toEqual(['message']);
     await call(tools.post_to_user, { message: 'ACK; source: https://slack.test/C_PUBLIC/10.0' });
     expect(fixture.post).toHaveBeenCalledExactlyOnceWith(
+      MASTER,
       expect.objectContaining({ channel: 'D_OWNER', threadTs: input.destination.thread }),
     );
     for (const args of [
@@ -482,6 +491,7 @@ describe('durable prepared task starts', () => {
     expect(tools.post_to_channel).toBeDefined();
     await call(tools.post_to_user, { message: 'legacy reply', target: { channel: key } });
     expect(fixture.post).toHaveBeenCalledWith(
+      MASTER,
       expect.objectContaining({ channel: 'C_PUBLIC', threadTs: '10.0' }),
     );
     ordinary.metadata.approved_start = {

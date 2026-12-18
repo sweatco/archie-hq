@@ -60,12 +60,13 @@ async function source(
   const displayName = task.metadata.memory_authors?.[authorId];
   if (!displayName) return null;
   const scope = scopeForSlackChannel(
-    await classifySlackMemoryScope(destination.channel_id),
+    await classifySlackMemoryScope(task.slack, destination.channel_id),
     destination.channel_id,
   );
   if (!isAuthorizedMemoryScope(destination, scope)) return null;
   if (scope.kind === 'user' && scope.user_id !== authorId) return null;
-  if (!isInternalMemoryUser(await getUserInfo(authorId))) return null;
+  if (!isInternalMemoryUser(await getUserInfo(task.slack, authorId), task.slack.identity.teamId))
+    return null;
   return { authorId, displayName, scope };
 }
 
@@ -187,6 +188,7 @@ export async function rememberPreference(task: Task, input: Preference): Promise
       await task.save(true);
       await task.prepareMemoryDelivery(channelId);
       await postInteractiveToThread(
+        task.slack,
         channelId,
         channel.thread_id,
         'Approve sharing this preference across conversations?',
@@ -276,7 +278,10 @@ export async function resolvePreferenceApproval(
     const pending = (await loadMetadata(task.taskId))?.pending_memory_preference;
     if (!pending || pending.id !== id || pending.channel_id !== channelId)
       return { status: 'rejected', message: 'This approval is stale.' };
-    if (pending.author_id !== userId || !isInternalMemoryUser(await getUserInfo(userId))) {
+    if (
+      pending.author_id !== userId ||
+      !isInternalMemoryUser(await getUserInfo(task.slack, userId), task.slack.identity.teamId)
+    ) {
       return {
         status: 'rejected',
         message: 'Only the preference author can approve or cancel it.',

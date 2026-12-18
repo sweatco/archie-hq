@@ -6,12 +6,11 @@
  * `assistant.threads.setStatus` offers no stop button. A posted reply does not
  * end `processing`, so the app must send `active` itself.
  *
- * Best-effort: errors — and an uninitialised client (e.g. CLI-only runs) — are
- * logged and swallowed so a failed status update never breaks the work it
- * describes. Honours Slack dry-run.
+ * Best-effort: errors are logged and swallowed so a failed status update never
+ * breaks the work it describes. Honours Slack dry-run.
  */
 
-import { getSlackClient, isSlackDryRun } from './client.js';
+import type { SlackRuntime } from './runtime.js';
 import { logger } from '../../system/logger.js';
 
 /**
@@ -19,16 +18,17 @@ import { logger } from '../../system/logger.js';
  * Never throws; resolves to whether Slack accepted the call.
  */
 export async function setSlackThreadStatus(
+  slack: SlackRuntime,
   channel_id: string,
   thread_ts: string,
   status: string,
 ): Promise<boolean> {
-  if (isSlackDryRun()) {
+  if (slack.dryRun) {
     logger.debug('slack-status', `[DRY RUN] setStatus ${channel_id}/${thread_ts} — "${status}"`);
     return false;
   }
   try {
-    await getSlackClient().agents.sessions.setStatus({
+    await slack.client.agents.sessions.setStatus({
       channel_id,
       thread_ts,
       status: status ? 'processing' : 'active',

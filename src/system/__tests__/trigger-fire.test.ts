@@ -107,9 +107,25 @@ vi.mock('../logger.js', () => ({
   },
 }));
 
-import { dailyFireCount, fireTrigger } from '../trigger-scheduler.js';
+import {
+  dailyFireCount,
+  deindexTrigger,
+  fireTrigger,
+  getChannelMessageTriggers,
+  indexTrigger,
+} from '../trigger-scheduler.js';
 import { Task } from '../../tasks/task.js';
 import { expectDefined } from '../../test-support/assertions.js';
+import {
+  __resetSlackRuntimesForTests,
+  registerSlackRuntime,
+} from '../../connectors/slack/runtime.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master');
+const ENG = fakeSlackRuntime('eng');
+registerSlackRuntime(MASTER);
+registerSlackRuntime(ENG);
 
 // The constructor is private, and the real `Task.create` touches disk — the redaction case needs a real
 // instance without either, so it is built through the same cast `append-render-ordering.test.ts` uses.
@@ -472,8 +488,8 @@ describe('a schedule fire homes its task in the bound channel', () => {
     // reports a real change to what Archie reads in this channel and carries no task footer, so it cannot be
     // mistaken for the automation's own result — "firing posts no preamble" is about the fire not announcing
     // ITSELF, which is asserted separately below.
-    expect(ensureChannelCanvasMock).toHaveBeenCalledWith(CHANNEL);
-    expect(ensureChannelPinsMock).toHaveBeenCalledWith(CHANNEL);
+    expect(ensureChannelCanvasMock).toHaveBeenCalledWith(MASTER, CHANNEL);
+    expect(ensureChannelPinsMock).toHaveBeenCalledWith(MASTER, CHANNEL);
     // Ordering is the point, not the calls: `sendMessage` assembles the first agent's system prompt inside
     // its own await (deliver → ensureAgentSpawned → agent.spawn), so a scan that lands afterwards reaches
     // nothing the agent doing the work can read.
@@ -486,6 +502,29 @@ describe('a schedule fire homes its task in the bound channel', () => {
     expect(expectDefined(ensureChannelPinsMock.mock.invocationCallOrder[0])).toBeLessThan(
       sendOrder,
     );
+  });
+
+  it("scans with the trigger's own bot", async () => {
+    await fireTrigger(makeTrigger({ bot: 'eng' }), { kind: 'schedule' }, () => Task.create());
+
+    expect(isChannelReachableMock).toHaveBeenCalledWith(ENG, CHANNEL);
+    expect(ensureChannelCanvasMock).toHaveBeenCalledWith(ENG, CHANNEL);
+    expect(ensureChannelPinsMock).toHaveBeenCalledWith(ENG, CHANNEL);
+  });
+
+  it('pauses without Slack, which cannot check the bound channel', async () => {
+    __resetSlackRuntimesForTests();
+    try {
+      await fireTrigger(makeTrigger(), { kind: 'schedule' }, () => Task.create());
+    } finally {
+      registerSlackRuntime(MASTER);
+      registerSlackRuntime(ENG);
+    }
+
+    expect(isChannelReachableMock).not.toHaveBeenCalled();
+    expect(saveTriggerMock).toHaveBeenCalledWith(expect.objectContaining({ status: 'paused' }));
+    expect(taskCreateMock).not.toHaveBeenCalled();
+    expect(ensureChannelCanvasMock).not.toHaveBeenCalled();
   });
 
   it('posts no preamble — the thread root is the result itself', async () => {
@@ -561,9 +600,11 @@ describe('the daily run cap', () => {
     await fireTrigger(makeTrigger(), { kind: 'schedule' }, () => Task.create());
 
     expect(taskCreateMock).not.toHaveBeenCalled();
-    const [notice] = expectDefined(postSlackMessageMock.mock.calls[0]) as [
+    const [slack, notice] = expectDefined(postSlackMessageMock.mock.calls[0]) as [
+      unknown,
       { channel: string; text: string },
     ];
+    expect(slack).toBe(MASTER);
     expect(notice.channel).toBe('U_DEV');
     expect(notice.text).toContain('daily limit of automated runs');
   });
@@ -696,5 +737,39 @@ describe('a message fire ingests through the real Task.append', () => {
     expect(downloadMessageFilesMock).not.toHaveBeenCalled();
     // And the real append took ownership of the thread, so a human reply routes back to this task.
     expect(task.metadata.default_channel).toBe(`slack:${CHANNEL}:${TRIGGER_TS}`);
+  });
+});
+
+describe('the bot of a trigger', () => {
+  afterEach(() => {
+    deindexTrigger('trg-legacy');
+    deindexTrigger('trg-engineering');
+  });
+
+  it('fires a master task for a trigger with no recorded bot', async () => {
+    const createTask = vi.fn(() => Task.create());
+
+    await fireTrigger(makeTrigger(), { kind: 'schedule' }, createTask);
+
+    expect(createTask).toHaveBeenCalledWith('master');
+  });
+
+  it("fires a task of the trigger's bot", async () => {
+    registerSlackRuntime(fakeSlackRuntime('engineering'));
+    const createTask = vi.fn(() => Task.create());
+
+    await fireTrigger(makeTrigger({ bot: 'engineering' }), { kind: 'schedule' }, createTask);
+
+    expect(createTask).toHaveBeenCalledWith('engineering');
+  });
+
+  it("matches a channel message only for the trigger's bot, and a trigger with none for master", () => {
+    indexTrigger(makeTrigger({ id: 'trg-legacy' }));
+    indexTrigger(makeTrigger({ id: 'trg-engineering', bot: 'engineering' }));
+
+    expect(getChannelMessageTriggers(CHANNEL, 'master').map((t) => t.id)).toEqual(['trg-legacy']);
+    expect(getChannelMessageTriggers(CHANNEL, 'engineering').map((t) => t.id)).toEqual([
+      'trg-engineering',
+    ]);
   });
 });

@@ -29,6 +29,11 @@ import { PENDING_APPROVAL_TTL_MS } from '../../../agents/tool-approval-gate.js';
 import { emitEvent, offEvent, onEvent } from '../../../system/event-bus.js';
 import { callerOwnsTask, readResult, waitForResult } from '../result.js';
 import type { Caller } from '../caller.js';
+import {
+  __resetSlackRuntimesForTests,
+  registerSlackRuntime,
+} from '../../../connectors/slack/runtime.js';
+import { fakeSlackRuntime } from '../../../test-support/slack-runtime.js';
 
 const TASK_ID = 'task-20261203-1200-abc';
 const DM = 'D07ADA0001';
@@ -272,6 +277,34 @@ describe('waitForResult', () => {
       state: 'idle',
       replies: ['done'],
     });
+  });
+});
+
+describe('the thread link of a result', () => {
+  function withoutStoredUrl(): TaskMetadata {
+    const stored = metadata();
+    const channel = Object.values(stored.channels)[0];
+    if (channel?.type === 'slack') delete channel.url;
+    return stored;
+  }
+
+  afterEach(() => __resetSlackRuntimesForTests());
+
+  it("is built from the task's Slack app when none is stored", async () => {
+    registerSlackRuntime(
+      fakeSlackRuntime('master', { identity: { workspaceUrl: 'https://acme.slack.com' } }),
+    );
+    metadataById.set(TASK_ID, withoutStoredUrl());
+
+    await expect(readResult(TASK_ID)).resolves.toMatchObject({
+      thread_url: 'https://acme.slack.com/archives/D07ADA0001/p1700000000000100',
+    });
+  });
+
+  it('is empty without Slack when none is stored', async () => {
+    metadataById.set(TASK_ID, withoutStoredUrl());
+
+    await expect(readResult(TASK_ID)).resolves.toMatchObject({ thread_url: '' });
   });
 });
 

@@ -28,6 +28,7 @@ import type {
   FindingType,
   SlackFile,
   SlackAuthor,
+  SlackChannel,
 } from '../types/index.js';
 import type { SystemEvent } from '../system/event-bus.js';
 import { activeTasks } from './active-tasks.js';
@@ -35,7 +36,9 @@ import { SESSIONS_DIR } from '../system/workdir.js';
 import { emitEvent, onEvent, systemEventSchema } from '../system/event-bus.js';
 import { logger } from '../system/logger.js';
 import { formatSlackChannelRef, formatSlackChannelDisplay } from '../connectors/slack/client.js';
+import type { SlackRuntime } from '../connectors/slack/runtime.js';
 import { createKeyedLock } from '../system/keyed-lock.js';
+import { taskBotKey } from '../agents/bots.js';
 
 const execFileAsync = promisify(execFile);
 const metadataLock = createKeyedLock();
@@ -223,6 +226,7 @@ export function getArtifactsPath(taskId: string): string {
  * Returns files with localPath populated
  */
 export async function downloadMessageFiles(
+  slack: SlackRuntime,
   taskId: string,
   files: SlackFile[],
 ): Promise<SlackFile[]> {
@@ -244,7 +248,7 @@ export async function downloadMessageFiles(
       const localPath = join(attachmentsDir, `${file.id}-${file.name}`);
       // Prefer url_private_download (works with Bearer token) over url_private (requires browser session)
       const downloadUrl = file.url_private_download || file.url_private;
-      await downloadSlackFile(downloadUrl, localPath);
+      await downloadSlackFile(slack, downloadUrl, localPath);
 
       downloadedFiles.push({
         ...file,
@@ -636,12 +640,13 @@ function assertNeedleForm(needle: string): void {
 }
 
 /**
- * Find a task by Slack thread ID.
+ * Find a bot's task by Slack thread ID.
  * Checks in-memory active tasks first (instant), then scans disk.
  */
-export async function findTaskByThread(threadId: string): Promise<string | null> {
+export async function findTaskByThread(threadId: string, botKey: string): Promise<string | null> {
   // Fast: check in-memory active tasks (channels keyed by channel ID containing thread_id)
   for (const [taskId, runtime] of activeTasks.entries()) {
+    if (taskBotKey(runtime.metadata) !== botKey) continue;
     const found = Object.values(runtime.metadata.channels).some(
       (ch) => ch.type === 'slack' && ch.thread_id === threadId,
     );
@@ -651,8 +656,49 @@ export async function findTaskByThread(threadId: string): Promise<string | null>
   // Disk: scan metadata files not loaded in memory. JSON.stringify matches the
   // serialized form exactly (saveMetadata writes JSON.stringify(…, 2)).
   await ensureSessionsDir();
-  const hits = await scanMetadataFiles(`"thread_id": ${JSON.stringify(threadId)}`);
-  return hits[0] ?? null;
+  for (const taskId of await scanMetadataFiles(`"thread_id": ${JSON.stringify(threadId)}`)) {
+    const metadata = await loadMetadata(taskId);
+    if (metadata && taskBotKey(metadata) === botKey) return taskId;
+  }
+  return null;
+}
+
+/**
+ * The bots with a task on a Slack thread, and the thread's owner: the bot whose task was addressed or posted
+ * there last. A task without `engaged_at` (made before it was recorded) counts as oldest.
+ */
+export async function findThreadBots(
+  threadId: string,
+): Promise<{ bots: string[]; owner: string | undefined }> {
+  const onThread: TaskMetadata[] = [];
+  for (const runtime of activeTasks.values()) {
+    if (threadEntries(runtime.metadata, threadId).length > 0) onThread.push(runtime.metadata);
+  }
+  await ensureSessionsDir();
+  for (const taskId of await scanMetadataFiles(`"thread_id": ${JSON.stringify(threadId)}`)) {
+    if (activeTasks.has(taskId)) continue;
+    const metadata = await loadMetadata(taskId);
+    if (metadata && threadEntries(metadata, threadId).length > 0) onThread.push(metadata);
+  }
+
+  let owner: string | undefined;
+  let ownerEngagedAt = -Infinity;
+  for (const metadata of onThread) {
+    const engagedAt = Math.max(
+      ...threadEntries(metadata, threadId).map((ch) => ch.engaged_at ?? -Infinity),
+    );
+    if (owner === undefined || engagedAt > ownerEngagedAt) {
+      owner = taskBotKey(metadata);
+      ownerEngagedAt = engagedAt;
+    }
+  }
+  return { bots: [...new Set(onThread.map(taskBotKey))], owner };
+}
+
+function threadEntries(metadata: TaskMetadata, threadId: string): SlackChannel[] {
+  return Object.values(metadata.channels).filter(
+    (ch): ch is SlackChannel => ch.type === 'slack' && ch.thread_id === threadId,
+  );
 }
 
 /**
@@ -740,7 +786,7 @@ export async function findTaskByBranch(githubRepo: string, branch: string): Prom
 }
 
 /**
- * Has any task muted this exact Slack thread? A mute is stored on the task that
+ * Has a task of this bot muted this exact Slack thread? A mute is stored on the task that
  * took it, so a per-task check can't see one taken elsewhere: on 2026-08-05 one
  * task was told to leave a #backend-dev thread while a second task went on
  * posting into it.
@@ -750,12 +796,16 @@ export async function findTaskByBranch(githubRepo: string, branch: string): Prom
  * a mute as closing its whole channel would lock Archie out of the channels bug
  * reports arrive in.
  */
-export async function isThreadMuted(channelId: string, threadTs: string): Promise<boolean> {
+export async function isThreadMuted(
+  channelId: string,
+  threadTs: string,
+  botKey: string,
+): Promise<boolean> {
   try {
-    // A Slack thread belongs to at most one task — that's the routing model, and
+    // A Slack thread belongs to at most one task per bot — that's the routing model, and
     // findTaskByThread is how the Slack router already resolves it. No second
     // scan of its own.
-    const taskId = await findTaskByThread(threadTs);
+    const taskId = await findTaskByThread(threadTs, botKey);
     if (!taskId) return false;
 
     // Prefer the live instance: a mute taken this turn may not be flushed yet.

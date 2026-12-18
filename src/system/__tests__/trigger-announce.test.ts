@@ -32,6 +32,13 @@ vi.mock('../logger.js', () => ({
 
 import { announceTriggerChange } from '../trigger-scheduler.js';
 import { expectDefined } from '../../test-support/assertions.js';
+import { registerSlackRuntime } from '../../connectors/slack/runtime.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master');
+const ENG = fakeSlackRuntime('eng');
+registerSlackRuntime(MASTER);
+registerSlackRuntime(ENG);
 
 const CHANNEL = 'C0OPS';
 const DM_CHANNEL = 'D0DANA';
@@ -82,11 +89,21 @@ describe('a channel-bound trigger is still announced in its channel', () => {
     await announceTriggerChange(channelTrigger(), 'enabled');
 
     expect(postSlackMessageMock).toHaveBeenCalledTimes(1);
-    const call = expectDefined(postSlackMessageMock.mock.calls[0])[0] as {
+    expect(expectDefined(postSlackMessageMock.mock.calls[0])[0]).toBe(MASTER);
+    const call = expectDefined(postSlackMessageMock.mock.calls[0])[1] as {
       channel: string;
       text: string;
     };
     expect(call.channel).toBe(CHANNEL);
     expect(call.text).toContain('Morning digest');
+  });
+
+  it("posts through the trigger's own bot", async () => {
+    await announceTriggerChange({ ...channelTrigger(), bot: 'eng' }, 'enabled');
+
+    expect(postSlackMessageMock).toHaveBeenCalledWith(
+      ENG,
+      expect.objectContaining({ channel: CHANNEL }),
+    );
   });
 });

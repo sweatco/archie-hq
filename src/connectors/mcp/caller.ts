@@ -1,6 +1,7 @@
 import { z } from 'zod';
-import { getSlackClient, getUserInfo, isInternalMemoryUser } from '../slack/client.js';
+import { getUserInfo, isInternalMemoryUser } from '../slack/client.js';
 import { slackErrorCode } from '../slack/api-errors.js';
+import type { SlackRuntime } from '../slack/runtime.js';
 import { logger } from '../../system/logger.js';
 
 export interface MemberCaller {
@@ -64,10 +65,12 @@ export function readServiceCallers(
 // One MCP ask is several HTTP requests; a member deactivated or made a guest keeps access this long.
 const CALLER_CACHE_TTL_MS = 60_000;
 
-const resolvedCallers = new Map<string, { caller: MemberCaller; expiresAt: number }>();
-
 /** Resolves null when the caller is refused; a Slack failure is an error. */
-export async function resolveCaller(email: string): Promise<MemberCaller | null> {
+export async function resolveCaller(
+  slack: SlackRuntime,
+  email: string,
+): Promise<MemberCaller | null> {
+  const resolvedCallers = slack.caches.mcpCallers;
   const cacheKey = email.trim().toLowerCase();
   const cached = resolvedCallers.get(cacheKey);
   if (cached) {
@@ -75,12 +78,12 @@ export async function resolveCaller(email: string): Promise<MemberCaller | null>
     resolvedCallers.delete(cacheKey);
   }
 
-  const slackUserId = await lookupSlackUserId(email);
+  const slackUserId = await lookupSlackUserId(slack, email);
   if (!slackUserId) return null;
-  const member = await getUserInfo(slackUserId);
-  if (!isInternalMemoryUser(member)) return null;
+  const member = await getUserInfo(slack, slackUserId);
+  if (!isInternalMemoryUser(member, slack.identity.teamId)) return null;
 
-  const dmChannelId = await openDmChannel(slackUserId);
+  const dmChannelId = await openDmChannel(slack, slackUserId);
   const caller: MemberCaller = {
     kind: 'member',
     slackUserId,
@@ -92,9 +95,9 @@ export async function resolveCaller(email: string): Promise<MemberCaller | null>
 }
 
 /** Resolves null when Slack knows no user with that address. */
-async function lookupSlackUserId(email: string): Promise<string | null> {
+async function lookupSlackUserId(slack: SlackRuntime, email: string): Promise<string | null> {
   try {
-    const result = await getSlackClient().users.lookupByEmail({ email });
+    const result = await slack.client.users.lookupByEmail({ email });
     return result.user?.id ?? null;
   } catch (error) {
     if (slackErrorCode(error) === 'users_not_found') return null;
@@ -102,8 +105,8 @@ async function lookupSlackUserId(email: string): Promise<string | null> {
   }
 }
 
-async function openDmChannel(slackUserId: string): Promise<string> {
-  const result = await getSlackClient().conversations.open({ users: slackUserId });
+async function openDmChannel(slack: SlackRuntime, slackUserId: string): Promise<string> {
+  const result = await slack.client.conversations.open({ users: slackUserId });
   const channelId = result.channel?.id;
   if (!channelId) throw new Error(`Slack returned no DM channel for ${slackUserId}`);
   return channelId;

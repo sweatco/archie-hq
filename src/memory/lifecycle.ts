@@ -19,6 +19,8 @@ import type { ExtractionResult, UserRef, ActivityEntry, MemoryUpdate } from './t
 import type { TaskMetadata } from '../types/task.js';
 import { writeTaskSummary } from './task-summaries.js';
 import { classifySlackMemoryScope } from '../connectors/slack/client.js';
+import { slackFor } from '../connectors/slack/runtime.js';
+import { taskBotKey } from '../agents/bots.js';
 import { isAuthorizedMemoryScope, scopeForSlackChannel } from '../tasks/memory-scope.js';
 import { inputUnchecked, taskMayUseItsInput } from '../incoming/access.js';
 
@@ -112,7 +114,7 @@ async function processExtraction(taskId: string): Promise<void> {
   if (!mayWriteForItsInput(metadata)) return;
   const classify = async () =>
     scopeForSlackChannel(
-      await classifySlackMemoryScope(destination.channel_id),
+      await classifySlackMemoryScope(slackFor(taskBotKey(metadata)), destination.channel_id),
       destination.channel_id,
     );
   const scope = await classify();

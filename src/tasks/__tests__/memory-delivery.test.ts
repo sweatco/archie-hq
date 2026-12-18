@@ -30,6 +30,11 @@ vi.mock('../../system/logger.js', () => ({
 
 import { Task } from '../task.js';
 import { authorizeTaskMemory } from '../../memory/tools.js';
+import { registerSlackRuntime } from '../../connectors/slack/runtime.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master');
+registerSlackRuntime(MASTER);
 const TaskCtor = Task as unknown as new (
   taskId: string,
   metadata: TaskMetadata,
@@ -111,6 +116,7 @@ describe('prepareMemoryDelivery', () => {
     const value = task('C1');
     classifyMock.mockResolvedValueOnce({ kind: 'public' });
     await expect(authorizeTaskMemory(value)).resolves.toMatchObject({ allowPublic: true });
+    expect(classifyMock).toHaveBeenCalledWith(MASTER, 'C1');
     classifyMock.mockResolvedValueOnce({ kind: 'none' });
     await expect(authorizeTaskMemory(value)).resolves.toBeNull();
 
@@ -157,6 +163,7 @@ describe('prepareMemoryDelivery', () => {
           channel_name: 'DM with U1',
         }),
       ).resolves.toBeUndefined();
+      expect(getChannelInfoMock).toHaveBeenCalledWith(MASTER, 'D1');
       expect(classifyMock).not.toHaveBeenCalled();
     },
   );

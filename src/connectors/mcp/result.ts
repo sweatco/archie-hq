@@ -7,6 +7,8 @@ import { getTask } from '../../tasks/task.js';
 import type { Task } from '../../tasks/task.js';
 import type { TaskMetadata } from '../../types/task.js';
 import { buildThreadUrl } from '../slack/client.js';
+import { slackIfConfigured } from '../slack/runtime.js';
+import { taskBotKey } from '../../agents/bots.js';
 import type { Caller } from './caller.js';
 
 export type AskState = 'working' | 'waiting_for_approval' | 'idle';
@@ -115,7 +117,9 @@ function threadUrl(metadata: TaskMetadata): string {
   const key = metadata.default_channel;
   const channel = key ? metadata.channels[key] : undefined;
   if (channel?.type !== 'slack') return '';
-  return channel.url ?? buildThreadUrl(channel.channel_id, channel.thread_id) ?? '';
+  if (channel.url !== undefined) return channel.url;
+  const slack = slackIfConfigured(taskBotKey(metadata));
+  return (slack && buildThreadUrl(slack, channel.channel_id, channel.thread_id)) ?? '';
 }
 
 async function readMetadata(taskId: string): Promise<TaskMetadata | null> {

@@ -71,12 +71,12 @@ Key design choices:
 Slack webhook (POST /webhooks/slack)
   --> Slack Bolt event handler (app_mention or message)
     --> routeSlackEvent()          [connectors/slack/events.ts]
-        - discard our own bot messages (bot_id, or our bot user id)
+        - discard messages from Archie's own apps (bot_id, or bot user id)
     --> handleSlackEvent()         [connectors/slack/events.ts]
         - bail out if author is external/guest in a shared channel
         - add :eyes: reaction (remove from previous message in same thread)
         - fetchSlackThread() — full thread history; redaction applied at render time
-        - findTaskByThread(threadId):
+        - findTaskByThread(threadId, botKey) — the receiving app's task; one thread can hold a task per bot:
             existing task -> Task.get() + append() + sendMessage(AGENT_PROMPTS.inboundActivity(entries))
             no task, and (app_mention OR DM OR rootAuthorWasBot), and the thread
               carries >=1 visible message

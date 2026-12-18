@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {
   createFailFastSlackClient,
-  getHomeTeamId,
-  getBotId,
-  getBotUserId,
   postSlackMessage,
   extractMessageContent,
-  isSlackDryRun,
   buildThreadUrl,
   restoreMentions,
   assertSlackMarkdownLength,
 } from '../connectors/slack/client.js';
+import type { WebClient } from '@slack/web-api';
+import { isArchieIdentity, type SlackRuntime } from '../connectors/slack/runtime.js';
 import { exploreBody } from '../connectors/slack/message-body.js';
 import { getActiveTaskIds, getTask } from '../tasks/task.js';
 import type { Delivery, SourceMessage } from './types.js';
@@ -46,6 +44,7 @@ export interface ObservationSlack {
 type Payload = Record<string, unknown>;
 
 export async function normalizeSlackSource(
+  slack: SlackRuntime,
   raw: Payload,
   channel: string,
   context = false,
@@ -54,15 +53,21 @@ export async function normalizeSlackSource(
   const ts = typeof raw.ts === 'string' ? raw.ts : '';
   if (!ts || (typeof raw.user !== 'string' && typeof raw.bot_id !== 'string')) return null;
   // The common renderer receives no attachment bodies, downloads or external-link expansion.
-  const content = await extractMessageContent({ ...raw, files: [], attachments: [] });
+  const content = await extractMessageContent(slack, { ...raw, files: [], attachments: [] });
   return {
     channel,
     thread: typeof raw.thread_ts === 'string' ? raw.thread_ts : ts,
     ts,
     version: edited?.ts ?? ts,
     author: String(raw.user ?? raw.bot_id),
-    text: exploreBody({ ownText: content.text }),
-    own: raw.user === getBotUserId() || (raw.bot_id !== undefined && raw.bot_id === getBotId()),
+    text: exploreBody({ ownText: content.text }, slack.identity.teamId),
+    own:
+      raw.user === slack.identity.botUserId ||
+      (raw.bot_id !== undefined && raw.bot_id === slack.identity.botId) ||
+      isArchieIdentity({
+        user: typeof raw.user === 'string' ? raw.user : undefined,
+        botId: typeof raw.bot_id === 'string' ? raw.bot_id : undefined,
+      }),
     context,
     bot:
       typeof raw.bot_id === 'string' ||
@@ -78,9 +83,13 @@ export interface ProposalSlack extends ObservationSlack {
 }
 
 export class PublicSlack implements ProposalSlack {
-  private readonly client = createFailFastSlackClient(15_000);
+  private readonly client: WebClient;
+  constructor(private readonly slack: SlackRuntime) {
+    this.client = createFailFastSlackClient(slack, 15_000);
+  }
+
   async inspect(channel: string, recipient?: string): Promise<SourceAccess | null> {
-    if (!/^C[A-Z0-9]+$/.test(channel) || !getHomeTeamId()) return null;
+    if (!/^C[A-Z0-9]+$/.test(channel) || !this.slack.identity.teamId) return null;
     const result = await this.client.conversations.info({ channel });
     const c = result.channel;
     if (
@@ -140,7 +149,7 @@ export class PublicSlack implements ProposalSlack {
       : await this.client.conversations.history(args);
     const messages: SourceMessage[] = [];
     for (const raw of page.messages ?? []) {
-      const message = await normalizeSlackSource(raw as Payload, channel);
+      const message = await normalizeSlackSource(this.slack, raw as Payload, channel);
       if (message) messages.push(message);
     }
     return { messages, cursor: page.response_metadata?.next_cursor || undefined };
@@ -151,7 +160,7 @@ export class PublicSlack implements ProposalSlack {
     const user = result.user;
     if (
       !user ||
-      user.team_id !== getHomeTeamId() ||
+      user.team_id !== this.slack.identity.teamId ||
       user.is_restricted !== false ||
       user.is_ultra_restricted !== false ||
       user.is_bot !== false ||
@@ -186,8 +195,8 @@ export class PublicSlack implements ProposalSlack {
   }
 
   send(delivery: Delivery): Promise<string | undefined> {
-    if (isSlackDryRun()) return Promise.resolve(undefined);
-    return postSlackMessage({
+    if (this.slack.dryRun) return Promise.resolve(undefined);
+    return postSlackMessage(this.slack, {
       channel: delivery.channel,
       threadTs: delivery.thread ?? undefined,
       text: delivery.text.replace(/<!(?:channel|here|everyone)>/g, '[group mention]'),
@@ -197,7 +206,7 @@ export class PublicSlack implements ProposalSlack {
   }
 
   async updateProposal(delivery: Delivery, status: string, taskUrl?: string): Promise<void> {
-    if (isSlackDryRun()) return;
+    if (this.slack.dryRun) return;
     if (!delivery.ts) throw new Error('Proposal card has no Slack timestamp');
     const text = restoreMentions(
       `${delivery.text}\n\n${status}${taskUrl ? `\n[Open task](${taskUrl})` : ''}`,
@@ -236,7 +245,7 @@ export class PublicSlack implements ProposalSlack {
           m.metadata?.event_type === 'archie_initiative' &&
           (m.metadata.event_payload as Record<string, unknown> | undefined)?.delivery ===
             delivery.id &&
-          (m.user === getBotUserId() || m.bot_id === getBotId()),
+          (m.user === this.slack.identity.botUserId || m.bot_id === this.slack.identity.botId),
       );
       if (found?.ts) return found.ts;
       cursor = page.response_metadata?.next_cursor || undefined;
@@ -259,7 +268,7 @@ export class PublicSlack implements ProposalSlack {
 
   link(channel: string, thread: string): string {
     return (
-      buildThreadUrl(channel, thread) ??
+      buildThreadUrl(this.slack, channel, thread) ??
       `https://app.slack.com/archives/${channel}/p${thread.replace('.', '')}`
     );
   }

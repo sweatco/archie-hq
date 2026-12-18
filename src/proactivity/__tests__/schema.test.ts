@@ -87,6 +87,32 @@ it('reopens current state without resetting evidence, approvals or unresolved li
   }
 });
 
+it('migrates a version-12 database with its rows intact, which then belong to master', () => {
+  new InitiativeStore(path, 'T1', NOW).close();
+  const old = new DatabaseSync(path);
+  for (const table of ['deliveries', 'matters', 'channels'])
+    old.exec(`ALTER TABLE ${table} DROP COLUMN bot_key`);
+  old.exec(`
+    INSERT INTO channels VALUES ('C1',1,0,'0',NULL,NULL);
+    INSERT INTO matters VALUES ('m1','C1','1.0','{}',1,0);
+    INSERT INTO deliveries(id,channel,text,matters,evidence,digest,state,created,recipient)
+      VALUES ('card','D1','Task suggestion','[]','[]',0,'sent',0,'U1');
+    PRAGMA user_version=12;
+  `);
+  old.close();
+
+  const store = new InitiativeStore(path, 'T1', NOW);
+  try {
+    expect(store['row']('PRAGMA user_version')?.user_version).toBe(SCHEMA_VERSION);
+    for (const table of ['channels', 'matters', 'deliveries'])
+      expect(store['rows'](`SELECT bot_key FROM ${table}`)).toEqual([{ bot_key: null }]);
+    expect(store.delivery('card')).toMatchObject({ channel: 'D1', recipient: 'U1', state: 'sent' });
+    expect(store.deliveryBot('card')).toBe('master');
+  } finally {
+    store.close();
+  }
+});
+
 it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, SCHEMA_VERSION + 1])(
   'rejects unsupported schema %i without changing its data or journal mode',
   (version) => {

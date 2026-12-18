@@ -22,24 +22,24 @@ const HOME_TEAM = 'T_HOME';
 vi.mock('../client.js', () => ({
   initSlackClient: vi.fn(),
   updateMessage: vi.fn().mockResolvedValue(undefined),
-  getBotUserId: vi.fn(),
   fetchSlackThread: vi.fn(),
-  getBotId: vi.fn(),
   addReaction: vi.fn().mockResolvedValue(undefined),
-  setSlackDryRun: vi.fn(),
   getUserInfo: vi.fn(),
   // Faithful classification: external iff a guest or a different team_id than
   // home — the same rule as the real isExternalUser, so "getUserInfo returns a
   // user isExternalUser classifies as external" is exercised end-to-end.
   isExternalUser: vi.fn(
-    (u: { teamId?: string; isRestricted?: boolean; isUltraRestricted?: boolean }) =>
-      Boolean(u?.isRestricted) ||
-      Boolean(u?.isUltraRestricted) ||
-      Boolean(u?.teamId && u.teamId !== HOME_TEAM),
+    (
+      u: { teamId?: string; isRestricted?: boolean; isUltraRestricted?: boolean },
+      homeTeamId: string | null,
+    ) =>
+      Boolean(homeTeamId) &&
+      (Boolean(u?.isRestricted) ||
+        Boolean(u?.isUltraRestricted) ||
+        Boolean(u?.teamId && u.teamId !== homeTeamId)),
   ),
   isChannelShared: vi.fn().mockResolvedValue(false),
   postEphemeral: vi.fn(),
-  getSlackClient: vi.fn(),
   cleanSlackText: vi.fn((s: string) => s),
 }));
 
@@ -90,12 +90,14 @@ import { Task } from '../../../tasks/task.js';
 import { getUserInfo, isExternalUser, addReaction, fetchSlackThread } from '../client.js';
 import { findTaskByThread } from '../../../tasks/persistence.js';
 import { logger } from '../../../system/logger.js';
+import { fakeSlackRuntime } from '../../../test-support/slack-runtime.js';
 
 // Both id shapes Slack issues for an mpim. `G…` is the documented classic shape;
 // `C…` is what a live group DM in the Sweatcoin workspace actually resolves to
 // (is_mpim: true, name `mpdm-…`), which is indistinguishable from a channel by
 // prefix. The guard keys off `event.user`, so neither shape may change the
 // outcome — parametrizing here keeps a future prefix-based shortcut from passing.
+const MASTER = fakeSlackRuntime('master', { identity: { teamId: HOME_TEAM } });
 const GROUP_DM_IDS = ['G0GROUPDM1', 'C0BM7QRSVS4'];
 
 beforeEach(() => {
@@ -125,23 +127,28 @@ describe('mpim external-author bail-out (AC4)', () => {
         it(`${type} from an external author (${label}) on a group DM (${groupDm}) → no task, no reaction, no fetch`, async () => {
           vi.mocked(getUserInfo).mockResolvedValue(info as never);
 
-          await handleSlackEvent({
-            type,
-            channel: groupDm,
-            user: 'U_EXTERNAL',
-            raw: {
+          await handleSlackEvent(
+            MASTER,
+            {
               type,
               channel: groupDm,
               user: 'U_EXTERNAL',
-              text: 'hey archie',
+              raw: {
+                type,
+                channel: groupDm,
+                user: 'U_EXTERNAL',
+                text: 'hey archie',
+                ts: '1700000000.000100',
+              },
               ts: '1700000000.000100',
             },
-            ts: '1700000000.000100',
-          });
+            { triggers: false },
+          );
 
           // The author was resolved and classified as external...
-          expect(vi.mocked(getUserInfo)).toHaveBeenCalledWith('U_EXTERNAL');
+          expect(vi.mocked(getUserInfo)).toHaveBeenCalledWith(MASTER, 'U_EXTERNAL');
           expect(vi.mocked(isExternalUser)).toHaveReturnedWith(true);
+          expect(isExternalUser).toHaveBeenCalledWith(info, HOME_TEAM);
 
           // ...so the handler bailed before any side effect: no ack reaction,
           // no thread fetch, no task lookup, no task creation.
@@ -213,15 +220,20 @@ describe('automatic receipt failures', () => {
       vi.mocked(Task.create, { partial: true }).mockResolvedValue(task);
       vi.mocked(findTaskByThread).mockResolvedValue(botRoot ? null : task.metadata.task_id);
 
-      await handleSlackEvent({
-        type,
-        channel,
-        user: 'U_INTERNAL',
-        ts: timestamp,
-        raw: { type, channel, user: 'U_INTERNAL', text: 'Please investigate.', ts: timestamp },
-      });
+      await handleSlackEvent(
+        MASTER,
+        {
+          type,
+          channel,
+          user: 'U_INTERNAL',
+          ts: timestamp,
+          raw: { type, channel, user: 'U_INTERNAL', text: 'Please investigate.', ts: timestamp },
+        },
+        { triggers: false },
+      );
 
-      expect(addReaction).toHaveBeenCalledExactlyOnceWith(channel, timestamp, 'eyes');
+      expect(addReaction).toHaveBeenCalledExactlyOnceWith(MASTER, channel, timestamp, 'eyes');
+      expect(vi.mocked(fetchSlackThread).mock.calls[0]?.[0]).toBe(MASTER);
       expect(task.append).toHaveBeenCalledWith(thread);
       expect(task.sendMessage).toHaveBeenCalledOnce();
       expect(task.sendMessage).toHaveBeenCalledWith(expect.stringContaining('New message'));

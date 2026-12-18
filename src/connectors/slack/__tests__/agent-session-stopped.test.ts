@@ -3,9 +3,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../client.js', () => ({
   getUserInfo: vi.fn(),
   isExternalUser: vi.fn((u: { isRestricted?: boolean }) => Boolean(u?.isRestricted)),
-  getBotUserId: vi.fn(),
-  getBotId: vi.fn(),
-  getSlackClient: vi.fn(),
 }));
 vi.mock('../status.js', () => ({ setSlackThreadStatus: vi.fn() }));
 vi.mock('../channel-canvas.js', () => ({ ensureChannelCanvas: vi.fn() }));
@@ -26,7 +23,9 @@ import { activeTasks, type Task } from '../../../tasks/task.js';
 import { getUserInfo } from '../client.js';
 import { setSlackThreadStatus } from '../status.js';
 import { findTaskByThread } from '../../../tasks/persistence.js';
+import { fakeSlackRuntime } from '../../../test-support/slack-runtime.js';
 
+const MASTER = fakeSlackRuntime();
 const STOP = { channel: 'D1', thread_ts: '1750000000.000100', user: 'U1' };
 const stop = vi.fn();
 
@@ -44,28 +43,28 @@ beforeEach(() => {
 
 describe('handleAgentSessionStopped', () => {
   it("stops the thread's running task", async () => {
-    await handleAgentSessionStopped(STOP);
-    expect(findTaskByThread).toHaveBeenCalledWith(STOP.thread_ts);
+    await handleAgentSessionStopped(MASTER, STOP);
+    expect(findTaskByThread).toHaveBeenCalledWith(STOP.thread_ts, 'master');
     expect(stop).toHaveBeenCalledOnce();
   });
 
   it('ends the session of a thread with no task', async () => {
     vi.mocked(findTaskByThread).mockResolvedValue(null);
-    await handleAgentSessionStopped(STOP);
-    expect(setSlackThreadStatus).toHaveBeenCalledWith(STOP.channel, STOP.thread_ts, '');
+    await handleAgentSessionStopped(MASTER, STOP);
+    expect(setSlackThreadStatus).toHaveBeenCalledWith(MASTER, STOP.channel, STOP.thread_ts, '');
     expect(stop).not.toHaveBeenCalled();
   });
 
   it('ends the session of a task that is not running', async () => {
     runTask(false);
-    await handleAgentSessionStopped(STOP);
-    expect(setSlackThreadStatus).toHaveBeenCalledWith(STOP.channel, STOP.thread_ts, '');
+    await handleAgentSessionStopped(MASTER, STOP);
+    expect(setSlackThreadStatus).toHaveBeenCalledWith(MASTER, STOP.channel, STOP.thread_ts, '');
     expect(stop).not.toHaveBeenCalled();
   });
 
   it('ignores a stop pressed by an external or guest user', async () => {
     vi.mocked(getUserInfo).mockResolvedValue({ name: 'guest', isRestricted: true } as never);
-    await handleAgentSessionStopped(STOP);
+    await handleAgentSessionStopped(MASTER, STOP);
     expect(stop).not.toHaveBeenCalled();
     expect(setSlackThreadStatus).not.toHaveBeenCalled();
   });

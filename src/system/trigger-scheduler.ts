@@ -19,6 +19,7 @@ import { describeCheck } from '../incoming/filter.js';
 import type { PointerCheck } from '../incoming/types.js';
 import { listTriggers, saveTrigger, deleteTrigger, updateLiveTrigger } from './trigger-store.js';
 import { AGENT_PROMPTS } from '../agents/prompts.js';
+import { botKeyOf } from '../agents/bots.js';
 import { emitEvent } from './event-bus.js';
 import { logger } from './logger.js';
 import { isAppAuthorId } from './trigger-match.js';
@@ -30,6 +31,7 @@ import {
 import { ensureChannelCanvas } from '../connectors/slack/channel-canvas.js';
 import { ensureChannelPins } from '../connectors/slack/channel-pins.js';
 import { formatConversationLabel } from '../connectors/slack/channel-ids.js';
+import { slackFor, slackIfConfigured } from '../connectors/slack/runtime.js';
 
 // ---- Limits / config ----
 
@@ -137,7 +139,7 @@ type TriggerTask = Pick<
   Task,
   'taskId' | 'metadata' | 'append' | 'setMemoryDestination' | 'save' | 'sendMessage'
 >;
-type CreateTriggerTask = () => Promise<TriggerTask>;
+type CreateTriggerTask = (bot: string) => Promise<TriggerTask>;
 
 // ---- Public API ----
 
@@ -233,10 +235,11 @@ export function getEnabledTrigger(id: string): Trigger | undefined {
   return enabledTriggers.get(id);
 }
 
-/** All enabled channel-message triggers bound to / watching a given channel. */
-export function getChannelMessageTriggers(channelId: string): Trigger[] {
+/** All of a bot's enabled channel-message triggers bound to / watching a given channel. */
+export function getChannelMessageTriggers(channelId: string, botKey: string): Trigger[] {
   const out: Trigger[] = [];
   for (const trigger of enabledTriggers.values()) {
+    if (botKeyOf(trigger.bot) !== botKey) continue;
     if (
       trigger.conditions.some((c) => c.type === 'channel_message' && c.channel_id === channelId)
     ) {
@@ -442,7 +445,7 @@ export async function fireTrigger(
     return;
   }
 
-  const task = await createTask();
+  const task = await createTask(botKeyOf(trigger.bot));
   task.metadata.triggered_by = trigger.id;
 
   // Wire delivery. A message fire ingests the triggering thread, which links it as the default channel and
@@ -524,7 +527,7 @@ export async function fireTrigger(
   // The `.catch` is deliberate rather than defensive: a canvas or pins scan is context, and a failed scan
   // must never cost the fire itself — a scheduled run that silently does not happen is far worse than one
   // that runs with a stale brief.
-  if (scanChannelId) await refreshHomeContext(scanChannelId, trigger.id);
+  if (scanChannelId) await refreshHomeContext(trigger, scanChannelId);
 
   logger.system(`Trigger ${trigger.id} fired (${context.kind}) → task ${task.taskId}`);
   await task.sendMessage(AGENT_PROMPTS.triggered(seed, reason));
@@ -538,7 +541,11 @@ export async function fireTrigger(
 async function boundChannelReachable(
   trigger: Trigger,
   pause: () => Promise<unknown>,
-  reachable: (channelId: string) => Promise<boolean> = isChannelReachable,
+  reachable: (channelId: string) => Promise<boolean> = async (channelId) => {
+    // Without Slack the channel cannot be checked, which counts as unreachable.
+    const slack = slackIfConfigured(botKeyOf(trigger.bot));
+    return slack ? isChannelReachable(slack, channelId) : false;
+  },
 ): Promise<boolean> {
   if (trigger.binding.type !== 'channel') return true;
   if (await reachable(trigger.binding.channel_id)) return true;
@@ -560,14 +567,18 @@ function homedDelivery(binding: TriggerBinding): string {
   return `You have no thread yet. Your first post_to_user opens this task's own thread in ${formatConversationLabel(binding.channel_name)}, and every message after that goes into that same thread. Until then you cannot post anywhere else.`;
 }
 
-async function refreshHomeContext(channelId: string, triggerId: string): Promise<void> {
-  await Promise.all([ensureChannelCanvas(channelId), ensureChannelPins(channelId)]).catch((err) =>
+async function refreshHomeContext(trigger: Trigger, channelId: string): Promise<void> {
+  try {
+    // Resolved in here: without the trigger's Slack app a scan is skipped like a failed one.
+    const slack = slackFor(botKeyOf(trigger.bot));
+    await Promise.all([ensureChannelCanvas(slack, channelId), ensureChannelPins(slack, channelId)]);
+  } catch (err) {
     logger.warn(
       'trigger-scheduler',
-      `Failed to refresh standing context for home channel ${channelId} on trigger ${triggerId}`,
+      `Failed to refresh standing context for home channel ${channelId} on trigger ${trigger.id}`,
       err,
-    ),
-  );
+    );
+  }
 }
 
 // ---- Event firing ----
@@ -607,7 +618,8 @@ export async function fireEvent(routine: Trigger, fire: EventFire): Promise<Fire
         stored.status = 'paused';
       }),
     async (channelId) => {
-      const channel = await channelReachability(channelId);
+      const slack = slackIfConfigured(botKeyOf(routine.bot));
+      const channel = slack ? await channelReachability(slack, channelId) : 'unknown';
       // Thrown, so the handoff retries: a lookup that failed says nothing about the channel.
       if (channel === 'unknown')
         throw new Error(`Could not check channel ${channelId} for trigger ${routine.id}`);
@@ -639,6 +651,7 @@ export async function fireEvent(routine: Trigger, fire: EventFire): Promise<Fire
   const task = await fire.prepare({
     taskId,
     origin: fire.origin,
+    bot: botKeyOf(routine.bot),
     triggerId: routine.id,
     inputId: fire.inputId,
     binding: routine.binding,
@@ -651,7 +664,7 @@ export async function fireEvent(routine: Trigger, fire: EventFire): Promise<Fire
   });
   await task.prepareTriggerDelivery(routine.binding);
   if (routine.binding.type === 'channel')
-    await refreshHomeContext(routine.binding.channel_id, routine.id);
+    await refreshHomeContext(routine, routine.binding.channel_id);
 
   const stop = await fire.whyStop();
   if (stop) return skipped(stop);
@@ -709,7 +722,7 @@ export async function announceTriggerChange(
       break;
   }
   try {
-    await postToBinding(trigger.binding, text);
+    await postToBinding(trigger, text);
   } catch (err) {
     logger.warn('trigger-scheduler', `Failed to announce ${change} for ${trigger.id}`, err);
   }
@@ -920,16 +933,16 @@ export function describeTrigger(trigger: Trigger): string {
 /**
  * Post a plain message to a trigger's binding.
  */
-async function postToBinding(binding: TriggerBinding, text: string): Promise<void> {
-  const channel = binding.channel_id;
-  await postSlackMessage({ channel, text });
+async function postToBinding(trigger: Trigger, text: string): Promise<void> {
+  const channel = trigger.binding.channel_id;
+  await postSlackMessage(slackFor(botKeyOf(trigger.bot)), { channel, text });
 }
 
 /** Best-effort DM to a trigger's creator (used for cap/failure notices). */
 async function notifyCreator(trigger: Trigger, text: string): Promise<void> {
   if (!trigger.created_by || trigger.created_by === 'unknown') return; // no known human to DM
   try {
-    await postSlackMessage({ channel: trigger.created_by, text });
+    await postSlackMessage(slackFor(botKeyOf(trigger.bot)), { channel: trigger.created_by, text });
   } catch (err) {
     logger.warn('trigger-scheduler', `Failed to notify creator of ${trigger.id}`, err);
   }

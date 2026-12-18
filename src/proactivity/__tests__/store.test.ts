@@ -159,6 +159,14 @@ describe('observation memory', () => {
     expect(store.snapshot('C1', matter.thread)).toBeNull();
   });
 
+  it('records master as the bot of a new channel, matter and delivery', () => {
+    const matter = populate();
+    store.enqueueDelivery(delivery('card', matter));
+    for (const table of ['channels', 'matters', 'deliveries'])
+      expect(store['rows'](`SELECT bot_key FROM ${table}`)).toEqual([{ bot_key: 'master' }]);
+    expect(store.deliveryBot('card')).toBe('master');
+  });
+
   it('rejects late extraction and citations from other source threads', () => {
     store.record(message(), NOW);
     const snapshot = expectDefined(store.snapshot('C1', message().thread));

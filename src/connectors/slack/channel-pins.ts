@@ -7,6 +7,7 @@
  */
 import { logger } from '../../system/logger.js';
 import { getUserInfo, isExternalUser, listChannelPins } from './client.js';
+import type { SlackRuntime } from './runtime.js';
 import {
   loadChannelStore,
   updateChannelStore,
@@ -50,14 +51,14 @@ const DEFERRED_DIGEST = '';
  *
  * Runs on the Slack event path, so it must never throw.
  */
-export async function ensureChannelPins(channelId: string): Promise<void> {
+export async function ensureChannelPins(slack: SlackRuntime, channelId: string): Promise<void> {
   if (channelId.startsWith('D')) return;
 
   try {
     const pre = await loadChannelStore(channelId);
     if (pre && Date.now() - (pre.pinsCheckedAt ?? 0) < PINS_TTL_MS) return;
 
-    const items = await listChannelPins(channelId);
+    const items = await listChannelPins(slack, channelId);
     // null = the pins lookup failed. Reconciling against it would read as "every pin
     // was removed" and blank the channel's standing index. Leave the store untouched —
     // `pinsCheckedAt` stays put too, so the next event retries immediately rather than
@@ -82,8 +83,11 @@ export async function ensureChannelPins(channelId: string): Promise<void> {
       if (hit !== undefined) return hit;
       let resolved: { external: boolean; realName: string } | null = null;
       try {
-        const info = await getUserInfo(userId);
-        resolved = { external: isExternalUser(info), realName: info.realName };
+        const info = await getUserInfo(slack, userId);
+        resolved = {
+          external: isExternalUser(info, slack.identity.teamId),
+          realName: info.realName,
+        };
       } catch {
         resolved = null;
       }
@@ -113,7 +117,7 @@ export async function ensureChannelPins(channelId: string): Promise<void> {
       // the block's note tells the agent to open the real thing before acting.
       const bot = item.botId
         ? {
-            external: isExternalUser({ teamId: item.teamId }),
+            external: isExternalUser({ teamId: item.teamId }, slack.identity.teamId),
             realName: `${item.botName || 'app'} (app)`,
           }
         : null;
@@ -163,7 +167,8 @@ export async function ensureChannelPins(channelId: string): Promise<void> {
       // Render the pin through the one module that turns a Slack message into agent-facing text, so an app post, a workflow card or an unfurl indexes from its real body rather than an empty legacy `text`. `listChannelPins` hands the parts out structured precisely so this render happens here: `message-body.ts` imports from `client.js`, and this file imports `listChannelPins` from it, so rendering inside the client would close a cycle.
       //
       // `pinBody` owns both of the pin path's rendering decisions — reactions excluded so they cannot destabilise the digest below, and unredacted because the two-principal gate above already dropped anything externally authored or externally pinned. Keeping them inside that function is what stops this call site from becoming a second place that answers the redaction question.
-      const sourceText = (item.kind === 'message' ? pinBody(item) : item.fileName) ?? '';
+      const sourceText =
+        (item.kind === 'message' ? pinBody(item, slack.identity.teamId) : item.fileName) ?? '';
       const digest = digestOf(normalisePinText(sourceText));
 
       // Same text as last scan → same one-liner, and no model call. The digest changes

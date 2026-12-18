@@ -12,7 +12,7 @@ Collection starts at the first successful enablement and preserves that watermar
 
 Edits, deletions and access loss invalidate dependent evidence and unsent messages in a transaction. Access loss is also taken from a message event's channel type and from Slack's archive and private-conversion notices, without asking Slack. Processing generations reject stale model results. A process lease and fenced job leases prevent concurrent workers from applying the same work. Missing history, overflow and incomplete pagination remain visible coverage gaps until collection repairs them.
 
-Schema creation belongs to `persistence/schema.ts`. New installations create schema 12; restarts preserve evidence, watermark, approvals, deliveries and charges. There are no upgrade migrations. Older schemas, unknown nonempty databases, wrong workspaces and newer schemas are rejected without changing their data. Archived test databases belong with their original binaries and evidence.
+Schema creation belongs to `persistence/schema.ts`. New installations create schema 12 and then apply one migration step per later version, so they end at schema 13; a schema 12 database reaches 13 the same way. Records carry a `bot_key`, and a row without one is master's. Restarts preserve evidence, watermark, approvals, deliveries and charges. Schemas older than 12, unknown nonempty databases, wrong workspaces and newer schemas are rejected without changing their data. Archived test databases belong with their original binaries and evidence.
 
 ## Analysis and delivery
 

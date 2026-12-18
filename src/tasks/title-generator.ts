@@ -41,13 +41,17 @@ Respond with JSON only.`;
 /**
  * Render the thread as a transcript for the title generator. Per-message redaction matches what the agent sees in knowledge.log — parity comes from sharing `messageBody`, which applies the same redaction policy and the same body rendering as ingestion, rather than from this file re-deriving either.
  */
-function buildTranscript(thread: SlackThread): { transcript: string; hasUsableContent: boolean } {
+function buildTranscript(
+  thread: SlackThread,
+  homeTeamId: string | null,
+): { transcript: string; hasUsableContent: boolean } {
   const lines: string[] = [];
   let hasUsableContent = false;
+  const redaction = { shared: thread.shared, homeTeamId };
 
   for (const msg of thread.messages) {
-    const redacted = shouldRedact(msg, thread);
-    const body = messageBody(msg, thread);
+    const redacted = shouldRedact(msg, redaction);
+    const body = messageBody(msg, redaction);
     const author = redacted ? 'external' : msg.user.realName;
     lines.push(`[${author}]: ${body}`);
     if (!redacted && body.trim() !== '' && body !== REDACTION_PLACEHOLDER) {
@@ -90,9 +94,12 @@ function cleanTitle(raw: string): string | null {
  * Returns null on any failure (network error, malformed output, empty result,
  * fully-redacted input).
  */
-export async function generateTaskTitle(thread: SlackThread): Promise<string | null> {
+export async function generateTaskTitle(
+  thread: SlackThread,
+  homeTeamId: string | null,
+): Promise<string | null> {
   try {
-    const { transcript, hasUsableContent } = buildTranscript(thread);
+    const { transcript, hasUsableContent } = buildTranscript(thread, homeTeamId);
     if (!hasUsableContent) {
       return null;
     }
@@ -154,7 +161,7 @@ Respond with JSON only.`;
 
 /** Best-effort: sets the task's title and, for a DM, the Slack session name. */
 export async function generateTitleAndSync(task: Task, thread: SlackThread): Promise<void> {
-  const title = await generateTaskTitle(thread);
+  const title = await generateTaskTitle(thread, task.slack.identity.teamId);
   if (!title) return;
 
   task.metadata.title = title;

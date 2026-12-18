@@ -105,11 +105,11 @@ Each task gets its own `Task` instance holding one message queue, one agent hand
    → connectors/slack/events.ts receives via Slack Bolt
 
 2. Route filters
-   → routeSlackEvent() discards our own bot messages; external/guest authors
+   → routeSlackEvent() discards messages from Archie's own apps; external/guest authors
      are skipped in handleSlackEvent() before any task work
 
 3. Deterministic thread→task lookup
-   → findTaskByThread(threadId): if a task is linked to this thread, route to it
+   → findTaskByThread(threadId, botKey): if a task of the receiving bot is linked to this thread, route to it
      (Task.get → append → sendMessage with AGENT_PROMPTS.inboundActivity(entries))
    → Otherwise start a new task if it is an @mention, a DM, or a human reply to a
      thread Archie itself started (rootAuthorWasBot), AND the fetched thread

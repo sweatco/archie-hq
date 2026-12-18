@@ -270,6 +270,16 @@ describe('owner-approved proposal handoff', () => {
   });
 
   it.each([
+    { stored: null, bot: 'master' },
+    { stored: 'engineering', bot: 'engineering' },
+  ])("prepares the task for the delivery's bot ($stored)", async ({ stored, bot }) => {
+    const delivery = await presented();
+    store['run']('UPDATE deliveries SET bot_key=? WHERE id=?', stored, delivery.id);
+    await handoff.approve('U_OWNER', delivery.id, expectDefined(delivery.proposal).version);
+    expect(vi.mocked(tasks.prepare).mock.calls[0][0].bot).toBe(bot);
+  });
+
+  it.each([
     {
       name: 'the complete live-test request, including its final restrictions',
       messages: [

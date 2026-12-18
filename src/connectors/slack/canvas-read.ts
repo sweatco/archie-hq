@@ -14,6 +14,7 @@ import {
   fetchSlackFileBody,
   type SlackFileInfo,
 } from './client.js';
+import type { SlackRuntime } from './runtime.js';
 import { canvasHtmlToMarkdown } from './canvas-markdown.js';
 
 export interface CanvasRead {
@@ -30,14 +31,15 @@ export interface CanvasRead {
  * failure.
  */
 export async function readCanvas(
+  slack: SlackRuntime,
   fileId: string,
   info?: SlackFileInfo | null,
 ): Promise<CanvasRead | null> {
-  const fi = info ?? (await getSlackFileInfo(fileId));
+  const fi = info ?? (await getSlackFileInfo(slack, fileId));
   const url = fi?.url_private_download || fi?.url_private;
   if (!fi || !url) return null;
   try {
-    const html = await fetchSlackFileBody(url);
+    const html = await fetchSlackFileBody(slack, url);
     const { markdown, fileIds } = canvasHtmlToMarkdown(html);
     // The converter emits mentions in native Slack syntax; resolve them to the
     // `<@ID:Real Name>` / `#<ID:name>` form the rest of the system uses, so a
@@ -47,7 +49,7 @@ export async function readCanvas(
     // whole canvas body.
     let resolved = markdown;
     try {
-      resolved = await cleanSlackText(markdown);
+      resolved = await cleanSlackText(slack, markdown);
     } catch (err) {
       logger.warn(
         'canvas-read',

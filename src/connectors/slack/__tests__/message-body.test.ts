@@ -7,13 +7,16 @@
 import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('../client.js', () => ({
-  isExternalUser: (user: {
-    teamId?: string;
-    isRestricted?: boolean;
-    isUltraRestricted?: boolean;
-  }) => {
+  isExternalUser: (
+    user: {
+      teamId?: string;
+      isRestricted?: boolean;
+      isUltraRestricted?: boolean;
+    },
+    homeTeamId: string | null,
+  ) => {
     if (user.isRestricted || user.isUltraRestricted) return true;
-    if (user.teamId && user.teamId !== 'T_HOME') return true;
+    if (user.teamId && user.teamId !== homeTeamId) return true;
     return false;
   },
   extractMessageContent: vi.fn(),
@@ -23,7 +26,10 @@ import { renderMessageBody } from '../message-body.js';
 
 describe('renderMessageBody', () => {
   it('renders plain message text with no attachments', () => {
-    const out = renderMessageBody({ ownText: 'hello world' }, { redacted: false });
+    const out = renderMessageBody(
+      { ownText: 'hello world' },
+      { redacted: false, homeTeamId: 'T_HOME' },
+    );
     expect(out).toBe('hello world');
   });
 
@@ -41,7 +47,7 @@ describe('renderMessageBody', () => {
           },
         ],
       },
-      { redacted: false },
+      { redacted: false, homeTeamId: 'T_HOME' },
     );
     expect(out).toBe('see file\n  [Attachments: a.txt (/p/a.txt)]');
   });
@@ -55,7 +61,7 @@ describe('renderMessageBody', () => {
           { name: 'eyes', count: 1 },
         ],
       },
-      { redacted: false },
+      { redacted: false, homeTeamId: 'T_HOME' },
     );
     expect(out).toBe('nice\n  [Reactions: :thumbsup: ×3, :eyes:]');
   });
@@ -75,7 +81,7 @@ describe('renderMessageBody', () => {
         ],
         reactions: [{ name: 'tada', count: 1 }],
       },
-      { redacted: false },
+      { redacted: false, homeTeamId: 'T_HOME' },
     );
     expect(out).toBe('see file\n  [Attachments: a.txt (/p/a.txt)]\n  [Reactions: :tada:]');
   });
@@ -86,7 +92,7 @@ describe('renderMessageBody', () => {
         ownText: 'should not appear',
         attachments: [{ text: 'also hidden' }],
       },
-      { redacted: true },
+      { redacted: true, homeTeamId: 'T_HOME' },
     );
     expect(out).toBe('[redacted: external participant in shared channel]');
   });
@@ -107,7 +113,7 @@ describe('renderMessageBody', () => {
           },
         ],
       },
-      { redacted: false },
+      { redacted: false, homeTeamId: 'T_HOME' },
     );
     expect(out).toBe(
       'check this out\n[forwarded from <@UEXT:External Person> — external, team T_OTHER]\nexternal content body',
@@ -129,7 +135,7 @@ describe('renderMessageBody', () => {
           },
         ],
       },
-      { redacted: false },
+      { redacted: false, homeTeamId: 'T_HOME' },
     );
     // top, second ext (folded inline), then forwarded block for first
     expect(out).toBe(
@@ -143,7 +149,7 @@ describe('renderMessageBody', () => {
         ownText: '',
         attachments: [{ text: 'inline body' }],
       },
-      { redacted: false },
+      { redacted: false, homeTeamId: 'T_HOME' },
     );
     expect(out).toBe('inline body');
   });
@@ -159,7 +165,7 @@ describe('renderMessageBody', () => {
           },
         ],
       },
-      { redacted: false },
+      { redacted: false, homeTeamId: 'T_HOME' },
     );
     expect(out).toBe('top\n[forwarded from <@UG:G> — external]\nguest content');
   });
@@ -179,7 +185,7 @@ describe('renderMessageBody', () => {
         ],
         reactions: [{ name: 'tada', count: 2 }],
       },
-      { redacted: false, includeReactions: false },
+      { redacted: false, includeReactions: false, homeTeamId: 'T_HOME' },
     );
     // No empty `[Reactions: ]` line — the suffix is absent, everything else identical.
     expect(out).toBe('see file\n  [Attachments: a.txt (/p/a.txt)]');
@@ -200,7 +206,7 @@ describe('renderMessageBody', () => {
         ],
         reactions: [{ name: 'tada', count: 2 }],
       },
-      { redacted: false },
+      { redacted: false, homeTeamId: 'T_HOME' },
     );
     expect(out).toBe('see file\n  [Attachments: a.txt (/p/a.txt)]\n  [Reactions: :tada: ×2]');
   });

@@ -71,6 +71,8 @@ export interface Trigger {
   proposed_in_task?: string;
   /** Slack user ID who approved it (set when status flips pending → enabled) */
   approved_by?: string;
+  /** Bot of the task that proposed it; its fired tasks belong to the same bot. */
+  bot?: string;
   binding: TriggerBinding;
   /** N conditions — any match fires the trigger */
   conditions: TriggerCondition[];

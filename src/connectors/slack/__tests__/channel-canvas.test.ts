@@ -25,8 +25,8 @@ let savedStore: {
 
 vi.mock('../client.js', () => ({
   getChannelCanvasTabs: vi.fn(async () => tabs),
-  getSlackFileInfo: async (id: string) => fileInfos[id] ?? null,
-  getUserInfo: async (id: string) => userInfoImpl(id),
+  getSlackFileInfo: async (_slack: unknown, id: string) => fileInfos[id] ?? null,
+  getUserInfo: async (_slack: unknown, id: string) => userInfoImpl(id),
   isExternalUser: (u: { external?: boolean }) => !!u?.external,
   postSlackMessage: vi.fn(async () => {}),
 }));
@@ -64,6 +64,9 @@ import {
 } from '../channel-canvas.js';
 import { postSlackMessage, getChannelCanvasTabs } from '../client.js';
 import { logger } from '../../../system/logger.js';
+import { fakeSlackRuntime } from '../../../test-support/slack-runtime.js';
+
+const SLACK = fakeSlackRuntime();
 
 const CHANNEL = 'C0123456789';
 
@@ -93,7 +96,7 @@ describe('ensureChannelCanvas — creator classification fails closed', () => {
       throw new Error('rate limited');
     };
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(savedStore?.canvases).toEqual([]);
     expect(postSlackMessage).not.toHaveBeenCalled();
@@ -113,7 +116,7 @@ describe('ensureChannelCanvas — creator classification fails closed', () => {
       throw new Error('rate limited');
     };
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(savedStore?.canvases).toHaveLength(1);
     expect((savedStore?.canvases[0] as { file_id: string }).file_id).toBe('F_CANVAS');
@@ -123,29 +126,30 @@ describe('ensureChannelCanvas — creator classification fails closed', () => {
   it('a canvas without a creator id is not adopted', async () => {
     fileInfos.F_CANVAS = { title: 'Archie Context', updated: 5 };
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(savedStore?.canvases).toEqual([]);
     expect(postSlackMessage).not.toHaveBeenCalled();
   });
 
   it('control: an internal creator is adopted and announced once', async () => {
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(savedStore?.canvases).toHaveLength(1);
     expect(savedStore?.announced['F_CANVAS']).toBe(true);
     expect(postSlackMessage).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(postSlackMessage).mock.calls[0][0]).toMatchObject({ channel: CHANNEL });
+    expect(vi.mocked(postSlackMessage).mock.calls[0][0]).toBe(SLACK);
+    expect(vi.mocked(postSlackMessage).mock.calls[0][1]).toMatchObject({ channel: CHANNEL });
   });
 
   it('control: an external creator is announced as ignored and not stored', async () => {
     userInfoImpl = async () => ({ external: true });
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(savedStore?.canvases).toEqual([]);
     expect(postSlackMessage).toHaveBeenCalledTimes(1);
-    expect((vi.mocked(postSlackMessage).mock.calls[0][0] as { text: string }).text).toContain(
+    expect((vi.mocked(postSlackMessage).mock.calls[0][1] as { text: string }).text).toContain(
       'Not using canvas',
     );
   });
@@ -320,9 +324,9 @@ describe('ensureChannelCanvas — G… (group DM) is not short-circuited like a 
     // Unlike a `D…` id (which returns before touching any tab machinery), a `G…`
     // mpim flows past the D-only guard into getChannelCanvasTabs — the documented
     // no-op-canvas path, which completes without throwing.
-    await expect(ensureChannelCanvas('G_mpim')).resolves.toBeUndefined();
+    await expect(ensureChannelCanvas(SLACK, 'G_mpim')).resolves.toBeUndefined();
 
-    expect(getChannelCanvasTabs).toHaveBeenCalledWith('G_mpim');
+    expect(getChannelCanvasTabs).toHaveBeenCalledWith(SLACK, 'G_mpim');
     expect(savedStore?.canvases).toEqual([]);
     expect(postSlackMessage).not.toHaveBeenCalled();
   });
@@ -348,7 +352,7 @@ describe('ensureChannelCanvas — either name may opt a canvas in', () => {
     tabs = [{ file_id: 'F1', title: 'Archie — Test cavas (x)' }];
     fileInfos = { F1: { title: 'Test cavas', user: 'U_INT', updated: 7 } };
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(savedStore?.canvases).toHaveLength(1);
     // The label is what the channel displays, so it wins for display.
@@ -359,7 +363,7 @@ describe('ensureChannelCanvas — either name may opt a canvas in', () => {
     tabs = [{ file_id: 'F1', title: '' }];
     fileInfos = { F1: { title: 'Archie — bot-test', user: 'U_INT', updated: 7 } };
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(savedStore?.canvases).toHaveLength(1);
     expect((savedStore?.canvases[0] as { title: string }).title).toBe('Archie — bot-test');
@@ -369,7 +373,7 @@ describe('ensureChannelCanvas — either name may opt a canvas in', () => {
     tabs = [{ file_id: 'F1', title: 'Scratch pad' }];
     fileInfos = { F1: { title: 'Test cavas', user: 'U_INT', updated: 7 } };
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(savedStore?.canvases).toEqual([]);
     expect(postSlackMessage).not.toHaveBeenCalled();
@@ -392,7 +396,7 @@ describe('ensureChannelCanvas — announced reconciliation', () => {
     storesByChannel[CHANNEL] = { canvases: [], announced: { F_GONE: true }, checkedAt: 0 };
     tabs = [];
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(savedStore?.announced).toEqual({});
   });
@@ -402,7 +406,7 @@ describe('ensureChannelCanvas — announced reconciliation', () => {
     fileInfos = { F1: { title: 'Archie brief', user: 'U_INT', updated: 7 } };
     storesByChannel[CHANNEL] = { canvases: [], announced: { F1: true }, checkedAt: 0 };
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(savedStore?.announced).toEqual({ F1: true });
     expect(postSlackMessage).not.toHaveBeenCalled(); // no re-announce
@@ -418,7 +422,7 @@ describe('ensureChannelCanvas — announced reconciliation', () => {
     };
     tabs = null;
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(savedStore).toBeNull(); // no write at all
   });
@@ -444,13 +448,13 @@ describe('ensureChannelCanvas — drop announcement', () => {
   });
 
   const droppedText = () =>
-    (vi.mocked(postSlackMessage).mock.calls[0]?.[0] as { text: string } | undefined)?.text ?? '';
+    (vi.mocked(postSlackMessage).mock.calls[0]?.[1] as { text: string } | undefined)?.text ?? '';
 
   it('announces the drop when the tab is removed, naming the last known title', async () => {
     storesByChannel[CHANNEL] = adoptedStore();
     tabs = [];
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(savedStore?.canvases).toEqual([]);
     expect(postSlackMessage).toHaveBeenCalledTimes(1);
@@ -462,7 +466,7 @@ describe('ensureChannelCanvas — drop announcement', () => {
     tabs = [{ file_id: 'F1', title: 'Scratch pad' }];
     fileInfos = { F1: { title: 'Scratch pad', user: 'U_INT', updated: 5 } };
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(savedStore?.canvases).toEqual([]);
     expect(droppedText()).toContain('No longer using canvas *Archie — brief*');
@@ -476,7 +480,7 @@ describe('ensureChannelCanvas — drop announcement', () => {
     fileInfos = { F1: { title: 'Archie — brief', user: 'U_INT', updated: 9 } };
     userInfoImpl = async () => ({ external: true });
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(savedStore?.canvases).toEqual([]);
     expect(savedStore?.announced).toEqual({ F1: true });
@@ -488,7 +492,7 @@ describe('ensureChannelCanvas — drop announcement', () => {
     tabs = [{ file_id: 'F1', title: 'Archie — brief' }];
     fileInfos = { F1: { title: 'Archie — brief', user: 'U_INT', updated: 5 } };
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(savedStore?.canvases).toHaveLength(1);
     expect(postSlackMessage).not.toHaveBeenCalled();
@@ -498,7 +502,7 @@ describe('ensureChannelCanvas — drop announcement', () => {
     storesByChannel[CHANNEL] = adoptedStore();
     tabs = null;
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(savedStore).toBeNull();
     expect(postSlackMessage).not.toHaveBeenCalled();
@@ -532,7 +536,7 @@ describe('ensureChannelCanvas — unchanged canvas makes no extra calls', () => 
       checkedAt: 0,
     };
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(userInfoCalls).toBe(0);
     expect(savedStore?.canvases).toHaveLength(1);
@@ -549,7 +553,7 @@ describe('ensureChannelCanvas — unchanged canvas makes no extra calls', () => 
       checkedAt: 0,
     };
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(userInfoCalls).toBe(1);
   });
@@ -563,7 +567,7 @@ describe('ensureChannelCanvas — unchanged canvas makes no extra calls', () => 
       checkedAt: 0,
     };
 
-    await ensureChannelCanvas(CHANNEL);
+    await ensureChannelCanvas(SLACK, CHANNEL);
 
     expect(userInfoCalls).toBe(1);
     expect((savedStore?.canvases[0] as { updatedTs: number }).updatedTs).toBe(5);

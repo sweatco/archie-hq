@@ -85,6 +85,7 @@ vi.mock('../../connectors/slack/channel-pins.js', () => ({
 import { createCommsMcpServer, createOrchestrationMcpServer } from '../tools.js';
 import type { Agent } from '../agent.js';
 import type { Task } from '../../tasks/task.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
 
 const MANDATE = 'Sergei: "can you flag this in #incidents when you know"';
 
@@ -99,6 +100,8 @@ function makeAgent(): Agent {
 /**
  * `home` gives the task a `home_channel` (the trigger-fired shape); `originChannelId` gives it an actually-linked channel and a `default_channel`. A fired task that has not spoken yet has the first and not the second.
  */
+const TASK_SLACK = fakeSlackRuntime();
+
 function makeTask(opts: { home?: boolean; originChannelId?: string } = {}): Task {
   const channels: Record<string, unknown> = {};
   let default_channel: string | null = null;
@@ -144,6 +147,7 @@ function makeTask(opts: { home?: boolean; originChannelId?: string } = {}): Task
     suspendStatus: vi.fn(),
     setCompletionIntent: vi.fn(),
     getAgentStatus: vi.fn().mockReturnValue([]),
+    slack: TASK_SLACK,
   } as unknown as Task;
 }
 
@@ -234,7 +238,7 @@ describe('post_to_channel waits until the task has a channel of its own', () => 
 
     const out = textOf(await post({ channel: 'CHOME', message: 'aside', mandate: MANDATE }));
 
-    expect(postSlackMessage).toHaveBeenCalledWith({
+    expect(postSlackMessage).toHaveBeenCalledWith(TASK_SLACK, {
       channel: 'CHOME',
       text: 'aside',
       threadTs: undefined,
@@ -248,7 +252,7 @@ describe('post_to_channel waits until the task has a channel of its own', () => 
 
     const out = textOf(await post({ channel: 'C123', message: 'heads up', mandate: MANDATE }));
 
-    expect(postSlackMessage).toHaveBeenCalledWith({
+    expect(postSlackMessage).toHaveBeenCalledWith(TASK_SLACK, {
       channel: 'C123',
       text: 'heads up',
       threadTs: undefined,

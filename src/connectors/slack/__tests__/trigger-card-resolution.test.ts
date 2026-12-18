@@ -84,16 +84,12 @@ const { updateMessage } = vi.hoisted(() => ({
 vi.mock('../client.js', () => ({
   initSlackClient: vi.fn(),
   updateMessage,
-  getBotUserId: vi.fn().mockReturnValue('U_BOT'),
   fetchSlackThread: vi.fn(),
-  getBotId: vi.fn().mockReturnValue('B_OURS'),
   addReaction: vi.fn().mockResolvedValue(undefined),
-  setSlackDryRun: vi.fn(),
   getUserInfo: vi.fn(),
   isExternalUser: vi.fn().mockReturnValue(false),
   isChannelShared: vi.fn().mockResolvedValue(false),
   postEphemeral: vi.fn(),
-  getSlackClient: vi.fn(),
   cleanSlackText: vi.fn((s: string) => s),
   extractMessageContent: vi.fn(async () => ({ text: '' })),
 }));
@@ -191,9 +187,14 @@ vi.mock('../../../system/logger.js', () => ({
 }));
 
 import { mountSlackApp } from '../events.js';
-import { postEphemeral } from '../client.js';
+import { initSlackClient, postEphemeral } from '../client.js';
 import { setInputServices } from '../../../incoming/access.js';
 import { expectDefined } from '../../../test-support/assertions.js';
+import { fakeSlackRuntime } from '../../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master', {
+  identity: { botUserId: 'U_BOT', botId: 'B_OURS', teamId: 'T_HOME' },
+});
 
 const TRIGGER_ID = 'trg-20260729-1056-6nd69p';
 
@@ -247,11 +248,13 @@ function cardBlocks(): unknown[] {
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  vi.mocked(initSlackClient).mockResolvedValue(MASTER);
   bolt.actions.clear();
   enableProposedTrigger.mockResolvedValue(null);
   deleteTrigger.mockResolvedValue(undefined);
   findTaskByThread.mockResolvedValue(undefined);
   await mountSlackApp({} as Application, {
+    key: 'master',
     slackBotToken: 'xoxb-test',
     slackAppToken: 'xapp-test',
   });
@@ -461,6 +464,7 @@ describe('approve_trigger — an event routine is approved from the card that wa
     await clickCard(`${TRIGGER_ID}|${DIGEST}`);
 
     expect(postEphemeral).toHaveBeenCalledWith(
+      MASTER,
       'C_THREAD',
       'U_CLICKER',
       'Only a member of this workspace can approve an event routine.',
@@ -554,7 +558,7 @@ describe('approve_trigger — an event routine is approved from the card that wa
     await clickCard(`${TRIGGER_ID}|${DIGEST}`);
 
     expect(postEphemeral).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(postEphemeral).mock.calls[0]?.[2]).toMatch(/is now on/);
+    expect(vi.mocked(postEphemeral).mock.calls[0]?.[3]).toMatch(/is now on/);
   });
 
   it('retires a review card whose proposal was edited into another kind of trigger', async () => {

@@ -11,18 +11,21 @@ const author = { id: 'U1', username: 'ramin', realName: 'Ramin M' };
 
 describe('formatExploreMessages', () => {
   it('renders an attachment-only message instead of an empty body', () => {
-    const out = formatExploreMessages([
-      {
-        user: author,
-        ts: '1786127951.864179',
-        ownText: '',
-        attachments: [
-          {
-            text: '[FIRING:10] StepsConversion (https://grafana.example.com/a)\n**Firing**\nValue: C=1',
-          },
-        ],
-      },
-    ]);
+    const out = formatExploreMessages(
+      [
+        {
+          user: author,
+          ts: '1786127951.864179',
+          ownText: '',
+          attachments: [
+            {
+              text: '[FIRING:10] StepsConversion (https://grafana.example.com/a)\n**Firing**\nValue: C=1',
+            },
+          ],
+        },
+      ],
+      null,
+    );
 
     expect(out).toContain('[FIRING:10] StepsConversion');
     expect(out).toContain('https://grafana.example.com/a');
@@ -30,15 +33,20 @@ describe('formatExploreMessages', () => {
   });
 
   it('still renders plain text, files and reactions', () => {
-    const out = formatExploreMessages([
-      {
-        user: author,
-        ts: '2.0',
-        ownText: 'have a look',
-        files: [{ id: 'F1', name: 'shot.png', mimetype: 'image/png', url_private: 'https://x/y' }],
-        reactions: [{ name: 'eyes', count: 2 }],
-      },
-    ]);
+    const out = formatExploreMessages(
+      [
+        {
+          user: author,
+          ts: '2.0',
+          ownText: 'have a look',
+          files: [
+            { id: 'F1', name: 'shot.png', mimetype: 'image/png', url_private: 'https://x/y' },
+          ],
+          reactions: [{ name: 'eyes', count: 2 }],
+        },
+      ],
+      null,
+    );
 
     expect(out).toContain('have a look');
     expect(out).toContain('shot.png');
@@ -56,13 +64,16 @@ describe('formatExploreMessages', () => {
       teamId: 'T_OTHER',
       isRestricted: true,
     };
-    const out = formatExploreMessages([
-      {
-        user: external,
-        ts: '3.0',
-        ownText: 'shipping the integration on Friday',
-      },
-    ]);
+    const out = formatExploreMessages(
+      [
+        {
+          user: external,
+          ts: '3.0',
+          ownText: 'shipping the integration on Friday',
+        },
+      ],
+      null,
+    );
 
     expect(out).toContain('shipping the integration on Friday');
     expect(out).not.toContain('[redacted:');

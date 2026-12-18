@@ -9,9 +9,9 @@ const f = vi.hoisted(() => ({
 vi.mock('../../connectors/slack/client.js', async (original) => ({
   ...(await original<typeof import('../../connectors/slack/client.js')>()),
   createFailFastSlackClient: () => ({ chat: { update: f.update } }),
-  isSlackDryRun: () => false,
 }));
 import { PublicSlack } from '../slack.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
 
 const delivery: Delivery = {
   id: 'card',
@@ -32,7 +32,7 @@ beforeEach(() => {
 });
 describe('proposal card replacement', () => {
   it('replaces all old actions while retaining proposal, sources and budget, then supplies an Open task link', async () => {
-    const slack = new PublicSlack();
+    const slack = new PublicSlack(fakeSlackRuntime());
     await slack.updateProposal(delivery, 'Starting… Approval saved.');
     await slack.updateProposal(
       delivery,

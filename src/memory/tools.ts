@@ -56,7 +56,7 @@ export async function authorizeTaskMemory(task: Task): Promise<AuthorizedMemory 
   const destination = metadata.memory_destination;
   if (!destination) return null;
   const scope = scopeForSlackChannel(
-    await classifySlackMemoryScope(destination.channel_id),
+    await classifySlackMemoryScope(task.slack, destination.channel_id),
     destination.channel_id,
   );
   if (!isAuthorizedMemoryScope(destination, scope)) return null;

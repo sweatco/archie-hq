@@ -52,12 +52,8 @@ vi.mock('module', async (importOriginal) => {
 
 vi.mock('../client.js', () => ({
   initSlackClient: vi.fn(),
-  getBotUserId: vi.fn().mockReturnValue('U_BOT'),
-  getBotId: vi.fn().mockReturnValue('B_OURS'),
-  setSlackDryRun: vi.fn(),
   getUserInfo: vi.fn(),
   isExternalUser: vi.fn(),
-  getSlackClient: vi.fn(),
 }));
 vi.mock('../../../system/trigger-scheduler.js', () => ({
   getChannelMessageTriggers: vi.fn().mockReturnValue([]),
@@ -89,10 +85,15 @@ vi.mock('../../../system/logger.js', () => ({
 }));
 
 import { mountSlackApp } from '../events.js';
-import { getUserInfo, isExternalUser } from '../client.js';
+import { getUserInfo, initSlackClient, isExternalUser } from '../client.js';
 import { Task } from '../../../tasks/task.js';
 import { logger } from '../../../system/logger.js';
 import { expectDefined } from '../../../test-support/assertions.js';
+import { fakeSlackRuntime } from '../../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master', {
+  identity: { botUserId: 'U_BOT', botId: 'B_OURS', teamId: 'T_HOME' },
+});
 
 const TASK_ID = 'task-20260101-1823-abc123';
 const CARD = { channel: { id: 'C_THREAD' }, message: { ts: '1722250000.000100' } };
@@ -131,6 +132,7 @@ function cardText(): string {
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  vi.mocked(initSlackClient).mockResolvedValue(MASTER);
   bolt.actions.clear();
   task = makeTask();
   vi.mocked(Task.get).mockResolvedValue(task as never);
@@ -140,6 +142,7 @@ beforeEach(async () => {
   } as never);
   vi.mocked(isExternalUser).mockReturnValue(false);
   await mountSlackApp({} as Application, {
+    key: 'master',
     slackBotToken: 'xoxb-test',
     slackAppToken: 'xapp-test',
   });
@@ -259,13 +262,17 @@ describe('tool call buttons', () => {
 describe('mountSlackApp configuration', () => {
   it('refuses an app token that is not an app-level token', async () => {
     await expect(
-      mountSlackApp({} as Application, { slackBotToken: 'xoxb-test', slackAppToken: 'xoxb-wrong' }),
+      mountSlackApp({} as Application, {
+        key: 'master',
+        slackBotToken: 'xoxb-test',
+        slackAppToken: 'xoxb-wrong',
+      }),
     ).rejects.toThrow('SLACK_APP_TOKEN must start with "xapp-"');
   });
 
   it('requires a signing secret in HTTP mode', async () => {
-    await expect(mountSlackApp({} as Application, { slackBotToken: 'xoxb-test' })).rejects.toThrow(
-      'SLACK_SIGNING_SECRET is required',
-    );
+    await expect(
+      mountSlackApp({} as Application, { key: 'master', slackBotToken: 'xoxb-test' }),
+    ).rejects.toThrow('SLACK_SIGNING_SECRET is required');
   });
 });

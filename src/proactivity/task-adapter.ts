@@ -9,6 +9,7 @@ export interface PreparedTaskInput {
   brief: string;
   evidence?: string;
   destination: { channel: string; thread: string; name: string };
+  bot: string;
 }
 
 export interface ApprovedTaskRuntime {

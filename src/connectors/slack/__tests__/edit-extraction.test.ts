@@ -10,6 +10,7 @@
  * raw payload in, the same rendering as every other inbound message out.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { SlackRuntime } from '../runtime.js';
 
 const slackApi = {
   auth: { test: vi.fn() },
@@ -29,6 +30,7 @@ vi.mock('../../../system/logger.js', () => ({
 
 type ClientModule = typeof import('../client.js');
 let client: ClientModule;
+let slack: SlackRuntime;
 
 beforeEach(async () => {
   vi.clearAllMocks();
@@ -56,7 +58,7 @@ beforeEach(async () => {
     channel: { id: 'C1', name: 'bot-test', is_private: false, is_im: false, is_mpim: false },
   });
   client = await import('../client.js');
-  await client.initSlackClient('xoxb-test');
+  slack = await client.initSlackClient('xoxb-test');
 });
 
 describe('extractMessageContent — the edit path renders like every other path', () => {
@@ -88,7 +90,7 @@ describe('extractMessageContent — the edit path renders like every other path'
       ],
     };
 
-    const { text } = await client.extractMessageContent(edited);
+    const { text } = await client.extractMessageContent(slack, edited);
 
     expect(text).toBe(
       'I am just testing some changes. [BE][CoreExp] Support failed flow for joinable offer ' +
@@ -109,7 +111,7 @@ describe('extractMessageContent — the edit path renders like every other path'
       ],
     };
 
-    const { text, attachments } = await client.extractMessageContent(edited);
+    const { text, attachments } = await client.extractMessageContent(slack, edited);
 
     expect(text).toBe('');
     expect(attachments?.[0].text).toContain('[FIRING:2] DiskFull');
@@ -124,13 +126,13 @@ describe('extractMessageContent — the edit path renders like every other path'
       text: 'ping <@UOTHER> about this',
     };
 
-    const { text } = await client.extractMessageContent(edited);
+    const { text } = await client.extractMessageContent(slack, edited);
 
     expect(text).toBe('ping <@UOTHER:Real UOTHER> about this');
   });
 
   it('returns empty text rather than throwing on a payload it cannot read', async () => {
-    const { text } = await client.extractMessageContent({
+    const { text } = await client.extractMessageContent(slack, {
       type: 'message',
       ts: '4.0',
       blocks: null,
@@ -139,13 +141,18 @@ describe('extractMessageContent — the edit path renders like every other path'
   });
 
   it('asks Slack about no channel when the message mentions none', async () => {
-    await client.extractMessageContent({ type: 'message', ts: '5.0', user: 'UHUMAN', text: 'hi' });
+    await client.extractMessageContent(slack, {
+      type: 'message',
+      ts: '5.0',
+      user: 'UHUMAN',
+      text: 'hi',
+    });
     expect(slackApi.conversations.info).not.toHaveBeenCalled();
   });
 
   it('resolves only the channel a message mentions', async () => {
     slackApi.conversations.info.mockResolvedValue({ ok: true, channel: { name: 'general' } });
-    const { text } = await client.extractMessageContent({
+    const { text } = await client.extractMessageContent(slack, {
       type: 'message',
       ts: '6.0',
       user: 'UHUMAN',
@@ -159,7 +166,7 @@ describe('extractMessageContent — the edit path renders like every other path'
     slackApi.conversations.replies.mockResolvedValue({
       messages: [{ type: 'message', ts: '7.0', user: 'UHUMAN', text: 'moving to <#C1>' }],
     });
-    const thread = await client.fetchSlackThread('C1', '7.0', '7.0');
+    const thread = await client.fetchSlackThread(slack, 'C1', '7.0', '7.0');
     expect(thread.messages[0].ownText).toBe('moving to #<C1:bot-test>');
   });
 });

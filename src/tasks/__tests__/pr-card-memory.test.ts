@@ -34,6 +34,13 @@ vi.mock('../../system/logger.js', () => ({
 
 import { Task } from '../task.js';
 import { expectDefined } from '../../test-support/assertions.js';
+import { registerSlackRuntime } from '../../connectors/slack/runtime.js';
+import { fakeSlackRuntime } from '../../test-support/slack-runtime.js';
+
+const MASTER = fakeSlackRuntime('master');
+const ENG = fakeSlackRuntime('eng');
+registerSlackRuntime(MASTER);
+registerSlackRuntime(ENG);
 
 const TaskCtor = Task as unknown as new (
   taskId: string,
@@ -66,6 +73,7 @@ function newTask(): Task {
     'task-1',
     {
       task_id: 'task-1',
+      bot: 'eng',
       channels: {
         'slack:C07CHANNEL:100.0': {
           type: 'slack',
@@ -120,6 +128,15 @@ describe('PR-card memory audience checks', () => {
     expect(
       expectDefined(vi.mocked(task.prepareMemoryDelivery).mock.invocationCallOrder[0]),
     ).toBeLessThan(expectDefined(postInteractiveToThread.mock.invocationCallOrder[0]));
+    // The task belongs to bot `eng`, so its card goes through eng's app, not master's.
+    expect(deleteMessage).toHaveBeenCalledWith(ENG, 'C07CHANNEL', '90.0');
+    expect(postInteractiveToThread).toHaveBeenCalledWith(
+      ENG,
+      'C07CHANNEL',
+      '100.0',
+      expect.any(String),
+      expect.any(Array),
+    );
   });
 
   it('classifies the destination before an in-place card update', async () => {
@@ -131,5 +148,12 @@ describe('PR-card memory audience checks', () => {
     expect(
       expectDefined(vi.mocked(task.prepareMemoryDelivery).mock.invocationCallOrder[0]),
     ).toBeLessThan(expectDefined(updateMessage.mock.invocationCallOrder[0]));
+    expect(updateMessage).toHaveBeenCalledWith(
+      ENG,
+      'C07CHANNEL',
+      '90.0',
+      expect.any(String),
+      expect.any(Array),
+    );
   });
 });
