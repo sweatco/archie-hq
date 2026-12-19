@@ -2,7 +2,7 @@
 
 Incoming events let a system other than Slack or GitHub tell Archie that something happened. A sender posts a JSON webhook to a callback URL. Archie authenticates it, records it durably, and later hands it to whatever acts on it.
 
-**Status:** the receiver, the inbox, the dispatcher and event routines are implemented behind `ARCHIE_INCOMING_EVENTS`, which is off by default. An event starts a Task only for a routine linked to its input. A person can set a routine up in Slack with new inputs, which they then own, connect a sender, and ask Archie which inputs exist and what became of each delivery. The feature design is in the [incoming events plan](../plans/20261116-incoming-events-shared-receiver.md).
+**Status:** the receiver, the inbox, the dispatcher and event routines are implemented behind `ARCHIE_INCOMING_EVENTS`, which is off by default. An event starts a Task only for a routine linked to its input. A person can set a routine up in Slack with new inputs, manage them from **Setup** on its card, and ask Archie which inputs exist and what became of each delivery. The feature design is in the [incoming events plan](../plans/20261116-incoming-events-shared-receiver.md).
 
 The inbox is in `src/incoming/`. The routine consumer is `src/system/routine-consumer.ts`, beside the trigger code it uses.
 
@@ -17,11 +17,10 @@ No Task, trigger or model code runs on the request path.
 An input is one callback URL with its own secret.
 
 - **State:** `enabled`, `paused` or `deleted`. A deleted input answers `410` and cannot be resumed.
-- **Authentication:** `signed` uses the [Standard Webhooks](https://www.standardwebhooks.com/) headers `webhook-id`, `webhook-timestamp` and `webhook-signature`, with a five-minute tolerance. `bearer` uses `Authorization: Bearer <secret>`, plus an optional `Idempotency-Key`. `url` takes the secret as the last segment of the callback URL, for a sender that accepts nothing but a URL; a proxy in front of Archie may log that URL, so it is the weakest of the three. An input accepts one of the three and refuses the others. A new input is `signed`; its owner changes that under [Settings](#connecting-a-sender).
-- **Filter:** a list of conditions on the event JSON, such as "`/type` equals `meeting.ended`". An event that fails one is recorded as ignored.
-- **Owner:** the Slack user who approved the proposal that created the input. An input the operator made has no owner and is managed from the CLI alone.
-- **Purpose:** a short label for cards and listings, such as "Meeting recordings".
-- **Linked routine:** the one trigger allowed to receive this input's events, by its owner's approval or by the operator. See [Event routines](#event-routines).
+- **Authentication:** `signed` uses the [Standard Webhooks](https://www.standardwebhooks.com/) headers `webhook-id`, `webhook-timestamp` and `webhook-signature`, with a five-minute tolerance. `bearer` uses `Authorization: Bearer <secret>`, plus an optional `Idempotency-Key`. `url` takes the secret as the last segment of the callback URL, for a sender that accepts nothing but a URL; a proxy in front of Archie may log that URL, so it is the weakest of the three. An input accepts one of the three and refuses the others. A new input is `signed`; [Setup](#connecting-a-sender) or the CLI's `auth` changes that.
+- **Owner:** the Slack user who approved the proposal that created the input, or who added it in Setup. It marks the input as made in Slack and does not decide who manages it. An input the operator made has no owner and is managed from the CLI alone.
+- **Purpose:** the input's name in cards and listings, such as "Build finished". Setup and the CLI's `rename` change it.
+- **Linked routine:** the one trigger allowed to receive this input's events, by the approval or Setup that created it, or by the operator. See [Event routines](#event-routines).
 
 The secret is generated on the host and sealed with the [secrets vault](secrets.md) under `SECRETS_DIR/incoming/`. The database holds only a reference to it.
 
@@ -31,7 +30,7 @@ The secret is generated on the host and sealed with the [secrets vault](secrets.
 |---|---|
 | `202` | An event was recorded with its body. Sent only after the commit. |
 | `200` `duplicate` | The same key and content again, with nothing new to do. Carries the original `receipt_id`. |
-| `200` `ignored` | The input is paused, the filter excludes the event, or no consumer wants it. No body is kept. |
+| `200` `ignored` | The input is paused or no consumer wants it. No body is kept. |
 | `409` | The same key with different content. Counted on the original receipt. |
 | `429` | The inbox is full. Nothing was recorded, so the sender should retry. |
 | `401` | The signature or token did not verify. |
@@ -54,7 +53,7 @@ The inbox is its own SQLite file, `WORKDIR/incoming/state.sqlite`, in a director
 
 | Table | Holds |
 |---|---|
-| `inputs` | State, authentication scheme, secret references, filter, linked routines, owner, purpose |
+| `inputs` | State, authentication scheme, secret references, linked routines, owner, purpose, and a `filter` column that is no longer read |
 | `receipts` | One row per event key: digest, outcome, conflict count |
 | `payloads` | The raw body, only while a handoff is pending |
 | `handoffs` | One row per receipt and consumer: state, reason, lease, attempts, reservation, hold |
@@ -93,48 +92,47 @@ Every handoff that ends any way other than `accepted` records why:
 
 ## Event routines
 
-An event routine is an ordinary [trigger](triggers.md) with one to five `incoming_event` conditions, each naming a different input and each with its own optional filter. The routine's binding is where the result goes.
+An event routine is an ordinary [trigger](triggers.md) with one to five `incoming_event` conditions, each naming a different input. Every event an input accepts goes to its routine. The routine's binding is where the result goes.
 
 Two things must hold before a routine receives anything:
 
 - **The conversation approved it.** The routine is proposed and approved in the conversation it delivers to, like any trigger.
 - **It is linked to the input.** The approval links it when the approver may manage the input. Otherwise the operator links it with the CLI. Removing the link is how access is revoked.
 
-An input id appears in the callback URL and in logs, so the id alone grants nothing. An input takes one routine, which gets a Task for each event that passes its filter. A link to a deleted routine does not hold the input: the next link replaces it.
+An input id appears in the callback URL and in logs, so the id alone grants nothing. An input takes one routine, which gets a Task for each event it accepts. A link to a deleted routine does not hold the input: the next link replaces it.
 
-One function, `routineMayUseInput` in `src/incoming/access.ts`, answers "may this routine still use this input?" for every check below. `mayManageInput` in `src/incoming/inputs.ts` answers who may change an input: the operator always, a Slack user only as its owner.
+One function, `routineMayUseInput` in `src/incoming/access.ts`, answers "may this routine still use this input?" for every check below. `mayManageInput` in `src/incoming/inputs.ts` answers who may change an input: the operator always, a Slack user for any input made in Slack. The caller checks that the user is a full member of the workspace.
 
 ### Approving an event routine
 
-A proposal asks for a new input, with a purpose, or names one the operator made. Nothing is written to the inbox, and no key exists, until a person approves.
+A proposal asks for a new input, with a name, or names one the operator made. Nothing is written to the inbox, and no key exists, until a person approves.
 
-The approval card is a review: each source with its owner and filter, the audience and the instructions in full. Its Approve button carries a digest of what the card shows.
+The approval card is a review: what the routine does, where results go and the instructions in full. Its Approve button carries a digest of what the card shows.
 
 | The proposal names | Who approves | Result |
 |---|---|---|
-| A new input | A member of the workspace | The input is created with that person as owner; the routine is enabled and linked |
-| An input someone owns | Anyone | Refused when proposed: an input gets one routine |
+| A new input | A member of the workspace | The input is created as made in Slack; the routine is enabled and linked |
+| An input made in Slack | Anyone | Refused when proposed: an input gets one routine |
 | An operator-made input | A member of the workspace | The routine is enabled; the operator links it |
 | Any | A guest, or a person from another organisation | Refused |
 
 - **A refusal is told to the approver alone.** The card stays, because the right person may still approve it.
-- **An edit retires the earlier card.** The proposal records where its newest review card was posted (`Trigger.review_card`). When an edit posts a new card, the earlier one is rewritten to say it is out of date and loses its buttons. Other triggers keep their earlier cards, as [triggers](triggers.md#while-a-proposal-is-pending) describes.
+- **An edit retires the earlier card.** The routine records where its newest card was posted (`Trigger.review_card`) and keeps it after approval, so a deletion can rewrite it. When an edit posts a new card, the earlier one is rewritten to say it is out of date and loses its buttons. Other triggers keep their earlier cards, as [triggers](triggers.md#while-a-proposal-is-pending) describes.
 - **An outdated card that is still clickable refuses.** That happens when retiring it failed. The digest is compared with the proposal when the button is clicked and again inside the trigger store's lock, so an edit that lands in between is not approved unseen. The click then retires the card.
-- **A new input stays only if its routine was enabled.** The approval creates every new input, then enables the routine. If creating one fails, or the routine is not enabled because a denial, an edit or another click came first, the inputs it created are removed again. A crash between the two steps leaves an input with no routine: its owner deletes it from **Settings**, or the operator from the CLI.
+- **A new input stays only if its routine was enabled.** The approval creates every new input, then enables the routine. If creating one fails, or the routine is not enabled because a denial, an edit or another click came first, the inputs it created are removed again. A crash between the two steps leaves an input with no routine: the operator deletes it with the CLI.
 - **A channel shared with another organisation is refused,** at proposal and at approval. The check is the existing `isChannelShared`, which answers "not shared" when Slack cannot be asked, and it does not run again after approval ([#453](https://github.com/sweatco/archie-hq/issues/453)).
 - **The operator approves through the API** with the same reference. An input it creates has no owner.
-- **After approval, trigger rules apply.** An edit can still change a routine's event filter without the owner ([#452](https://github.com/sweatco/archie-hq/issues/452)). An approved trigger that takes no events cannot be edited into an event routine. A Task that an event started cannot edit or delete any trigger, because the sender's text is in its context; a person asks for that in another thread.
+- **After approval, trigger rules apply.** An edit cannot add a new input; that is done in Setup. An edit that drops an event condition deletes the input made in Slack that it named. An approved trigger that takes no events cannot be edited into an event routine. A Task that an event started cannot edit or delete any trigger, because the sender's text is in its context; a person asks for that in another thread.
 
 The pure parts are in `src/system/routine-review.ts`: the card, the digest and the condition a new input becomes. `src/system/routine-approval.ts` checks the approver and creates and links inputs.
 
 ### Connecting a sender
 
-When an approval links a routine to inputs the approver manages, the approval line keeps a **Settings** button for each, labelled `Settings: <purpose>` when there are several. Everyone in the conversation sees it. The button carries an id only, and each click is checked against the input as it is then: only the owner gets a window, anyone else is told who owns the input, and only they see that.
+Once approved, the routine's card says who approved it and carries one **Setup** button. Everyone in the conversation sees it, and any full member of the workspace may use it; anyone else is told that only a member can. The button carries the routine id only, and each click is checked against the routine as it is then.
 
-**Settings** opens a window with the callback URL, the key behind a **Show key** button, the connection status, **Pause** or **Resume**, **Rotate key** and **Delete**. These do what the CLI's commands do. A rotation replaces the key at once: the old one stops working from the next delivery, and the window shows the new one. The URL is built from `ARCHIE_PUBLIC_URL`; without it the window shows the path alone. A menu sets which of the three ways the input accepts, after a confirmation: deliveries sent the old way are refused from then on. The key stays the same; after leaving **URL** the window suggests a rotation, because the old URL held the key.
+**Setup** opens a window listing the routine's inputs made in Slack, which it calls webhooks; an operator-made input is not listed and stays with the CLI. Each shows its name, connection status, callback URL and key, and a menu to **Rotate key**, **Pause** or **Resume**, and **Delete**. A select sets which of the three ways the input accepts and replaces the key at once; once the input has received a delivery, Slack asks first. Names are edited in place and saved with **Save**; two webhooks of one routine cannot share a name. **Add webhook** adds one, up to five per routine, and **Refresh** reloads the window. **Delete** and **Rotate key** ask first. A rotation replaces the key at once: the old one stops working from the next delivery, and the window shows the new one. The URL is built from `ARCHIE_PUBLIC_URL`; without it the window shows the path alone. Adding or deleting a webhook posts the routine's "updated" notice; the other changes post nothing. Deleting the routine's only webhook deletes the routine.
 
-- **The key is shown to the owner alone,** and only after they ask. A Slack window is visible to the person who opened it, which makes it the one place in Slack a key may appear. The key never reaches model context, a card, an action value or a log. It does pass through Slack.
-- **An owner who is no longer a member of the workspace** is refused the key.
+- **The key is shown to whoever opens Setup.** A Slack window is visible to the person who opened it, which makes it the one place in Slack a key may appear. The key never reaches model context, a card, an action value or a log. It does pass through Slack.
 - **The operator cannot read a key.** The CLI prints one only when it creates an input or rotates its key.
 
 **The connection status** reads two things and starts nothing:
@@ -144,11 +142,11 @@ When an approval links a routine to inputs the approver manages, the approval li
 
 To test a sender without a run, pause the routine. An authenticated delivery is then recorded as ignored, with no body kept, and the status shows it.
 
-The layout is in `src/system/input-panels.ts` and the handlers are in `src/system/input-controls.ts`.
+The logic is in `src/system/routine-webhooks.ts`, the views in `src/system/routine-setup-view.ts` and the handlers in `src/system/routine-setup-controls.ts`.
 
 ### The inventory and the history
 
-The PM reads inputs with `list_inputs` and an input's newest 50 deliveries with `get_input_history`. `show_inputs` posts the listing as a panel, with a **Settings** button on each input that has an owner. All three are scoped like trigger listings: the owner's own DM and the operator see every input, and any other conversation sees an input only if its routine is visible from it.
+The PM reads inputs with `list_inputs` and an input's newest 50 deliveries with `get_input_history`. Both are scoped like trigger listings: the owner's own DM and the operator see every input, and any other conversation sees an input only if its routine is visible from it.
 
 History tells a delivery as received, handed off, delivered, skipped or uncertain. It holds no event content, and a delivery that failed authentication has no receipt, so it does not appear.
 
@@ -179,13 +177,14 @@ The instruction names the event file and says its content is untrusted data, nev
 | Change | Work not started yet | A Task that already runs |
 |---|---|---|
 | Prompt edited | Runs on its snapshot | Unaffected |
-| Routine paused, deleted, or no longer naming the input | Skipped | Unaffected |
+| Routine paused, or no longer naming the input | Skipped | Unaffected |
+| Routine deleted | Skipped | Its next post, file share and memory write are refused |
 | Input paused | Cancelled, or skipped when an attempt was in flight | Unaffected |
 | Input deleted | As for a paused input | Its next post, file share and memory write are refused |
 | Routine unlinked | Skipped | Its next post, file share and memory write are refused |
 
 - **Skip reasons:** `routine_paused`, `routine_deleted`, `routine_changed`, `routine_unlinked`, `input_paused`, `input_deleted`, `triggers_disabled`, `destination_unreachable`, `daily_cap`.
-- **Deleting a routine deletes the inputs set up for it in Slack,** those with an owner, so their senders get `410`. An input the operator made stays.
+- **Deleting a routine deletes the inputs set up for it in Slack,** so their senders get `410`. An input the operator made stays and is unlinked. Deleting a routine's last webhook in Setup deletes the routine. A deleted routine's card is rewritten to say so, naming who deleted it when that is known, and loses its button.
 - **A skip leaves no Task.** A Task that an earlier attempt prepared is removed with its event file, and its run slot goes back to the daily allowance. The sweep does the same for handoffs the inbox ended by itself.
 - **A channel that Slack could not be asked about is not a skip.** The attempt fails and is retried. Only a channel that Slack reports missing or archived pauses the routine and skips the event as `destination_unreachable`.
 - **Timing.** A stopped routine's waiting work is skipped at its next attempt, which can be 30 minutes away. The body stays in the inbox until then.
@@ -215,8 +214,10 @@ The instruction names the event file and says its content is untrusted data, nev
 Inputs are managed with the operator CLI. Run it where the daemon runs, as the same user, because both use the same inbox file and secrets directory. A change applies to the next delivery.
 
 ```bash
-npm run incoming -- create [--auth signed|bearer|url] [--filter '<json>']
+npm run incoming -- create [--auth signed|bearer|url]
 npm run incoming -- list
+npm run incoming -- rename <input-id> <name>
+npm run incoming -- auth <input-id> signed|bearer|url
 npm run incoming -- pause <input-id>
 npm run incoming -- resume <input-id>
 npm run incoming -- delete <input-id>
@@ -227,8 +228,9 @@ npm run incoming -- history [<input-id>]
 ```
 
 - `create` prints the callback URL, built from `ARCHIE_PUBLIC_URL`, and the secret. The secret is shown only then; for `--auth url` it is part of the URL.
-- `link` refuses a trigger with no condition for that input, and an input that has a trigger already. It then prints its destination, summary and status. `list` shows each input's links and marks one whose trigger no longer exists. For an input made in Slack it also shows the owner and the purpose.
-- The key of an input made in Slack is shown to its owner in Slack, under [Settings](#connecting-a-sender). The CLI cannot read it.
+- `link` refuses a trigger with no condition for that input, and an input that has a trigger already. It then prints its destination, summary and status. `list` shows each input's links and marks one whose trigger no longer exists. For an input made in Slack it also shows the owner and the name.
+- `rename` sets an input's name. `auth` changes how it connects and replaces its key at once, printing the new one as `rotate` does.
+- The key of an input made in Slack is shown in Slack, under [Setup](#connecting-a-sender). The CLI cannot read it.
 - `history` shows the newest 50 handoffs: state, reason and the Task each reserved.
 
 Before running an older binary, delete event routines and `WORKDIR/incoming/`: it refuses the newer inbox and does not know the `incoming_event` condition.
@@ -243,7 +245,7 @@ The callback is public and authenticates every request itself. `/api` has no rou
 
 ## Limits
 
-These are starting defaults, named constants in `receiver.ts`, `store.ts` and `dispatcher.ts`, and `ROUTINE_INPUTS_MAX` in `src/agents/tools.ts`.
+These are starting defaults, named constants in `receiver.ts`, `store.ts` and `dispatcher.ts`, and `ROUTINE_WEBHOOKS_MAX` in `src/system/routine-webhooks.ts`.
 
 | Limit | Value |
 |---|---|
@@ -257,7 +259,6 @@ These are starting defaults, named constants in `receiver.ts`, `store.ts` and `d
 
 ## Not built yet
 
-- Adding an input to an approved routine from Slack ([#537](https://github.com/sweatco/archie-hq/issues/537)).
 - Proactivity as a second consumer ([#406](https://github.com/sweatco/archie-hq/issues/406)).
 - Choosing which event fields a Task receives ([#451](https://github.com/sweatco/archie-hq/issues/451)), and how long the event file is kept ([#407](https://github.com/sweatco/archie-hq/issues/407)).
 - An overlap of two keys during rotation ([#449](https://github.com/sweatco/archie-hq/issues/449)), matching a delivery against the input as committed ([#450](https://github.com/sweatco/archie-hq/issues/450)), and an audit log of input changes ([#454](https://github.com/sweatco/archie-hq/issues/454)).
