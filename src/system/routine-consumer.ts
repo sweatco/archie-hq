@@ -2,7 +2,6 @@
 /** Event routines: triggers with `incoming_event` conditions, as the consumer the incoming events inbox hands events to. */
 import { z } from 'zod';
 import { inputServices, routineMayUseInput } from '../incoming/access.js';
-import { passesFilter } from '../incoming/filter.js';
 import type {
   ConsumerMatch,
   HandleResult,
@@ -59,12 +58,12 @@ export const routineConsumer: IncomingConsumer = {
   reconcile: discardAbandoned,
 };
 
-/** One snapshot per routine that is linked, enabled, names this input and passes its own filter. */
-export function matchRoutines(input: Input, event: Record<string, unknown>): ConsumerMatch[] {
+/** One snapshot per routine that is linked, enabled and names this input. */
+export function matchRoutines(input: Input): ConsumerMatch[] {
   if (!triggersEnabled()) return [];
   return input.routines.flatMap((triggerId) => {
     const trigger = getEnabledTrigger(triggerId);
-    if (!trigger || !listensTo(trigger, input.id, event)) return [];
+    if (!trigger || !listensTo(trigger, input.id)) return [];
     const snapshot: RoutineSnapshot = {
       v: 1,
       trigger_id: trigger.id,
@@ -76,12 +75,9 @@ export function matchRoutines(input: Input, event: Record<string, unknown>): Con
   });
 }
 
-function listensTo(trigger: Trigger, inputId: string, event: Record<string, unknown>): boolean {
+function listensTo(trigger: Trigger, inputId: string): boolean {
   return trigger.conditions.some(
-    (condition) =>
-      condition.type === 'incoming_event' &&
-      condition.input_id === inputId &&
-      passesFilter(condition.filter ?? [], event),
+    (condition) => condition.type === 'incoming_event' && condition.input_id === inputId,
   );
 }
 

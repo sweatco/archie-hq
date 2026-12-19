@@ -34,7 +34,6 @@ describe('the input an event came from', () => {
     state: 'enabled',
     auth: 'bearer',
     secretRefs: [],
-    filter: [],
     routines: ['trg-1'],
     revision: 1,
     owner: null,

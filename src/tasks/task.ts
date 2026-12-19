@@ -2701,14 +2701,15 @@ export class Task {
 
   /**
    * Approve an event routine from its review card. `shown` is the digest the clicked card carried, and must
-   * match the proposal as it is now. It creates the input a new-input condition asks for, owned by the
+   * match the proposal as it is now. It creates the input a new-input condition asks for, made by the
    * approver, and links the routine as far as the approver may. An input it created is removed again
-   * unless the routine was enabled.
+   * unless the routine was enabled. `card`, the clicked message, becomes the routine's card.
    */
   async approveEventRoutine(
     approver: InputActor,
     triggerId: string,
     shown: string,
+    card?: SlackMessageRef,
   ): Promise<RoutineApproval> {
     const { loadTrigger, enableProposedTrigger } = await import('../system/trigger-store.js');
     const { bindNewInputs, isEventRoutine, routineDigest } =
@@ -2735,7 +2736,7 @@ export class Task {
         (stored) => {
           if (routineDigest(stored) !== digest || !bindNewInputs(stored, prepared.created))
             return false;
-          stored.review_card = undefined;
+          if (card) stored.review_card = card;
           return true;
         },
       );

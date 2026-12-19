@@ -147,7 +147,6 @@ import {
   withdrawPendingTrigger,
   loadTrigger,
   listTriggers,
-  deleteTrigger,
 } from '../system/trigger-store.js';
 import {
   computeNextRun,
@@ -177,19 +176,23 @@ import {
   describeInputHistory,
   describeInputs,
   listInputs,
-  NO_INPUTS_VISIBLE,
   type InventoryLookups,
 } from '../system/input-inventory.js';
-import { inputsPanelBlocks } from '../system/input-panels.js';
-import { INPUT_ID_PATTERN, inputFilterSchema, inputPurposeSchema } from '../incoming/types.js';
+import { INPUT_ID_PATTERN, inputPurposeSchema } from '../incoming/types.js';
+import { deleteDroppedWebhooks, deleteRoutine } from '../system/routine-webhooks.js';
 import {
-  deleteRoutineInputs,
   routineDestinationRefusal,
   routineInputRefusal,
   routineRefusalText,
   routineReviewBlocks,
 } from '../system/routine-approval.js';
-import { approvalReference, isEventCondition, isEventRoutine } from '../system/routine-review.js';
+import {
+  approvalReference,
+  isEventCondition,
+  isEventRoutine,
+  ROUTINE_WEBHOOKS_MAX,
+  webhookNames,
+} from '../system/routine-review.js';
 
 // Re-export branch state helpers for consumers that import from tools.ts
 export { hydrateBranchState, findBranchStateByPR };
@@ -2791,11 +2794,6 @@ function createFetchSlackReferenceTool(agent: Agent, task: Task) {
 // Trigger tools (PM-only) — propose / list / update / delete persistent triggers
 // ============================================================================
 
-/** A routine's inputs each show on its review card, which this keeps within one Slack message. */
-const ROUTINE_INPUTS_MAX = 5;
-
-const eventValue = z.union([z.string(), z.number(), z.boolean(), z.null()]);
-
 /** Zod shape for one tool-supplied trigger condition (shared by propose/update). */
 const triggerConditionObject = z.object({
   type: z.enum(['schedule', 'channel_message', 'incoming_event']),
@@ -2830,32 +2828,19 @@ const triggerConditionObject = z.object({
     .string()
     .optional()
     .describe(
-      `An input the operator made, whose events fire the trigger (incoming_event), as \`inp-…\`. The operator links the trigger after approval. An input set up in Slack belongs to its one routine and cannot be named here: use \`new_input\`. Pass this or \`new_input\`, not both. A trigger takes up to ${ROUTINE_INPUTS_MAX} incoming_event conditions, each on a different input, and cannot combine them with schedule or channel_message conditions.`,
+      `An input the operator made, whose events fire the trigger (incoming_event), as \`inp-…\`. The operator links the trigger after approval. An input set up in Slack belongs to its one routine and cannot be named here: use \`new_input\`. Pass this or \`new_input\`, not both. A trigger takes up to ${ROUTINE_WEBHOOKS_MAX} incoming_event conditions, each on a different input, and cannot combine them with schedule or channel_message conditions.`,
     ),
   new_input: z
     .object({
       purpose: z
         .string()
         .describe(
-          'What the input is for, in a few plain words, e.g. "Meeting recordings". Shown on the review card.',
+          'The webhook\'s name, in a few plain words, e.g. "Build finished". People can rename it in Setup.',
         ),
     })
     .optional()
     .describe(
-      'Set up a new input for this trigger (incoming_event) instead of naming an existing one. Nothing is created until a person approves the proposal; that person becomes the owner of the input. Only on a proposal, never on an approved trigger. Several new inputs on one trigger each need their own purpose.',
-    ),
-  event_filter: z
-    .array(
-      z.object({
-        pointer: z.string().describe('RFC 6901 JSON pointer into the event, e.g. "/type".'),
-        op: z.enum(['present', 'equals', 'in']),
-        value: eventValue.optional().describe('The value to compare with (op "equals").'),
-        values: z.array(eventValue).optional().describe('The accepted values (op "in").'),
-      }),
-    )
-    .optional()
-    .describe(
-      'Only fire for events that pass every check (incoming_event). Omit to fire on every event the input accepts.',
+      "Set up a new webhook for this trigger (incoming_event) instead of naming an existing input. Nothing is created until a person approves the proposal: approval creates the webhook, and anyone in the workspace then opens Setup on the automation's card for its URL and key. Only on a proposal, never on an approved trigger. Several new inputs on one trigger each need their own purpose.",
     ),
 });
 
@@ -3002,7 +2987,7 @@ function buildConditions(
       if (c.new_input && !proposal)
         return {
           error:
-            'A new input can only be set up through a proposal. Propose another trigger with `new_input`.',
+            'A webhook is added to an approved automation from the Setup button on its card, not here.',
         };
       const purpose = c.new_input ? inputPurposeSchema.safeParse(c.new_input.purpose) : undefined;
       if (purpose && !purpose.success)
@@ -3016,22 +3001,9 @@ function buildConditions(
             'An incoming_event condition needs the `input_id` of an existing input (`inp-…`), or `new_input` to set one up.',
         };
       }
-      const filter = inputFilterSchema.safeParse(c.event_filter ?? []);
-      if (!filter.success) {
-        const problems = filter.error.issues.map(
-          (issue) => `${issue.path.join('.')}: ${issue.message}`,
-        );
-        return { error: `Invalid event_filter — ${problems.join('; ')}.` };
-      }
-      const eventFilter = filter.data.length ? { filter: filter.data } : {};
       if (c.new_input && purpose?.success)
-        conditions.push({
-          type: 'new_input_event',
-          purpose: purpose.data,
-          ...eventFilter,
-        });
-      else if (c.input_id)
-        conditions.push({ type: 'incoming_event', input_id: c.input_id, ...eventFilter });
+        conditions.push({ type: 'new_input_event', purpose: purpose.data });
+      else if (c.input_id) conditions.push({ type: 'incoming_event', input_id: c.input_id });
     } else {
       return { error: `Unknown condition type "${(c as { type: string }).type}".` };
     }
@@ -3044,9 +3016,9 @@ function buildConditions(
         'An incoming_event condition cannot share a trigger with a schedule or channel_message condition. Propose a separate trigger for each.',
     };
   }
-  if (onEvents > ROUTINE_INPUTS_MAX)
+  if (onEvents > ROUTINE_WEBHOOKS_MAX)
     return {
-      error: `A trigger takes events from at most ${ROUTINE_INPUTS_MAX} inputs. Propose a separate trigger for the rest.`,
+      error: `A trigger takes events from at most ${ROUTINE_WEBHOOKS_MAX} inputs. Propose a separate trigger for the rest.`,
     };
   return duplicateInputRefusal(conditions) ?? { conditions };
 }
@@ -3089,12 +3061,10 @@ async function authorizeTriggerChange(task: Task, trigger: Trigger): Promise<str
 
 async function postTriggerApprovalCard(task: Task, trigger: Trigger): Promise<boolean> {
   const what = triggerWhat(trigger);
-  const when = triggerWhen(trigger);
   const where = triggerWhere(trigger);
-  const text = `Set up this automation? ${what} · ${when} · ${where}`;
   if (!isEventRoutine(trigger)) {
     const posted = await task.postInteractiveToUser(
-      text,
+      `Set up this automation? ${what} · ${triggerWhen(trigger)} · ${where}`,
       buildTriggerApprovalBlocks(trigger),
       'trigger',
       undefined,
@@ -3109,7 +3079,7 @@ async function postTriggerApprovalCard(task: Task, trigger: Trigger): Promise<bo
   // An event routine's card shows the whole review, and its reference says which review was shown.
   const landed: SlackMessageRef[] = [];
   const posted = await task.postInteractiveToUser(
-    text,
+    `Set up this automation? ${what} · ${where}`,
     await routineReviewBlocks(trigger),
     'trigger',
     undefined,
@@ -3146,22 +3116,22 @@ async function replaceReviewCard(
   }
 }
 
-/** What the proposer is told about who can approve an event routine and what approval does. */
-function eventApprovalNote(conditions: readonly TriggerCondition[]): string {
+/** What the proposer is told about an event routine's card and what approval does. */
+function eventProposalResult(conditions: readonly TriggerCondition[]): string {
   const newInputs = conditions.filter((c) => c.type === 'new_input_event').length;
   const operatorInputs = conditions.filter((c) => c.type === 'incoming_event').length;
-  let note = '';
+  let result = 'Trigger proposed and its card posted.';
   if (newInputs === 1)
-    note +=
-      ' Approving it creates the input, and the person who approves becomes the owner of that input.';
+    result +=
+      ' Approving it creates its webhook; anyone in the workspace then opens Setup on the card for its URL and key.';
   else if (newInputs > 1)
-    note += ` Approving it creates its ${newInputs} new inputs, and the person who approves becomes the owner of each.`;
+    result += ` Approving it creates its ${newInputs} webhooks; anyone in the workspace then opens Setup on the card for each URL and key.`;
   if (operatorInputs === 1)
-    note += ' After approval it receives events only once an operator links it to the input.';
+    result += ' After approval it receives events only once an operator links it to the input.';
   else if (operatorInputs > 1)
-    note +=
+    result +=
       ' After approval it receives events from each input only once an operator links it to that input.';
-  return note;
+  return `${result} The card says everything the approver needs: do not add a message about the card or the approval.`;
 }
 
 function createProposeTriggerTool(task: Task) {
@@ -3290,8 +3260,9 @@ function createProposeTriggerTool(task: Task) {
       );
 
       await postTriggerApprovalCard(task, trigger);
+      if (isEventRoutine(trigger)) return ok(eventProposalResult(built.conditions));
       return ok(
-        `Trigger proposed and posted for approval. It will not run until the user approves (or types y in the CLI).${eventApprovalNote(built.conditions)} No need to pause — continue if there is other work.`,
+        'Trigger proposed and posted for approval. It will not run until the user approves (or types y in the CLI). No need to pause — continue if there is other work.',
       );
     },
   );
@@ -3341,21 +3312,12 @@ function detailCondition(c: TriggerCondition, index: number): string {
     return lines.join('\n');
   }
   if (c.type === 'incoming_event') {
-    return [
-      `${head}an event received by input ${c.input_id}`,
-      c.filter?.length
-        ? `       event_filter (every check must pass): ${JSON.stringify(c.filter)}`
-        : '       event_filter: none — every event the input accepts',
-    ].join('\n');
+    const [name] = webhookNames({ conditions: [c] });
+    const webhook = name && name !== c.input_id ? `“${name}” (${c.input_id})` : c.input_id;
+    return `${head}an event received by webhook ${webhook}`;
   }
-  if (c.type === 'new_input_event') {
-    return [
-      `${head}an event received by a new input “${c.purpose}”, created when the proposal is approved`,
-      c.filter?.length
-        ? `       event_filter (every check must pass): ${JSON.stringify(c.filter)}`
-        : '       event_filter: none — every event the input accepts',
-    ].join('\n');
-  }
+  if (c.type === 'new_input_event')
+    return `${head}an event received by a new webhook “${c.purpose}”, created when the proposal is approved`;
   const lines = [`${head}a new top-level message in <#${c.channel_id}> (${c.channel_id})`];
   if (c.match?.contains)
     lines.push(`       body contains (case-insensitive): "${c.match.contains}"`);
@@ -3449,7 +3411,7 @@ const INCOMING_UNAVAILABLE = 'Incoming events are not available on this instance
 function createListInputsTool(task: Task) {
   return tool(
     'list_inputs',
-    "List the incoming-event inputs visible from this conversation, each with its owner, state, last delivery and what takes its events. Every input is listed in its owner's DM. Anywhere else an input is listed only if its routine is visible from this conversation. No key or callback address is ever shown.",
+    'List the incoming-event webhooks visible from this conversation, each with its name, state, last delivery and what takes its events. Every webhook is listed in the DM of the person who set it up; anywhere else one is listed only if its routine is visible from this conversation. No key or callback address is ever shown.',
     {},
     async () => {
       const services = inputServices();
@@ -3460,44 +3422,12 @@ function createListInputsTool(task: Task) {
   );
 }
 
-function createShowInputsTool(task: Task) {
-  return tool(
-    'show_inputs',
-    "Post a panel in this conversation that lists the incoming-event inputs visible from it, scoped like `list_inputs`. Each input its owner can manage has a Settings button, which opens only for that owner: it shows how to connect a sender and can delete the input. Use it when someone wants to see or manage inputs, and don't repeat the panel's content in your reply. Use `list_inputs` when you only need to read the inputs yourself.",
-    {
-      input_id: z.string().optional().describe('Show only this input.'),
-    },
-    async (args) => {
-      const services = inputServices();
-      if (!services) return ok(INCOMING_UNAVAILABLE);
-      const origin = await resolveTriggerOrigin(task);
-      const visible = await listInputs(services, origin, inventoryLookups(origin));
-      const shown = args.input_id
-        ? visible.filter((listing) => listing.input.id === args.input_id)
-        : visible;
-      if (shown.length === 0)
-        return ok(
-          args.input_id ? `Input ${args.input_id} isn't visible from here.` : NO_INPUTS_VISIBLE,
-        );
-      const posted = await task.postPanelToUser(
-        `Incoming-event inputs visible here (${shown.length})`,
-        inputsPanelBlocks(shown),
-      );
-      return ok(
-        posted
-          ? `Posted the panel with ${shown.length} input${shown.length === 1 ? '' : 's'}. Don't repeat its content.`
-          : `No panel can be posted in this conversation, so here is the list.\n${describeInputs(shown)}`,
-      );
-    },
-  );
-}
-
 function createGetInputHistoryTool(task: Task) {
   return tool(
     'get_input_history',
-    'Read what became of the newest deliveries to one incoming-event input: received (waiting), handed off (a task started), delivered (that task posted, with a link), skipped (with the reason) or uncertain. Use it when someone asks whether an event arrived or why a routine did not run. Scoped like `list_inputs`. No event content is kept, so none can be shown or replayed.',
+    'Read what became of the newest deliveries to one webhook: received (waiting), handed off (a task started), delivered (that task posted, with a link), skipped (with the reason) or uncertain. Use it when someone asks whether an event arrived or why a routine did not run. Scoped like `list_inputs`. No event content is kept, so none can be shown or replayed.',
     {
-      input_id: z.string().describe('Input ID (from list_inputs or get_trigger).'),
+      input_id: z.string().describe('Input ID of the webhook (from list_inputs or get_trigger).'),
     },
     async (args) => {
       const services = inputServices();
@@ -3706,6 +3636,10 @@ function createUpdateTriggerTool(task: Task) {
         const change = editedContent ? 'edited' : statusChange;
         if (change) await announceTriggerChange(updated, change);
       }
+      const droppedWebhooks =
+        nextConditions && isEventRoutine(trigger)
+          ? await deleteDroppedWebhooks(trigger, updated)
+          : [];
 
       // Report state back so the PM can relay it — especially the auto-resume,
       // which the user didn't explicitly ask for and should be told about.
@@ -3720,6 +3654,10 @@ function createUpdateTriggerTool(task: Task) {
       } else if (updated.status === 'paused') {
         msg += ` It's paused and won't run until it's resumed.`;
       }
+      if (droppedWebhooks.length === 1)
+        msg += ` Deleted its webhook: ${quotedNames(droppedWebhooks)}. Anything still sending to it now gets 410 Gone.`;
+      else if (droppedWebhooks.length > 1)
+        msg += ` Deleted its webhooks: ${quotedNames(droppedWebhooks)}. Anything still sending to them now gets 410 Gone.`;
       return ok(msg);
     },
   );
@@ -3728,7 +3666,7 @@ function createUpdateTriggerTool(task: Task) {
 function createDeleteTriggerTool(task: Task) {
   return tool(
     'delete_trigger',
-    'Delete a trigger permanently, or withdraw a proposal the user has not approved yet (same call — pass its id). You can only delete triggers visible from this conversation, and only withdraw a proposal this conversation made. A channel-bound trigger posts a one-line notice to its bound channel; a DM trigger and a pending proposal announce nothing. Deleting an approved event routine also deletes the inputs set up for it in Slack. An already-posted Approve/Deny card stays on screen after a withdrawal with inert buttons, so tell the user the proposal is gone.',
+    'Delete a trigger permanently, or withdraw a proposal the user has not approved yet (same call — pass its id). You can only delete triggers visible from this conversation, and only withdraw a proposal this conversation made. A channel-bound trigger posts a one-line notice to its bound channel; a DM trigger and a pending proposal announce nothing. Deleting an approved event routine also deletes the webhooks set up for it in Slack. An already-posted Approve/Deny card stays on screen after a withdrawal with inert buttons, so tell the user the proposal is gone.',
     {
       id: z.string().describe('Trigger ID (from list_triggers).'),
     },
@@ -3766,18 +3704,21 @@ function createDeleteTriggerTool(task: Task) {
           `Proposal ${trigger.id} withdrawn. Its Approve/Deny card is still in the thread but its buttons are now inert — say so, so the user doesn't try to approve it.`,
         );
       }
-      deindexTrigger(trigger.id);
-      await deleteTrigger(trigger.id);
-      const deletedInputs = await deleteRoutineInputs(trigger);
-      emitEvent('trigger:deleted', task.taskId, { trigger_id: trigger.id });
-      await announceTriggerChange(trigger, 'deleted');
-      if (deletedInputs === 0) return ok(`Trigger ${trigger.id} deleted.`);
-      const inputs = deletedInputs === 1 ? 'its 1 input' : `its ${deletedInputs} inputs`;
-      return ok(
-        `Trigger ${trigger.id} deleted, with ${inputs} set up in Slack. Tell the person that anything still sending to those inputs now gets 410 Gone.`,
-      );
+      const { deleted, alreadyGone } = await deleteRoutine(trigger, {
+        eventSource: task.taskId,
+        userId: origin.kind === 'dm' ? origin.userId : undefined,
+      });
+      let msg = `Trigger ${trigger.id} deleted.`;
+      if (deleted.length > 0)
+        msg += ` Its webhooks were deleted with it: ${quotedNames(deleted)}. Anything still sending to them now gets 410 Gone.`;
+      if (alreadyGone > 0) msg += ` ${alreadyGone} of its webhooks had been deleted earlier.`;
+      return ok(msg);
     },
   );
+}
+
+function quotedNames(names: readonly string[]): string {
+  return names.map((name) => `“${name}”`).join(', ');
 }
 
 // ---- MCP Server creation ----
@@ -3969,7 +3910,6 @@ export function createOrchestrationMcpServer(agent: Agent, task: Task) {
       createListTriggersTool(task),
       createGetTriggerTool(task),
       createListInputsTool(task),
-      createShowInputsTool(task),
       createGetInputHistoryTool(task),
       createUpdateTriggerTool(task),
       createDeleteTriggerTool(task),

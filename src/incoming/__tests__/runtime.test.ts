@@ -76,7 +76,6 @@ function addWaitingHandoff(): void {
       state: 'enabled',
       auth: 'bearer',
       secretRefs: [],
-      filter: [],
       routines: [],
       revision: 1,
       owner: null,

@@ -15,13 +15,12 @@ import type { Task } from '../tasks/task.js';
 import { appendSlackMessage, generateTaskId } from '../tasks/persistence.js';
 import type { SlackThread } from '../types/task.js';
 import type { Trigger, TriggerBinding, TriggerCondition } from '../types/trigger.js';
-import { describeCheck } from '../incoming/filter.js';
-import type { PointerCheck } from '../incoming/types.js';
 import { listTriggers, saveTrigger, deleteTrigger, updateLiveTrigger } from './trigger-store.js';
 import { AGENT_PROMPTS } from '../agents/prompts.js';
 import { emitEvent } from './event-bus.js';
 import { logger } from './logger.js';
 import { isAppAuthorId } from './trigger-match.js';
+import { isEventCondition, isEventRoutine, webhookNames } from './routine-review.js';
 import {
   postSlackMessage,
   isChannelReachable,
@@ -691,20 +690,22 @@ export async function announceTriggerChange(
   // be redundant — omit "where" here (the approval card, posted in the task
   // thread, still shows it).
   const what = triggerWhat(trigger);
-  const when = triggerWhen(trigger);
+  // An event routine's webhooks change in Setup without a notice, so its notices leave them out.
+  const when = isEventRoutine(trigger) ? null : triggerWhen(trigger);
+  const at = (prefix: string) => (when === null ? '' : ` · ${prefix}${when}`);
   let text: string;
   switch (change) {
     case 'enabled':
-      text = `🔔 New automation added — *${what}* · ${when}`;
+      text = `🔔 New automation added — *${what}*${at('')}`;
       break;
     case 'edited':
-      text = `✏️ Automation updated — *${what}* · now ${when}`;
+      text = `✏️ Automation updated — *${what}*${at('now ')}`;
       break;
     case 'paused':
       text = `⏸️ Automation paused — *${what}* won't run until it's resumed.`;
       break;
     case 'resumed':
-      text = `▶️ Automation resumed — *${what}* · ${when}`;
+      text = `▶️ Automation resumed — *${what}*${at('')}`;
       break;
     case 'deleted':
       text = `🗑️ Automation removed — *${what}*`;
@@ -825,14 +826,7 @@ function describeCondition(c: TriggerCondition, bindingChannelId?: string): stri
   if (c.type === 'schedule') {
     return c.cron ? describeSchedule(c.cron, c.tz) : describeOneOff(c.next_run_at, c.tz);
   }
-  if (c.type === 'incoming_event') {
-    const filter = c.filter?.length ? ` where ${describeEventFilter(c.filter)}` : '';
-    return `on an event from input \`${c.input_id}\`${filter}`;
-  }
-  if (c.type === 'new_input_event') {
-    const filter = c.filter?.length ? ` where ${describeEventFilter(c.filter)}` : '';
-    return `on an event from a new input “${c.purpose}”${filter}`;
-  }
+  if (isEventCondition(c)) return describeWebhooks(webhookNames({ conditions: [c] }));
   const where = c.channel_id === bindingChannelId ? '' : ` in <#${c.channel_id}>`;
   const filters: string[] = [];
   if (c.match?.contains) filters.push(`mentioning "${c.match.contains}"`);
@@ -846,14 +840,10 @@ function describeCondition(c: TriggerCondition, bindingChannelId?: string): stri
   return `on a new message${where}${filters.length ? ' ' + filters.join(' ') : ''}`;
 }
 
-// A filter may hold 16 checks of 64 values each, and a Slack card field holds 2000 characters.
-const EVENT_FILTER_LABEL_MAX = 300;
-
-function describeEventFilter(filter: readonly PointerCheck[]): string {
-  const label = filter.map(describeCheck).join(' and ');
-  return label.length > EVENT_FILTER_LABEL_MAX
-    ? `${label.slice(0, EVENT_FILTER_LABEL_MAX - 1)}…`
-    : label;
+function describeWebhooks(names: readonly string[]): string {
+  const quoted = names.map((name) => `“${name}”`);
+  if (quoted.length === 1) return `on an event from its webhook ${quoted[0]}`;
+  return `on an event from any of its ${quoted.length} webhooks: ${quoted.join(', ')}`;
 }
 
 /** First sentence / clipped form of the internal prompt — fallback when no summary was set. */
@@ -871,6 +861,7 @@ export function triggerWhat(trigger: Trigger): string {
 
 /** WHEN it runs, across all conditions ("every day at 9:00 AM" / "on a new message …"). */
 export function triggerWhen(trigger: Trigger): string {
+  if (isEventRoutine(trigger)) return describeWebhooks(webhookNames(trigger));
   const bound = trigger.binding.type === 'channel' ? trigger.binding.channel_id : undefined;
   return trigger.conditions.map((c) => describeCondition(c, bound)).join(' or ');
 }

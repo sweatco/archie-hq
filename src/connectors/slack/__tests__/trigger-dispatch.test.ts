@@ -26,6 +26,7 @@ const bolt = vi.hoisted(() => {
       handlers.set(name, handler);
     }
     action(_name: string, _handler: unknown) {}
+    view(_callbackId: string, _handler: unknown) {}
     async start() {}
     async stop() {}
   }

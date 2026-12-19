@@ -178,7 +178,6 @@ beforeEach(() => {
         state: 'enabled',
         auth: 'bearer',
         secretRefs: [],
-        filter: [],
         routines: [],
         revision: 1,
         owner: null,

@@ -19,7 +19,7 @@ import { createInput } from '../../incoming/inputs.js';
 import { mountIncomingReceiver } from '../../incoming/receiver.js';
 import { vaultInputSecrets, type InputSecrets } from '../../incoming/secrets.js';
 import { IncomingStore } from '../../incoming/store.js';
-import type { IncomingConsumer, PointerCheck } from '../../incoming/types.js';
+import type { IncomingConsumer } from '../../incoming/types.js';
 import type { Trigger, TriggerCondition } from '../../types/trigger.js';
 import { matchRoutines, routineSnapshotSchema } from '../routine-consumer.js';
 import { ROUTINE_CONSUMER_KIND } from '../routine-handoff.js';
@@ -54,16 +54,13 @@ let server: Server;
 let baseUrl: string;
 let deliveries: number;
 
-async function sender(filter?: PointerCheck[]): Promise<Sender> {
-  const { input, secret } = await createInput(
-    { store, secrets },
-    { auth: 'standard_webhooks', filter },
-  );
+async function sender(): Promise<Sender> {
+  const { input, secret } = await createInput({ store, secrets }, { auth: 'standard_webhooks' });
   return { inputId: input.id, secret };
 }
 
-function on(inputId: string, filter?: PointerCheck[]): TriggerCondition {
-  return { type: 'incoming_event', input_id: inputId, ...(filter ? { filter } : {}) };
+function on(inputId: string): TriggerCondition {
+  return { type: 'incoming_event', input_id: inputId };
 }
 
 function routine(conditions: TriggerCondition[], over: Partial<Trigger> = {}): Trigger {
@@ -215,22 +212,16 @@ it('snapshots a DM destination as bound', async () => {
 
 it('records one handoff when two conditions of one routine match', async () => {
   const from = await sender();
-  linked(
-    from,
-    routine([
-      on(from.inputId, [{ pointer: '/type', op: 'equals', value: 'meeting.ended' }]),
-      on(from.inputId, [{ pointer: '/note', op: 'present' }]),
-    ]),
-  );
+  linked(from, routine([on(from.inputId), on(from.inputId)]));
 
   expect(await deliver(from)).toMatchObject({ status: 'accepted' });
 
   expect(handoffs()).toHaveLength(1);
 });
 
-it('records one handoff per linked routine, each under its own filter', async () => {
+it('records one handoff per linked routine for every event', async () => {
   const from = await sender();
-  linked(from, routine([on(from.inputId, [{ pointer: '/type', op: 'in', values: ['a', 'b'] }])]));
+  linked(from, routine([on(from.inputId)]));
   linked(from, routine([on(from.inputId)], { id: OTHER_ID, action: { prompt: 'File a ticket.' } }));
 
   await deliver(from, JSON.stringify({ type: 'a' }));
@@ -239,6 +230,7 @@ it('records one handoff per linked routine, each under its own filter', async ()
   expect(handoffs().map((handoff) => handoff.consumer_id)).toEqual([
     ROUTINE_ID,
     OTHER_ID,
+    ROUTINE_ID,
     OTHER_ID,
   ]);
 });
@@ -265,14 +257,6 @@ it.each<[string, (from: Sender, other: Sender) => void]>([
     },
   ],
   [
-    'has a filter the event fails',
-    (from) =>
-      linked(
-        from,
-        routine([on(from.inputId, [{ pointer: '/type', op: 'equals', value: 'incident' }])]),
-      ),
-  ],
-  [
     'runs on a schedule only',
     (from) =>
       linked(
@@ -293,13 +277,6 @@ it('ignores the event while triggers are switched off', async () => {
   const from = await sender();
   linked(from, routine([on(from.inputId)]));
   vi.stubEnv('ARCHIE_TRIGGERS_ENABLED', 'false');
-
-  expect(await deliver(from)).toEqual({ status: 'ignored', reason: 'filtered' });
-});
-
-it('applies the input filter before any routine is asked', async () => {
-  const from = await sender([{ pointer: '/type', op: 'equals', value: 'incident' }]);
-  linked(from, routine([on(from.inputId)]));
 
   expect(await deliver(from)).toEqual({ status: 'ignored', reason: 'filtered' });
 });

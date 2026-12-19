@@ -28,6 +28,7 @@ const bolt = vi.hoisted(() => {
     action(name: string | RegExp, handler: (click: Click) => Promise<unknown>) {
       actions.set(String(name), handler);
     }
+    view(_callbackId: string, _handler: unknown) {}
   }
   class FakeReceiver {
     constructor(_options: unknown) {}

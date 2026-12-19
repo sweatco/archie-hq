@@ -130,6 +130,14 @@ vi.mock('../../system/trigger-scheduler.js', async (importActual) => {
   };
 });
 
+const { deleteRoutine } = vi.hoisted(() => ({
+  deleteRoutine: vi.fn().mockResolvedValue({ deleted: [], alreadyGone: 0 }),
+}));
+vi.mock('../../system/routine-webhooks.js', () => ({
+  deleteRoutine,
+  deleteDroppedWebhooks: vi.fn().mockResolvedValue([]),
+}));
+
 // Origin resolution + privacy: talk to Slack. Force a public-channel origin so
 // visibility is never the thing under test here.
 vi.mock('../../connectors/slack/client.js', async (importActual) => {
@@ -412,13 +420,15 @@ describe('delete_trigger — withdrawing an unapproved proposal', () => {
     expect(out).not.toMatch(/disables the Approve button/i);
   });
 
-  it('announces when deleting a live trigger', async () => {
-    loadTrigger.mockResolvedValue(enabledTrigger());
+  it('deletes a live trigger through the routine deletion, which announces it', async () => {
+    const live = enabledTrigger();
+    loadTrigger.mockResolvedValue(live);
 
-    await getHandler('delete_trigger')({ id: 'trg-20260723-1401-live' });
+    const out = text(await getHandler('delete_trigger')({ id: 'trg-20260723-1401-live' }));
 
-    expect(deleteTrigger).toHaveBeenCalledWith('trg-20260723-1401-live');
-    expect(announceTriggerChange).toHaveBeenCalledOnce();
+    expect(deleteRoutine).toHaveBeenCalledWith(live, { eventSource: 'task-1', userId: undefined });
+    expect(withdrawPendingTrigger).not.toHaveBeenCalled();
+    expect(out).toBe('Trigger trg-20260723-1401-live deleted.');
   });
 });
 
@@ -796,6 +806,7 @@ describe('a Task that an incoming event started', () => {
       loadTrigger,
       saveTrigger,
       deleteTrigger,
+      deleteRoutine,
       withdrawPendingTrigger,
       deindexTrigger,
       announceTriggerChange,
@@ -813,7 +824,7 @@ describe('a Task that an incoming event started', () => {
     expect(saveTrigger).toHaveBeenCalledOnce();
 
     expect(await call(makeTask(), 'delete_trigger', { id: LIVE })).toMatch(/deleted/);
-    expect(deleteTrigger).toHaveBeenCalledWith(LIVE);
+    expect(deleteRoutine).toHaveBeenCalledOnce();
   });
 });
 
@@ -839,7 +850,7 @@ describe('a Task that an MCP service started', () => {
     expect((await handler(args)).content[0]?.text).toMatch(
       /started by an MCP service cannot change or delete triggers/,
     );
-    for (const touched of [loadTrigger, saveTrigger, deleteTrigger, announceTriggerChange])
+    for (const touched of [loadTrigger, saveTrigger, deleteRoutine, announceTriggerChange])
       expect(touched).not.toHaveBeenCalled();
   });
 });

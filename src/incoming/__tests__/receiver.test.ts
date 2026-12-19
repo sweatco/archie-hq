@@ -25,7 +25,7 @@ import { lastRefusedDelivery } from '../refusals.js';
 import { mountIncomingReceiver } from '../receiver.js';
 import { vaultInputSecrets, type InputSecrets } from '../secrets.js';
 import { IncomingStore } from '../store.js';
-import type { ConsumerMatch, IncomingConsumer, Input, PointerCheck } from '../types.js';
+import type { ConsumerMatch, IncomingConsumer, Input } from '../types.js';
 
 const require = createRequire(import.meta.url);
 const express = require('express') as typeof import('express');
@@ -63,8 +63,8 @@ function consumer(kind: 'routine' | 'proactivity'): IncomingConsumer {
   };
 }
 
-function signedSender(filter?: PointerCheck[]): Promise<Sender> {
-  return createInput({ store, secrets }, { auth: 'standard_webhooks', filter });
+function signedSender(): Promise<Sender> {
+  return createInput({ store, secrets }, { auth: 'standard_webhooks' });
 }
 
 /** A sender that presents the key as a token, which is what its `secret` holds. */
@@ -278,14 +278,6 @@ describe('an authenticated delivery', () => {
 
     expect(response.status).toBe(202);
     expect(inbox().payloads).toMatchObject([{ body: marked.toString('hex').toUpperCase() }]);
-  });
-
-  it('is judged exactly as parsed, including a `__proto__` key', async () => {
-    const sender = await signedSender([{ pointer: '/__proto__/kind', op: 'equals', value: 'x' }]);
-
-    const response = await deliverSigned(sender, '{"__proto__":{"kind":"x"}}');
-
-    expect(response.status).toBe(202);
   });
 
   it('needs the new key from the first delivery after a rotation', async () => {
@@ -729,10 +721,9 @@ describe('a retry with the same event key', () => {
 });
 
 describe('an ignored delivery retains no body', () => {
-  it('records an event the input filter excludes', async () => {
-    const sender = await signedSender([
-      { pointer: '/type', op: 'equals', value: 'incident.opened' },
-    ]);
+  it('records an event no consumer matches', async () => {
+    const sender = await signedSender();
+    matched = { routine: [], proactivity: [] };
 
     const response = await deliverSigned(sender, EVENT);
 
@@ -742,17 +733,6 @@ describe('an ignored delivery retains no body', () => {
     expect(receipts).toMatchObject([{ outcome: 'ignored', ignored_reason: 'filtered' }]);
     expect(payloads).toEqual([]);
     expect(handoffs).toEqual([]);
-  });
-
-  it('records an event no consumer matches', async () => {
-    const sender = await signedSender();
-    matched = { routine: [], proactivity: [] };
-
-    const response = await deliverSigned(sender, EVENT);
-
-    expect(response.status).toBe(200);
-    expect(await replyOf(response)).toMatchObject({ status: 'ignored', reason: 'filtered' });
-    expect(inbox().payloads).toEqual([]);
   });
 
   it('records a delivery to a paused input, still authenticates it, and resumes with the next event', async () => {

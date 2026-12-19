@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /** The review of an event routine: what its approval card shows, and the digest that ties a click to that card. */
 import { createHash } from 'node:crypto';
-import { describeCheck } from '../incoming/filter.js';
-import type { PointerCheck } from '../incoming/types.js';
+import { inputServices } from '../incoming/access.js';
 import type { Trigger, TriggerCondition } from '../types/trigger.js';
 
 type EventCondition = Extract<TriggerCondition, { type: 'incoming_event' | 'new_input_event' }>;
@@ -15,6 +14,18 @@ export function isEventRoutine(trigger: Pick<Trigger, 'conditions'>): boolean {
   return trigger.conditions.some(isEventCondition);
 }
 
+/** The most webhooks an event routine takes events from. */
+export const ROUTINE_WEBHOOKS_MAX = 5;
+
+/** Names for prose: a proposal's from its conditions, an approved routine's from the inbox (id when unnamed or unreadable). */
+export function webhookNames(trigger: Pick<Trigger, 'conditions'>): string[] {
+  const store = inputServices()?.store;
+  return trigger.conditions.filter(isEventCondition).map((condition) => {
+    if (condition.type === 'new_input_event') return condition.purpose;
+    return store?.input(condition.input_id)?.purpose || condition.input_id;
+  });
+}
+
 /** Identifies what a review card shows: instructions, summary, destination and conditions. */
 export function routineDigest(trigger: Trigger): string {
   const { binding } = trigger;
@@ -23,10 +34,8 @@ export function routineDigest(trigger: Trigger): string {
     summary: trigger.summary ?? '',
     binding: [binding.type, binding.channel_id, binding.type === 'user' ? binding.user_id : ''],
     conditions: trigger.conditions.map((condition) => {
-      if (condition.type === 'new_input_event')
-        return [condition.type, condition.purpose, condition.filter ?? []];
-      if (condition.type === 'incoming_event')
-        return [condition.type, condition.input_id, condition.filter ?? []];
+      if (condition.type === 'new_input_event') return [condition.type, condition.purpose];
+      if (condition.type === 'incoming_event') return [condition.type, condition.input_id];
       return condition;
     }),
   };
@@ -55,36 +64,10 @@ export function bindNewInputs(trigger: Trigger, created: readonly string[]): boo
     }
     const inputId = created[next++];
     if (!inputId) return false;
-    bound.push({
-      type: 'incoming_event',
-      input_id: inputId,
-      ...(condition.filter?.length ? { filter: condition.filter } : {}),
-    });
+    bound.push({ type: 'incoming_event', input_id: inputId });
   }
   trigger.conditions = bound;
   return true;
-}
-
-export type SourceOwner =
-  | { kind: 'user'; userId: string }
-  /** A new input: whoever approves the proposal. */
-  | { kind: 'approver' }
-  | { kind: 'operator' }
-  | { kind: 'unknown' };
-
-/** The input a routine listens to, as its review names it. */
-export interface RoutineSource {
-  label: string;
-  owner: SourceOwner;
-  inputFilter: readonly PointerCheck[];
-  routineFilter: readonly PointerCheck[];
-}
-
-export interface RoutineReview {
-  /** One per event condition, in condition order. */
-  sources: RoutineSource[];
-  /** The conversation the results go to and who can read it, e.g. "#notes, a private channel". */
-  audience: string;
 }
 
 // Slack limits a section's text to 3,000 characters and a field's to 2,000.
@@ -103,19 +86,6 @@ function clipped(text: string): string {
 
 function field(title: string, value: string): { type: 'mrkdwn'; text: string } {
   return { type: 'mrkdwn', text: `*${title}*\n${clipped(value)}` };
-}
-
-function describeOwner(owner: SourceOwner): string {
-  if (owner.kind === 'user') return `<@${owner.userId}>`;
-  if (owner.kind === 'approver') return 'whoever approves this';
-  if (owner.kind === 'operator') return 'the operator';
-  return 'unknown';
-}
-
-function describeFilter(source: RoutineSource): string {
-  const checks = [...source.inputFilter, ...source.routineFilter];
-  if (checks.length === 0) return 'every event the input receives';
-  return plain(checks.map(describeCheck).join(' and '));
 }
 
 function instructionSections(prompt: string): unknown[] {
@@ -142,37 +112,17 @@ function instructionSections(prompt: string): unknown[] {
   return sections;
 }
 
-function sourceFields(source: RoutineSource, title: string): unknown[] {
-  return [
-    field(title, plain(source.label)),
-    field('Owner', describeOwner(source.owner)),
-    field('Filter', describeFilter(source)),
-  ];
-}
-
-/** One source shares a section with what and audience; several get a section each, which a routine's cap on inputs keeps within Slack's 50 blocks. */
-function overviewSections(trigger: Trigger, review: RoutineReview): unknown[] {
-  const overview = [
-    field('What', plain(trigger.summary?.trim() || '(no summary)')),
-    field('Audience', plain(review.audience)),
-  ];
-  const [only] = review.sources;
-  if (only && review.sources.length === 1)
-    return [{ type: 'section', fields: [...overview, ...sourceFields(only, 'Source')] }];
-  return [
-    { type: 'section', fields: overview },
-    ...review.sources.map((source, index) => ({
-      type: 'section',
-      fields: sourceFields(source, `Source ${index + 1} of ${review.sources.length}`),
-    })),
-  ];
-}
-
-/** The approval card of an event routine: each source with its owner and filter, the audience and the instructions in full. */
-export function buildRoutineReviewBlocks(trigger: Trigger, review: RoutineReview): unknown[] {
+/** The approval card of an event routine: what it does, where results go and the instructions in full. */
+export function buildRoutineReviewBlocks(trigger: Trigger, where: string): unknown[] {
   return [
     { type: 'section', text: { type: 'mrkdwn', text: '*Set up this automation?*' } },
-    ...overviewSections(trigger, review),
+    {
+      type: 'section',
+      fields: [
+        field('What', plain(trigger.summary?.trim() || '(no summary)')),
+        field('Where', where),
+      ],
+    },
     { type: 'section', text: { type: 'mrkdwn', text: '*Instructions*' } },
     ...instructionSections(trigger.action.prompt),
     {

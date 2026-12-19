@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-/** Scope follows trigger listings. The owner's own DM and the operator see every input; any other conversation sees one whose routine is visible from it. */
+/** Scope follows trigger listings. The maker's own DM and the operator see every input; any other conversation sees one whose routine is visible from it. */
 import { DEFAULT_DISPATCH_POLICY } from '../incoming/dispatcher.js';
 import type { InputServices } from '../incoming/inputs.js';
 import type { DeliveryRecord } from '../incoming/store.js';
@@ -80,12 +80,12 @@ async function scopeOf(
 const utc = (at: number) => `${new Date(at).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 
 const inputName = (input: Input) =>
-  `[${input.id}] ${input.purpose ? `“${input.purpose}”` : '(no purpose set)'}`;
+  input.purpose ? `“${input.purpose}” [${input.id}]` : `(unnamed) [${input.id}]`;
 
 const routineName = (id: string, routine: Trigger | null) =>
   routine ? `[${id}] “${triggerWhat(routine)}”` : `[${id}] (no longer exists)`;
 
-export function routineDestination(routine: Trigger): string {
+function routineDestination(routine: Trigger): string {
   return routine.binding.type === 'channel'
     ? `#${routine.binding.channel_name}`
     : `a DM with <@${routine.binding.user_id}>`;
@@ -93,8 +93,8 @@ export function routineDestination(routine: Trigger): string {
 
 function describeInput({ input, latest, routines }: InputListing): string {
   const lines = [
-    `• ${inputName(input)} — ${input.state}, ${INPUT_AUTH_WORD[input.auth]}, ${
-      input.owner ? `owned by <@${input.owner}>` : 'managed by the operator'
+    `• ${inputName(input)} — ${input.state}, ${INPUT_AUTH_WORD[input.auth]}${
+      input.owner ? '' : ', managed by the operator'
     }; ${latest ? `last delivery ${utc(latest.receivedAt)}` : 'no delivery on record'}`,
   ];
   for (const { id, routine } of routines)
@@ -107,7 +107,7 @@ function describeInput({ input, latest, routines }: InputListing): string {
   return lines.join('\n');
 }
 
-export const NO_INPUTS_VISIBLE = 'There are no incoming events inputs visible from here.';
+export const NO_INPUTS_VISIBLE = 'There are no webhooks visible from here.';
 
 export async function listInputs(
   services: InputServices,
@@ -130,17 +130,17 @@ export async function listInputs(
 
 export function describeInputs(listings: InputListing[]): string {
   if (listings.length === 0) return NO_INPUTS_VISIBLE;
-  return `Inputs visible here (${listings.length}):\n${listings.map(describeInput).join('\n')}`;
+  return `Webhooks visible here (${listings.length}):\n${listings.map(describeInput).join('\n')}`;
 }
 
 /** A reason not listed here is shown as recorded. */
 const ENDED_BECAUSE: Record<string, string> = {
   routine_paused: 'the routine was paused',
   routine_deleted: 'the routine was deleted',
-  routine_unlinked: 'the routine was disconnected from the input',
-  routine_changed: 'the routine no longer listens to this input',
-  input_paused: 'the input was paused',
-  input_deleted: 'the input was deleted',
+  routine_unlinked: 'the routine was disconnected from the webhook',
+  routine_changed: 'the routine no longer listens to this webhook',
+  input_paused: 'the webhook was paused',
+  input_deleted: 'the webhook was deleted',
   triggers_disabled: 'triggers are switched off on this instance',
   destination_unreachable: "the routine's conversation could not be reached",
   daily_cap: 'the daily limit of automated runs was reached',
@@ -189,8 +189,8 @@ async function deliveryLines(
     return [
       `${at}skipped: ${
         delivery.ignoredReason === 'paused'
-          ? 'the input was paused'
-          : 'a filter excluded it, or no routine was taking events'
+          ? 'the webhook was paused'
+          : 'no automation was taking events'
       }`,
     ];
 
@@ -216,21 +216,21 @@ export async function describeInputHistory(
   lookups: InventoryLookups,
 ): Promise<string> {
   const input = services.store.input(inputId);
-  if (!input) return `No input ${inputId} found.`;
+  if (!input) return `No webhook ${inputId} found.`;
   const scope = await scopeOf(input, origin, lookups);
   if (!scope)
-    return `Input ${inputId} isn't visible from here, so its history can't be read from this conversation.`;
+    return `Webhook ${inputId} isn't visible from here, so its history can't be read from this conversation.`;
 
   const days = Math.round(DEFAULT_DISPATCH_POLICY.receiptRetentionMs / DAY_MS);
   const kept = `Deliveries stay on record for ${days} days. No event content is kept.`;
   const deliveries = services.store.deliveryHistory(input.id, HISTORY_LIMIT);
   if (deliveries.length === 0)
-    return `Input ${inputName(input)} has no delivery on record. ${kept}`;
+    return `Webhook ${inputName(input)} has no delivery on record. ${kept}`;
 
   const lines: string[] = [];
   for (const delivery of deliveries) lines.push(...(await deliveryLines(delivery, scope, lookups)));
   return [
-    `History of input ${inputName(input)}, newest first. ${kept}`,
+    `History of webhook ${inputName(input)}, newest first. ${kept}`,
     ...lines,
     ...(deliveries.length === HISTORY_LIMIT ? [`Showing the newest ${HISTORY_LIMIT}.`] : []),
   ].join('\n');

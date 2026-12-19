@@ -87,23 +87,16 @@ it('creates a signed input and prints its callback URL and its secret', async ()
   expect(secret).toMatch(/^whsec_/);
   expect(output.split(secret)).toHaveLength(2);
   const input = store.input(id);
-  expect(input).toMatchObject({ state: 'enabled', auth: 'standard_webhooks', filter: [] });
+  expect(input).toMatchObject({ state: 'enabled', auth: 'standard_webhooks' });
   expect(await secrets.read(input?.secretRefs[0] ?? '')).toBe(secret);
 });
 
-it('creates a bearer input with a filter', async () => {
-  const filter = [{ pointer: '/type', op: 'equals', value: 'meeting.ended' }];
-
-  const { id, secret, output } = await created(
-    '--auth',
-    'bearer',
-    '--filter',
-    JSON.stringify(filter),
-  );
+it('creates a bearer input', async () => {
+  const { id, secret, output } = await created('--auth', 'bearer');
 
   expect(secret).not.toMatch(/^whsec_/);
   expect(output).toContain('Authorization: Bearer');
-  expect(store.input(id)).toMatchObject({ auth: 'bearer', filter });
+  expect(store.input(id)).toMatchObject({ auth: 'bearer' });
 });
 
 it('creates and rotates a URL-only input, printing the URL that holds its key', async () => {
@@ -139,8 +132,7 @@ it('prints the path alone when the public URL is not configured', async () => {
 it.each([
   [['create', '--auth', 'basic'], /signed, bearer or url/],
   [['create', '--auth', 'constructor'], /signed, bearer or url/],
-  [['create', '--filter', '{'], /not valid JSON/],
-  [['create', '--filter', '[{"pointer":"type","op":"present"}]'], /not a valid filter/],
+  [['create', '--filter', '[]'], /Unknown option/],
   [['create', '--label', 'x'], /Unknown option/],
   [['create', '--auth'], /needs a value/],
   [['pause'], /Usage/],
@@ -223,6 +215,49 @@ it('rotates a key, prints the new one once and removes the old one', async () =>
   expect(next).not.toBe(secret);
   expect(readdirSync(secretsDir)).toHaveLength(1);
   expect(await secrets.read(store.input(id)?.secretRefs[0] ?? '')).toBe(next);
+});
+
+it('renames an input and refuses a name Slack would read as markup', async () => {
+  const { id } = await created();
+  printed = [];
+
+  await run('rename', id, '  Build finished ');
+  await expect(run('rename', id, 'a <b>')).rejects.toThrow(/name is refused: .*without <, >, &/);
+  await expect(run('rename', id)).rejects.toThrow(/Usage: incoming rename/);
+  await expect(run('rename', 'inp-NOSUCHAAAAAAAAAAAAAAAA', 'x')).rejects.toThrow(/No input/);
+
+  expect(printed).toEqual([`Input ${id} is now named “Build finished”.`]);
+  expect(store.input(id)?.purpose).toBe('Build finished');
+});
+
+it('changes how an input connects with a new key, and leaves the same way alone', async () => {
+  const { id, secret } = await created();
+  printed = [];
+
+  await run('auth', id, 'signed');
+  expect(printed).toEqual([`Input ${id} already connects as signed.`]);
+
+  printed = [];
+  await run('auth', id, 'bearer');
+
+  const [changed, shown] = printed;
+  expect(changed).toBe(`Input ${id} now connects as bearer. The old key no longer works.`);
+  const next = shown?.replace('Secret:        ', '');
+  expect(next).not.toBe(secret);
+  const input = store.input(id);
+  expect(input?.auth).toBe('bearer');
+  const stored = expectDefined(await secrets.read(input?.secretRefs[0] ?? ''));
+  expect(senderKey('bearer', stored)).toBe(next);
+  expect(readdirSync(secretsDir)).toHaveLength(1);
+});
+
+it('refuses an unknown connection or a deleted input', async () => {
+  const { id } = await created();
+
+  await expect(run('auth', id, 'basic')).rejects.toThrow(/signed, bearer or url/);
+  await expect(run('auth', id)).rejects.toThrow(/Usage: incoming auth/);
+  await run('delete', id);
+  await expect(run('auth', id, 'url')).rejects.toThrow(/was deleted/);
 });
 
 it('rotates no key of an input that is deleted or unknown', async () => {
@@ -497,7 +532,7 @@ it.each([
   else expect(check).not.toThrow();
 });
 
-it('lists the owner and the purpose of an input made in Slack', async () => {
+it('lists the owner and the name of an input made in Slack', async () => {
   const { createInput } = await import('../inputs.js');
   const { input } = await createInput(
     { store, secrets },
@@ -510,6 +545,6 @@ it('lists the owner and the purpose of an input made in Slack', async () => {
 
   const lines = printed.join('\n').split('\n');
   const row = lines.findIndex((line) => line.startsWith(input.id));
-  expect(lines[row + 1]).toBe('  owner: U0DANA  purpose: Meeting recordings');
+  expect(lines[row + 1]).toBe('  owner: U0DANA  name: Meeting recordings');
   expect(lines.filter((line) => line.includes('owner:'))).toHaveLength(1);
 });

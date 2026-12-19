@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /** Approving an event routine: who may approve it, and the inputs it gets created and linked before it is enabled. */
-import {
-  fetchChannelIsPrivate,
-  getUserInfo,
-  isChannelShared,
-  isInternalMemoryUser,
-} from '../connectors/slack/client.js';
-import { formatConversationLabel } from '../connectors/slack/channel-ids.js';
+import { getUserInfo, isChannelShared, isInternalMemoryUser } from '../connectors/slack/client.js';
 import { inputServices, routineMayUseInput } from '../incoming/access.js';
 import {
   createInput,
@@ -17,12 +11,9 @@ import {
 } from '../incoming/inputs.js';
 import type { Input, InputActor } from '../incoming/types.js';
 import type { Trigger, TriggerBinding, TriggerCondition } from '../types/trigger.js';
-import {
-  buildRoutineReviewBlocks,
-  isEventCondition,
-  type RoutineSource,
-} from './routine-review.js';
+import { buildRoutineReviewBlocks, isEventRoutine } from './routine-review.js';
 import { logger } from './logger.js';
+import { triggerWhere } from './trigger-scheduler.js';
 import { triggerExists } from './trigger-store.js';
 
 export type RoutineRefusalReason =
@@ -68,7 +59,7 @@ export function routineInputRefusal(
     const input = store?.input(condition.input_id);
     if (!input || (triggerId && input.routines.includes(triggerId))) continue;
     if (input.owner || input.routines.length > goneRoutines(input, triggerExists).length)
-      return 'that input already belongs to a routine; set this one up with `new_input`, which gives it its own input';
+      return 'that webhook already belongs to an automation; set this one up with `new_input`, which gives it its own webhook';
   }
   return null;
 }
@@ -148,26 +139,35 @@ export async function discardInputs(ids: readonly string[]): Promise<void> {
   }
 }
 
-/** Deletes the Slack-made inputs linked to a routine that was deleted, and returns how many. Operator-made inputs stay. */
-export async function deleteRoutineInputs(routine: Trigger): Promise<number> {
+/**
+ * Deletes the Slack-made inputs linked to a routine that was deleted. Returns their names (id when unnamed), and how many
+ * of its event conditions named an input that was already deleted or missing. Operator-made inputs stay, uncounted.
+ */
+export async function deleteRoutineInputs(
+  routine: Trigger,
+): Promise<{ deleted: string[]; alreadyGone: number }> {
+  const result = { deleted: [] as string[], alreadyGone: 0 };
   const inputIds = routine.conditions.flatMap((c) =>
     c.type === 'incoming_event' ? [c.input_id] : [],
   );
-  if (inputIds.length === 0) return 0;
+  if (inputIds.length === 0) return result;
   const services = inputServices();
   if (!services) {
     logger.error(
       'routine-approval',
       `Routine ${routine.id} was deleted while the inbox is closed, so its inputs were left`,
     );
-    return 0;
+    return result;
   }
-  let deleted = 0;
   for (const id of inputIds) {
     try {
       const input = services.store.input(id);
-      if (!input?.owner || !routineMayUseInput(input, routine.id)) continue;
-      if (await deleteInput(services, id)) deleted++;
+      if (!input || input.state === 'deleted') {
+        result.alreadyGone++;
+        continue;
+      }
+      if (!input.owner || !routineMayUseInput(input, routine.id)) continue;
+      if (await deleteInput(services, id)) result.deleted.push(input.purpose || input.id);
     } catch (error) {
       logger.error(
         'routine-approval',
@@ -176,53 +176,13 @@ export async function deleteRoutineInputs(routine: Trigger): Promise<number> {
       );
     }
   }
-  return deleted;
+  return result;
 }
 
-/** The review card of an event routine, with its inputs read from the inbox and its audience from Slack as they are now. */
+/** The review card of an event routine. */
 export async function routineReviewBlocks(trigger: Trigger): Promise<unknown[]> {
-  const sources = trigger.conditions.filter(isEventCondition).map(reviewSource);
-  if (sources.length === 0) throw new Error(`Trigger ${trigger.id} is not an event routine`);
-  return buildRoutineReviewBlocks(trigger, {
-    sources,
-    audience: await reviewAudience(trigger.binding),
-  });
-}
-
-function reviewSource(
-  condition: Extract<TriggerCondition, { type: 'incoming_event' | 'new_input_event' }>,
-): RoutineSource {
-  const routineFilter = condition.filter ?? [];
-  if (condition.type === 'new_input_event')
-    return {
-      label: `New input “${condition.purpose}”`,
-      owner: { kind: 'approver' },
-      inputFilter: [],
-      routineFilter,
-    };
-
-  const input = inputServices()?.store.input(condition.input_id);
-  if (!input || input.state === 'deleted')
-    return {
-      label: `Input \`${condition.input_id}\`, which could not be found`,
-      owner: { kind: 'unknown' },
-      inputFilter: [],
-      routineFilter,
-    };
-  return {
-    label: input.purpose ? `Input “${input.purpose}” (\`${input.id}\`)` : `Input \`${input.id}\``,
-    owner: input.owner ? { kind: 'user', userId: input.owner } : { kind: 'operator' },
-    inputFilter: input.filter,
-    routineFilter,
-  };
-}
-
-async function reviewAudience(binding: TriggerBinding): Promise<string> {
-  const label = formatConversationLabel(binding.channel_name);
-  if (binding.type === 'user') return `${label}, a direct message`;
-  // A channel Slack cannot be asked about is called private, the narrower claim.
-  const isPrivate = await fetchChannelIsPrivate(binding.channel_id).catch(() => true);
-  return `${label}, a ${isPrivate ? 'private' : 'public'} channel`;
+  if (!isEventRoutine(trigger)) throw new Error(`Trigger ${trigger.id} is not an event routine`);
+  return buildRoutineReviewBlocks(trigger, triggerWhere(trigger));
 }
 
 /** What to tell the person whose approval was refused. */
@@ -233,16 +193,16 @@ export function routineRefusalText(
     case 'stale_card':
       return 'This card is out of date: the proposal changed after it was posted. Use the newest card in this thread.';
     case 'not_internal':
-      return 'Only a member of this workspace can approve an event routine.';
+      return 'Only a member of this workspace can approve an automation that takes events.';
     case 'shared_channel':
-      return 'An event routine cannot run in a channel shared with another organisation, so nothing was set up.';
+      return 'An automation that takes events cannot run in a channel shared with another organisation, so nothing was set up.';
     case 'inbox_closed':
       return 'Incoming events are not available right now, so nothing was set up. Try again later.';
     case 'input_gone':
-      return 'The input this routine listens to no longer exists, so nothing was set up.';
+      return 'A webhook this automation takes events from no longer exists, so nothing was set up.';
     case 'input_taken':
-      return 'This routine names an input that already belongs to another routine, so nothing was set up. Ask me to set it up with its own input.';
+      return 'This automation names a webhook that already belongs to another automation, so nothing was set up. Ask me to set it up with its own webhook.';
     case 'destination':
-      return 'This routine can no longer deliver to its conversation, so it was not enabled.';
+      return 'This automation can no longer deliver to its conversation, so it was not enabled.';
   }
 }

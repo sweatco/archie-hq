@@ -3,14 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { lastRefusedDelivery } from './refusals.js';
 import type { InputSecrets } from './secrets.js';
 import type { IncomingStore } from './store.js';
-import {
-  inputFilterSchema,
-  type Input,
-  type InputActor,
-  type InputAuth,
-  type PointerCheck,
-  type Receipt,
-} from './types.js';
+import { inputPurposeSchema, type Input, type InputActor, type InputAuth } from './types.js';
 
 export interface InputServices {
   store: IncomingStore;
@@ -19,7 +12,6 @@ export interface InputServices {
 
 export interface NewInput {
   auth?: InputAuth;
-  filter?: PointerCheck[];
   owner?: string | null;
   purpose?: string;
   /** The trigger it is created for, linked from the start. */
@@ -35,14 +27,12 @@ export async function createInput(
   services: InputServices,
   spec: NewInput,
 ): Promise<{ input: Input; secret: string }> {
-  const filter = inputFilterSchema.parse(spec.filter ?? []);
   const { ref, secret } = await services.secrets.create();
   const input: Input = {
     id: newInputId(),
     state: 'enabled',
     auth: spec.auth ?? 'standard_webhooks',
     secretRefs: [ref],
-    filter,
     routines: spec.routine ? [spec.routine] : [],
     revision: 1,
     owner: spec.owner ?? null,
@@ -76,9 +66,9 @@ export async function discardInput(services: InputServices, id: string): Promise
   for (const ref of input.secretRefs) await services.secrets.remove(ref);
 }
 
-/** The operator manages every input. A Slack user manages the inputs they own; an input without an owner is the operator's alone. */
+/** The operator manages every input. A Slack user manages any input made in Slack; the caller checks they are a member of the workspace. */
 export function mayManageInput(input: Input, actor: InputActor): boolean {
-  return actor.kind === 'operator' || (input.owner !== null && input.owner === actor.userId);
+  return actor.kind === 'operator' || input.owner !== null;
 }
 
 /** Null unless the input exists, is not deleted and the actor may manage it. */
@@ -106,15 +96,16 @@ export function setInputPaused(
   return changed && changed.state !== 'deleted' ? changed : null;
 }
 
-/** Changes how the sender shows the key. The way it used until now is refused from the next delivery. */
-export function setInputAuth(
+/** Throws when `name` is not a valid purpose. */
+export function renameInput(
   store: IncomingStore,
   actor: InputActor,
   inputId: string,
-  auth: InputAuth,
+  name: string,
 ): Input | null {
+  const purpose = inputPurposeSchema.parse(name);
   if (!managedInput(store, actor, inputId)) return null;
-  const changed = store.setInputAuth(inputId, auth);
+  const changed = store.setInputPurpose(inputId, purpose);
   return changed && changed.state !== 'deleted' ? changed : null;
 }
 
@@ -161,7 +152,7 @@ export type KeyReveal =
   | { status: 'revealed'; secret: string }
   | { status: 'refused'; reason: 'unknown_input' | 'input_deleted' | 'not_owner' | 'unreadable' };
 
-/** Only the owner reads a key. The operator replaces one instead of reading it. */
+/** A Slack user reads the key of an input made in Slack. The operator replaces one instead of reading it. */
 export async function revealKey(
   services: InputServices,
   actor: InputActor,
@@ -170,7 +161,7 @@ export async function revealKey(
   const input = services.store.input(inputId);
   if (!input) return { status: 'refused', reason: 'unknown_input' };
   if (input.state === 'deleted') return { status: 'refused', reason: 'input_deleted' };
-  if (actor.kind !== 'slack_user' || input.owner !== actor.userId)
+  if (actor.kind !== 'slack_user' || input.owner === null)
     return { status: 'refused', reason: 'not_owner' };
   const secret = await readKey(services, input);
   return secret ? { status: 'revealed', secret } : { status: 'refused', reason: 'unreadable' };
@@ -209,35 +200,32 @@ export async function rotateKey(
   return { input: change.input, secret, leftBehind };
 }
 
-/** What Archie holds about an input's sender. Reading it starts nothing and writes nothing. */
+/** A new key, then the new way to show it: the old key and way are refused from the next delivery. */
+export async function changeConnection(
+  services: InputServices,
+  actor: InputActor,
+  inputId: string,
+  auth: InputAuth,
+): Promise<KeyRotation | null> {
+  const rotation = await rotateKey(services, actor, inputId);
+  if (!rotation) return null;
+  const changed = services.store.setInputAuth(inputId, auth);
+  if (!changed || changed.state === 'deleted') return null;
+  return { ...rotation, input: changed };
+}
+
+/** What Archie holds about an input's sender. */
 export interface ConnectionStatus {
-  keyReadable: boolean;
   /** The newest delivery that authenticated, recorded or not acted on. */
-  lastReceipt:
-    | (Pick<Receipt, 'receivedAt' | 'outcome' | 'ignoredReason'> & {
-        /** A routine took it. False for a delivery whose handoff was skipped, cancelled or failed. */
-        started: boolean;
-      })
-    | null;
+  lastReceivedAt: number | null;
   /** The newest delivery whose signature or token did not verify, since the daemon started. */
   lastRefusedAt: number | null;
 }
 
-export async function connectionStatus(
-  services: InputServices,
-  input: Input,
-): Promise<ConnectionStatus> {
+export function connectionStatus(services: InputServices, input: Input): ConnectionStatus {
   const [newest] = services.store.deliveryHistory(input.id, 1);
   return {
-    keyReadable: (await readKey(services, input)) !== null,
-    lastReceipt: newest
-      ? {
-          receivedAt: newest.receivedAt,
-          outcome: newest.outcome,
-          ignoredReason: newest.ignoredReason,
-          started: newest.handoffs.some((handoff) => handoff.state === 'accepted'),
-        }
-      : null,
+    lastReceivedAt: newest?.receivedAt ?? null,
     lastRefusedAt: lastRefusedDelivery(input.id),
   };
 }

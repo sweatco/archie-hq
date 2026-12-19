@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from 'vitest';
-import { expectDefined } from '../../test-support/assertions.js';
 import type { Trigger, TriggerCondition } from '../../types/trigger.js';
 import {
   approvalReference,
@@ -9,15 +8,9 @@ import {
   isEventRoutine,
   parseApprovalReference,
   routineDigest,
-  type RoutineReview,
 } from '../routine-review.js';
 
-const ENDED = { pointer: '/type', op: 'equals', value: 'meeting.ended' } as const;
-const NEW_INPUT: TriggerCondition = {
-  type: 'new_input_event',
-  purpose: 'Meeting recordings',
-  filter: [ENDED],
-};
+const NEW_INPUT: TriggerCondition = { type: 'new_input_event', purpose: 'Meeting recordings' };
 
 function proposal(over: Partial<Trigger> = {}): Trigger {
   return {
@@ -33,17 +26,7 @@ function proposal(over: Partial<Trigger> = {}): Trigger {
   };
 }
 
-const REVIEW: RoutineReview = {
-  sources: [
-    {
-      label: 'New input “Meeting recordings”',
-      owner: { kind: 'approver' },
-      inputFilter: [],
-      routineFilter: [ENDED],
-    },
-  ],
-  audience: '#notes, a private channel',
-};
+const WHERE = '#notes';
 
 const text = (blocks: unknown[]) => JSON.stringify(blocks);
 
@@ -52,7 +35,6 @@ describe('routineDigest', () => {
     ['the instructions', { action: { prompt: 'Summarize the meeting. Then page the CEO.' } }],
     ['the summary', { summary: 'Something else' }],
     ['the destination', { binding: { type: 'channel', channel_id: 'C0ALL', channel_name: 'all' } }],
-    ['the filter', { conditions: [{ ...NEW_INPUT, filter: [] }] }],
     ['the purpose', { conditions: [{ ...NEW_INPUT, purpose: 'Deploys' }] }],
     [
       'the input',
@@ -86,7 +68,7 @@ describe('bindNewInputs', () => {
 
     expect(bindNewInputs(trigger, ['inp-AAAAAAAAAAAAAAAAAAAAAA'])).toBe(true);
     expect(trigger.conditions).toEqual([
-      { type: 'incoming_event', input_id: 'inp-AAAAAAAAAAAAAAAAAAAAAA', filter: [ENDED] },
+      { type: 'incoming_event', input_id: 'inp-AAAAAAAAAAAAAAAAAAAAAA' },
     ]);
   });
 
@@ -99,91 +81,38 @@ describe('bindNewInputs', () => {
 });
 
 describe('the review card', () => {
-  it('shows the source, the owner, the filter, the audience and the instructions', () => {
-    const shown = text(buildRoutineReviewBlocks(proposal(), REVIEW));
-
-    expect(shown).toContain('*Source*\\nNew input “Meeting recordings”"');
-    expect(shown).toContain('whoever approves this');
-    expect(shown).toContain('`/type` is \\"meeting.ended\\"');
-    expect(shown).toContain('#notes, a private channel');
-    expect(shown).toContain('Summarize the meeting.');
-  });
-
-  it('shows one input beside what and audience, as one section', () => {
-    const [, overview, next] = buildRoutineReviewBlocks(proposal(), REVIEW) as Array<{
+  it('shows what, where and the instructions', () => {
+    const blocks = buildRoutineReviewBlocks(proposal(), WHERE) as Array<{
+      text?: { text: string };
       fields?: Array<{ text: string }>;
     }>;
 
-    expect(overview?.fields?.map((f) => f.text.split('\n')[0])).toEqual([
-      '*What*',
-      '*Audience*',
-      '*Source*',
-      '*Owner*',
-      '*Filter*',
+    expect(blocks[0]?.text?.text).toBe('*Set up this automation?*');
+    expect(blocks[1]?.fields?.map((f) => f.text)).toEqual([
+      '*What*\nMeeting notes',
+      '*Where*\n#notes',
     ]);
-    expect(next?.fields).toBeUndefined();
-  });
-
-  it('shows every input with its label, owner and filter, in order', () => {
-    const several: RoutineReview = {
-      sources: [
-        expectDefined(REVIEW.sources[0]),
-        {
-          label: 'Input “Build finished” (`inp-BBBBBBBBBBBBBBBBBBBBBB`)',
-          owner: { kind: 'user', userId: 'U0DANA' },
-          inputFilter: [{ pointer: '/status', op: 'equals', value: 'ok' }],
-          routineFilter: [],
-        },
-        {
-          label: 'Input `inp-CCCCCCCCCCCCCCCCCCCCCC`',
-          owner: { kind: 'operator' },
-          inputFilter: [],
-          routineFilter: [],
-        },
-      ],
-      audience: REVIEW.audience,
-    };
-
-    const blocks = buildRoutineReviewBlocks(proposal(), several) as Array<{
-      fields?: Array<{ text: string }>;
-    }>;
-
-    const sections = blocks.filter((block) => block.fields).map((block) => block.fields ?? []);
-    expect(sections.map((fields) => fields.map((f) => f.text.split('\n')[0]))).toEqual([
-      ['*What*', '*Audience*'],
-      ['*Source 1 of 3*', '*Owner*', '*Filter*'],
-      ['*Source 2 of 3*', '*Owner*', '*Filter*'],
-      ['*Source 3 of 3*', '*Owner*', '*Filter*'],
-    ]);
+    expect(blocks[2]?.text?.text).toBe('*Instructions*');
     const shown = text(blocks);
-    expect(shown).toContain('New input “Meeting recordings”');
-    expect(shown).toContain('whoever approves this');
-    expect(shown).toContain('`/type` is \\"meeting.ended\\"');
-    expect(shown).toContain('Input “Build finished” (`inp-BBBBBBBBBBBBBBBBBBBBBB`)');
-    expect(shown).toContain('<@U0DANA>');
-    expect(shown).toContain('`/status` is \\"ok\\"');
-    expect(shown).toContain('the operator');
-    expect(shown).toContain('every event the input receives');
+    expect(shown).toContain('Summarize the meeting.');
+    expect(shown).not.toContain('Meeting recordings');
   });
 
-  it('stays within a message with five inputs and the longest instructions', () => {
-    const source = expectDefined(REVIEW.sources[0]);
-    const blocks = buildRoutineReviewBlocks(proposal({ action: { prompt: 'x'.repeat(40_000) } }), {
-      sources: Array.from({ length: 5 }, () => ({ ...source, label: 'l'.repeat(3000) })),
-      audience: REVIEW.audience,
-    }) as Array<{ fields?: Array<{ text: string }> }>;
+  it('stays within a message with the longest instructions', () => {
+    const blocks = buildRoutineReviewBlocks(
+      proposal({ action: { prompt: 'x'.repeat(40_000) }, summary: 's'.repeat(3000) }),
+      WHERE,
+    ) as Array<{ fields?: Array<{ text: string }> }>;
 
     expect(blocks.length).toBeLessThanOrEqual(50);
-    for (const block of blocks) {
-      expect(block.fields?.length ?? 0).toBeLessThanOrEqual(10);
+    for (const block of blocks)
       for (const field of block.fields ?? []) expect(field.text.length).toBeLessThanOrEqual(2000);
-    }
   });
 
   it('shows long instructions in full, over several sections', () => {
     const prompt = `${'a'.repeat(2900)}${'b'.repeat(2900)}END`;
 
-    const blocks = buildRoutineReviewBlocks(proposal({ action: { prompt } }), REVIEW);
+    const blocks = buildRoutineReviewBlocks(proposal({ action: { prompt } }), WHERE);
 
     const sections = blocks
       .map((block) => block as { text?: { type: string; text: string } })
@@ -194,7 +123,7 @@ describe('the review card', () => {
 
   it('says so when the instructions are longer than a card can show', () => {
     const shown = text(
-      buildRoutineReviewBlocks(proposal({ action: { prompt: 'x'.repeat(29_500) } }), REVIEW),
+      buildRoutineReviewBlocks(proposal({ action: { prompt: 'x'.repeat(29_500) } }), WHERE),
     );
 
     expect(shown).toContain('500 more characters than a card can show');
@@ -202,7 +131,7 @@ describe('the review card', () => {
 
   it('keeps text a model wrote from mentioning anyone', () => {
     const shown = text(
-      buildRoutineReviewBlocks(proposal({ summary: 'Notes <!channel> & more' }), REVIEW),
+      buildRoutineReviewBlocks(proposal({ summary: 'Notes <!channel> & more' }), WHERE),
     );
 
     expect(shown).toContain('Notes &lt;!channel&gt; &amp; more');
@@ -211,7 +140,7 @@ describe('the review card', () => {
   it('puts the digest on Approve and the bare id on Deny', () => {
     const trigger = proposal();
 
-    const blocks = buildRoutineReviewBlocks(trigger, REVIEW);
+    const blocks = buildRoutineReviewBlocks(trigger, WHERE);
 
     const actions = blocks.at(-1) as { elements: Array<{ action_id: string; value: string }> };
     expect(actions.elements.map((button) => [button.action_id, button.value])).toEqual([

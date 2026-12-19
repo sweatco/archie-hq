@@ -17,7 +17,7 @@
  * the app the way `subtype-sweep.test.ts` does and captures `app.action`.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Application } from 'express';
 import type { Trigger } from '../../../types/trigger.js';
 
@@ -54,6 +54,7 @@ const bolt = vi.hoisted(() => {
     ) {
       actions.set(name, handler);
     }
+    view(_callbackId: string, _handler: unknown) {}
     async start() {}
     async stop() {}
   }
@@ -192,7 +193,6 @@ vi.mock('../../../system/logger.js', () => ({
 
 import { mountSlackApp } from '../events.js';
 import { postEphemeral } from '../client.js';
-import { setInputServices } from '../../../incoming/access.js';
 import { expectDefined } from '../../../test-support/assertions.js';
 
 const TRIGGER_ID = 'trg-20260729-1056-6nd69p';
@@ -451,6 +451,7 @@ describe('approve_trigger — an event routine is approved from the card that wa
       { kind: 'slack_user', userId: 'U_CLICKER' },
       TRIGGER_ID,
       DIGEST,
+      { channel_id: 'C_THREAD', ts: '1722250000.000100' },
     );
     expect(task.handleTriggerApproval).not.toHaveBeenCalled();
   });
@@ -463,7 +464,7 @@ describe('approve_trigger — an event routine is approved from the card that wa
     expect(postEphemeral).toHaveBeenCalledWith(
       'C_THREAD',
       'U_CLICKER',
-      'Only a member of this workspace can approve an event routine.',
+      'Only a member of this workspace can approve an automation that takes events.',
       '1722249000.000100',
     );
     expect(updateSlackMessageSafely).not.toHaveBeenCalled();
@@ -481,7 +482,15 @@ describe('approve_trigger — an event routine is approved from the card that wa
     expect(postEphemeral).not.toHaveBeenCalled();
   });
 
-  it('says who owns the new input when the approval created one', async () => {
+  const setupButton = () => {
+    const [line, controls] = cardBlocks() as [
+      { text: { text: string } },
+      { elements: Array<{ action_id: string; value: string }> },
+    ];
+    return { line: line.text.text, buttons: controls.elements.map((b) => [b.action_id, b.value]) };
+  };
+
+  it('puts the Setup button under the approved line', async () => {
     taskThatAnswers({
       status: 'approved',
       trigger: { ...eventRoutine(), status: 'enabled' },
@@ -492,17 +501,9 @@ describe('approve_trigger — an event routine is approved from the card that wa
 
     await clickCard(`${TRIGGER_ID}|${DIGEST}`);
 
-    const approved =
-      '✅ Approved by <@U_CLICKER> — *the standup digest* is now on. <@U_CLICKER> owns its new input.';
+    const approved = '✅ Approved by <@U_CLICKER> — *the standup digest* is now on.';
     expect(cardText()).toBe(approved);
-    const [line, controls] = cardBlocks() as [
-      { text: { text: string } },
-      { elements: Array<{ action_id: string; value: string }> },
-    ];
-    expect(line.text.text).toBe(approved);
-    expect(controls.elements.map((button) => [button.action_id, button.value])).toEqual([
-      ['input_settings', 'inp-AAAAAAAAAAAAAAAAAAAAAA'],
-    ]);
+    expect(setupButton()).toEqual({ line: approved, buttons: [['routine_setup', TRIGGER_ID]] });
   });
 
   it('says what waits for the operator on an operator-made input', async () => {
@@ -519,111 +520,30 @@ describe('approve_trigger — an event routine is approved from the card that wa
     expect(cardText()).toMatch(/is now on\. It receives events once an operator links it/);
   });
 
-  it('keeps the Settings button when the card of a routine that is already on is clicked again', async () => {
-    taskThatAnswers({ status: 'not_pending' });
-    loadTrigger.mockResolvedValue({ ...eventRoutine(), status: 'enabled' });
-    const input = {
-      id: 'inp-AAAAAAAAAAAAAAAAAAAAAA',
-      state: 'enabled',
-      owner: 'U_OWNER',
-      routines: [TRIGGER_ID],
-    };
-    setInputServices({ store: { input: () => input } } as never);
+  it('says what waits for the operator on several operator-made inputs', async () => {
+    taskThatAnswers({
+      status: 'approved',
+      trigger: { ...eventRoutine(), status: 'enabled' },
+      created: [],
+      linked: [],
+      awaitingOperator: ['inp-AAAAAAAAAAAAAAAAAAAAAA', 'inp-BBBBBBBBBBBBBBBBBBBBBB'],
+    });
 
-    try {
-      await clickCard(`${TRIGGER_ID}|${DIGEST}`);
-    } finally {
-      setInputServices(null);
-    }
+    await clickCard(`${TRIGGER_ID}|${DIGEST}`);
 
-    expect(cardText()).toMatch(/is already on/);
-    const [, controls] = cardBlocks() as [unknown, { elements: Array<{ action_id: string }> }];
-    expect(controls.elements.map((button) => button.action_id)).toEqual(['input_settings']);
+    expect(cardText()).toMatch(
+      /is now on\. It receives events from each of its 2 operator-made inputs once an operator links it to that input\.$/,
+    );
   });
 
-  describe('with two inputs', () => {
-    const A = 'inp-AAAAAAAAAAAAAAAAAAAAAA';
-    const B = 'inp-BBBBBBBBBBBBBBBBBBBBBB';
-    const twoInputs = (): Trigger => ({
-      ...eventRoutine(),
-      status: 'enabled',
-      conditions: [
-        { type: 'incoming_event', input_id: A },
-        { type: 'incoming_event', input_id: B },
-      ],
-    });
-    const inbox = new Map([
-      [A, { id: A, state: 'enabled', owner: 'U_CLICKER', purpose: 'Meeting recordings' }],
-      [B, { id: B, state: 'enabled', owner: 'U_CLICKER', purpose: 'Build finished' }],
-    ]);
-    const settingsButtons = () => {
-      const [, ...rows] = cardBlocks() as [
-        unknown,
-        ...Array<{ elements: Array<{ action_id: string; value: string; text: { text: string } }> }>,
-      ];
-      return rows
-        .flatMap((row) => row.elements)
-        .map((button) => [button.action_id, button.value, button.text.text]);
-    };
+  it('keeps the Setup button when the card of a routine that is already on is clicked again', async () => {
+    taskThatAnswers({ status: 'not_pending' });
+    loadTrigger.mockResolvedValue({ ...eventRoutine(), status: 'enabled' });
 
-    beforeEach(() => {
-      setInputServices({
-        store: { input: (id: string) => ({ ...inbox.get(id), routines: [TRIGGER_ID] }) },
-      } as never);
-    });
-    afterEach(() => {
-      setInputServices(null);
-    });
+    await clickCard(`${TRIGGER_ID}|${DIGEST}`);
 
-    it('gives each new input its own labelled Settings button and says who owns them', async () => {
-      taskThatAnswers({
-        status: 'approved',
-        trigger: twoInputs(),
-        created: [A, B],
-        linked: [A, B],
-        awaitingOperator: [],
-      });
-
-      await clickCard(`${TRIGGER_ID}|${DIGEST}`);
-
-      expect(cardText()).toBe(
-        '✅ Approved by <@U_CLICKER> — *the standup digest* is now on. <@U_CLICKER> owns its 2 new inputs.',
-      );
-      expect(settingsButtons()).toEqual([
-        ['input_settings', A, 'Settings: Meeting recordings'],
-        ['input_settings', B, 'Settings: Build finished'],
-      ]);
-    });
-
-    it('says what waits for the operator on several operator-made inputs', async () => {
-      taskThatAnswers({
-        status: 'approved',
-        trigger: twoInputs(),
-        created: [],
-        linked: [],
-        awaitingOperator: [A, B],
-      });
-
-      await clickCard(`${TRIGGER_ID}|${DIGEST}`);
-
-      expect(cardText()).toMatch(
-        /is now on\. It receives events from each of its 2 operator-made inputs once an operator links it to that input\.$/,
-      );
-      expect(cardBlocks()).toEqual([]);
-    });
-
-    it('keeps both Settings buttons when the card of a routine that is already on is clicked again', async () => {
-      taskThatAnswers({ status: 'not_pending' });
-      loadTrigger.mockResolvedValue(twoInputs());
-
-      await clickCard(`${TRIGGER_ID}|${DIGEST}`);
-
-      expect(cardText()).toMatch(/is already on/);
-      expect(settingsButtons()).toEqual([
-        ['input_settings', A, 'Settings: Meeting recordings'],
-        ['input_settings', B, 'Settings: Build finished'],
-      ]);
-    });
+    expect(cardText()).toMatch(/is already on/);
+    expect(setupButton().buttons).toEqual([['routine_setup', TRIGGER_ID]]);
   });
 
   it('reports the approval, not a failure, when the card cannot be rewritten', async () => {

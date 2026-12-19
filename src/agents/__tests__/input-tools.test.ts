@@ -84,8 +84,6 @@ function makeAgent(): Agent {
   } as unknown as Agent;
 }
 
-const postPanelToUser = vi.fn();
-
 function taskIn(conversationId: string): Task {
   const key = `slack:${conversationId}:1.0`;
   return {
@@ -97,7 +95,6 @@ function taskIn(conversationId: string): Task {
     },
     touch: vi.fn(),
     debouncedSave: vi.fn(),
-    postPanelToUser,
   } as unknown as Task;
 }
 
@@ -132,7 +129,6 @@ beforeEach(() => {
       state: 'enabled',
       auth: 'standard_webhooks',
       secretRefs: ['sec-1'],
-      filter: [],
       routines: [NOTES],
       revision: 1,
       owner: 'U0DANA',
@@ -146,7 +142,6 @@ beforeEach(() => {
       state: 'enabled',
       auth: 'standard_webhooks',
       secretRefs: ['sec-2'],
-      filter: [],
       routines: [LEADS],
       revision: 1,
       owner: 'U0DANA',
@@ -181,7 +176,6 @@ beforeEach(() => {
     ),
   );
   loadMetadata.mockResolvedValue(null);
-  postPanelToUser.mockResolvedValue(true);
 });
 
 afterEach(() => {
@@ -193,51 +187,18 @@ afterEach(() => {
 it("lists from a public channel no input of a private channel's routine", async () => {
   const listed = await call('list_inputs', taskIn('C0GENERAL'));
 
-  expect(listed).toContain(`routine [${NOTES}] (enabled) “Meeting notes” — delivers to #notes`);
+  expect(listed).toContain('Meeting recordings');
+  expect(listed).toContain('“Meeting notes”');
+  expect(listed).toContain('#notes');
   expect(listed).not.toContain('Lead');
   expect(listed).not.toContain(PRIVATE_INPUT);
 });
 
-it('lists every input of the owner in their DM', async () => {
+it('lists every input its maker set up in Slack in their DM', async () => {
   const listed = await call('list_inputs', taskIn('D0DANA'));
 
   expect(listed).toContain('Meeting notes');
   expect(listed).toContain('Lead alerts');
-});
-
-it("posts a panel that names only what the conversation may see, with the owner's Settings button", async () => {
-  const answer = await call('show_inputs', taskIn('C0GENERAL'));
-
-  expect(answer).toBe("Posted the panel with 1 input. Don't repeat its content.");
-  const [text, blocks] = postPanelToUser.mock.calls[0] as [string, unknown[]];
-  expect(text).toBe('Incoming-event inputs visible here (1)');
-  const panel = JSON.stringify(blocks);
-  expect(panel).toContain('Meeting recordings');
-  expect(panel).toContain('Meeting notes → #notes');
-  expect(panel).not.toContain('Lead');
-  expect(panel).toContain(`"action_id":"input_settings","value":"${INPUT_ID}"`);
-});
-
-it('posts no panel where no input is visible', async () => {
-  loadTrigger.mockResolvedValue(null);
-  store.unlinkRoutine(INPUT_ID, NOTES);
-
-  expect(await call('show_inputs', taskIn('C0GENERAL'))).toBe(
-    'There are no incoming events inputs visible from here.',
-  );
-  expect(await call('show_inputs', taskIn('C0GENERAL'), { input_id: INPUT_ID })).toBe(
-    `Input ${INPUT_ID} isn't visible from here.`,
-  );
-  expect(postPanelToUser).not.toHaveBeenCalled();
-});
-
-it('answers with the list where there is no Slack thread to post a panel in', async () => {
-  postPanelToUser.mockResolvedValue(false);
-
-  const answer = await call('show_inputs', taskIn('C0GENERAL'));
-
-  expect(answer).toContain('No panel can be posted in this conversation');
-  expect(answer).toContain(`routine [${NOTES}] (enabled) “Meeting notes” — delivers to #notes`);
 });
 
 it('reads a delivery as delivered once its task has opened a thread', async () => {
@@ -269,9 +230,8 @@ it('reads a delivery as delivered once its task has opened a thread', async () =
 
   const shown = await call('get_input_history', taskIn('C0GENERAL'), { input_id: INPUT_ID });
 
-  expect(shown).toContain(
-    `• 2026-11-24 09:00 UTC — delivered: [${NOTES}] “Meeting notes” ran as task-9 and posted in its conversation — ${THREAD_URL}`,
-  );
+  expect(shown).toMatch(/• 2026-11-24 09:00 UTC — delivered: .*“Meeting notes” ran as task-9/);
+  expect(shown).toContain(THREAD_URL);
 });
 
 it('says so when incoming events are not available', async () => {
@@ -281,9 +241,6 @@ it('says so when incoming events are not available', async () => {
     'Incoming events are not available on this instance right now.',
   );
   expect(await call('get_input_history', taskIn('C0GENERAL'), { input_id: INPUT_ID })).toBe(
-    'Incoming events are not available on this instance right now.',
-  );
-  expect(await call('show_inputs', taskIn('C0GENERAL'))).toBe(
     'Incoming events are not available on this instance right now.',
   );
 });

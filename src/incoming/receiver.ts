@@ -7,7 +7,6 @@ import type { Application, NextFunction, Request, Response } from 'express';
 import { logger } from '../system/logger.js';
 import { getIsShuttingDown } from '../system/shutdown.js';
 import { bearerTokenMatches, signatureMatches, tokenMatches } from './authenticate.js';
-import { passesFilter } from './filter.js';
 import { noteRefusedDelivery } from './refusals.js';
 import type { InputSecrets } from './secrets.js';
 import type { IncomingStore, MatchedConsumer, ReceiveResult } from './store.js';
@@ -217,7 +216,6 @@ function matchConsumers(
   input: Input,
   event: Record<string, unknown>,
 ): MatchedConsumer[] {
-  if (!passesFilter(input.filter, event)) return [];
   return consumers.flatMap((consumer) =>
     consumer.match(input, event).map((match) => ({ kind: consumer.kind, ...match })),
   );

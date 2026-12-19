@@ -5,15 +5,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
+  changeConnection,
   connectionStatus,
   createInput,
   deleteInput,
   discardInput,
   linkRoutine,
   mayManageInput,
+  renameInput,
   revealKey,
   rotateKey,
-  setInputAuth,
 } from '../inputs.js';
 import { noteRefusedDelivery } from '../refusals.js';
 import { vaultInputSecrets, type InputSecrets } from '../secrets.js';
@@ -117,18 +118,29 @@ it('gives an input made without an owner to the operator alone', async () => {
   expect(mayManageInput(input, DANA)).toBe(false);
 });
 
-it('lets the owner and the operator link a routine, and nobody else', async () => {
+it('lets any Slack user manage an input made in Slack, not only the one who made it', async () => {
   const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
 
-  expect(linkRoutine(store, EVE, input.id, ROUTINE_ID)).toEqual({
+  expect(mayManageInput(input, EVE)).toBe(true);
+  expect(mayManageInput(input, OPERATOR)).toBe(true);
+});
+
+it("lets a Slack user link a routine to an input made in Slack, and not to the operator's", async () => {
+  const { input: operatorMade } = await createInput({ store, secrets }, { auth: 'bearer' });
+  const { input: slackMade } = await createInput(
+    { store, secrets },
+    { auth: 'bearer', owner: 'U0DANA' },
+  );
+
+  expect(linkRoutine(store, EVE, operatorMade.id, ROUTINE_ID)).toEqual({
     status: 'refused',
     reason: 'not_owner',
   });
-  expect(store.input(input.id)?.routines).toEqual([]);
+  expect(store.input(operatorMade.id)?.routines).toEqual([]);
 
-  expect(linkRoutine(store, DANA, input.id, ROUTINE_ID).status).toBe('changed');
-  expect(linkRoutine(store, OPERATOR, input.id, ROUTINE_ID).status).toBe('unchanged');
-  expect(store.input(input.id)?.routines).toEqual([ROUTINE_ID]);
+  expect(linkRoutine(store, EVE, slackMade.id, ROUTINE_ID).status).toBe('changed');
+  expect(linkRoutine(store, OPERATOR, slackMade.id, ROUTINE_ID).status).toBe('unchanged');
+  expect(store.input(slackMade.id)?.routines).toEqual([ROUTINE_ID]);
 });
 
 it('gives an input to one routine, even for those who manage it', async () => {
@@ -157,21 +169,23 @@ it('refuses a link to an input that is unknown or deleted', async () => {
   });
 });
 
-it('shows a key to the owner and to nobody else', async () => {
+it('shows the key of an input made in Slack to Slack users, and never to the operator', async () => {
   const { input, secret } = await createInput(
     { store, secrets },
     { auth: 'bearer', owner: 'U0DANA' },
   );
+  const { input: operatorMade } = await createInput({ store, secrets }, { auth: 'bearer' });
 
-  await expect(revealKey({ store, secrets }, DANA, input.id)).resolves.toEqual({
-    status: 'revealed',
-    secret,
-  });
-  await expect(revealKey({ store, secrets }, EVE, input.id)).resolves.toEqual({
+  for (const actor of [DANA, EVE])
+    await expect(revealKey({ store, secrets }, actor, input.id)).resolves.toEqual({
+      status: 'revealed',
+      secret,
+    });
+  await expect(revealKey({ store, secrets }, OPERATOR, input.id)).resolves.toEqual({
     status: 'refused',
     reason: 'not_owner',
   });
-  await expect(revealKey({ store, secrets }, OPERATOR, input.id)).resolves.toEqual({
+  await expect(revealKey({ store, secrets }, DANA, operatorMade.id)).resolves.toEqual({
     status: 'refused',
     reason: 'not_owner',
   });
@@ -185,55 +199,24 @@ it('says so when a key cannot be read', async () => {
     status: 'refused',
     reason: 'unreadable',
   });
-  expect((await connectionStatus({ store, secrets }, input)).keyReadable).toBe(false);
 });
 
 it('reports the newest delivery and the last refusal of an input, and nothing for a new one', async () => {
   const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
-  expect(await connectionStatus({ store, secrets }, input)).toEqual({
-    keyReadable: true,
-    lastReceipt: null,
+  expect(connectionStatus({ store, secrets }, input)).toEqual({
+    lastReceivedAt: null,
     lastRefusedAt: null,
   });
 
-  // No routine is linked, so an authenticated delivery is recorded and not acted on.
   const delivery = { inputId: input.id, binding: 'generic', digest: 'd1', body: Buffer.from('{}') };
   store.receive({ ...delivery, eventKey: 'msg_1', receivedAt: 1000 }, []);
   store.receive({ ...delivery, eventKey: 'msg_2', receivedAt: 2000 }, []);
   noteRefusedDelivery(input.id, 3000);
 
-  expect(await connectionStatus({ store, secrets }, input)).toEqual({
-    keyReadable: true,
-    lastReceipt: {
-      receivedAt: 2000,
-      outcome: 'ignored',
-      ignoredReason: 'filtered',
-      started: false,
-    },
+  expect(connectionStatus({ store, secrets }, input)).toEqual({
+    lastReceivedAt: 2000,
     lastRefusedAt: 3000,
   });
-});
-
-it('tells a delivery that started its routine from one that was skipped', async () => {
-  const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
-  const routine = [{ kind: 'routine', consumerId: 'trg-20261121-0900-notes1', snapshot: '{}' }];
-  const delivered = async (eventKey: string, state: 'accepted' | 'skipped') => {
-    const delivery = {
-      inputId: input.id,
-      binding: 'generic',
-      digest: 'd1',
-      body: Buffer.from('{}'),
-    };
-    const receivedAt = Date.now();
-    store.receive({ ...delivery, eventKey, receivedAt }, routine);
-    const claimed = store.claimHandoff(receivedAt + 60_000, 1000);
-    if (!claimed) throw new Error('Expected a waiting handoff');
-    store.finishHandoff(claimed.handoff.id, claimed.token, state, null);
-    return (await connectionStatus({ store, secrets }, input)).lastReceipt;
-  };
-
-  expect(await delivered('msg_1', 'accepted')).toMatchObject({ outcome: 'closed', started: true });
-  expect(await delivered('msg_2', 'skipped')).toMatchObject({ outcome: 'closed', started: false });
 });
 
 it('makes a signed input unless told otherwise', async () => {
@@ -243,23 +226,60 @@ it('makes a signed input unless told otherwise', async () => {
   expect(secret).toMatch(/^whsec_/);
 });
 
-it('changes how the sender connects for those who manage the input, and nobody else', async () => {
+it('renames an input for those who manage it, and nobody else', async () => {
   const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
+  const { input: operatorMade } = await createInput({ store, secrets }, { auth: 'bearer' });
 
-  expect(setInputAuth(store, EVE, input.id, 'url')).toBeNull();
-  expect(store.input(input.id)?.auth).toBe('bearer');
-
-  expect(setInputAuth(store, DANA, input.id, 'url')).toMatchObject({
-    auth: 'url',
-    revision: input.revision + 1,
+  expect(renameInput(store, EVE, input.id, '  Deploys  ')).toMatchObject({
+    purpose: 'Deploys',
+    revision: input.revision,
   });
-  expect(setInputAuth(store, OPERATOR, input.id, 'url')).toMatchObject({
-    revision: input.revision + 1,
-  });
-  expect(store.input(input.id)?.auth).toBe('url');
+  expect(renameInput(store, OPERATOR, operatorMade.id, 'Builds')?.purpose).toBe('Builds');
+  expect(renameInput(store, DANA, operatorMade.id, 'Mine')).toBeNull();
+  expect(store.input(operatorMade.id)?.purpose).toBe('Builds');
 
   await deleteInput({ store, secrets }, input.id);
-  expect(setInputAuth(store, DANA, input.id, 'bearer')).toBeNull();
+  expect(renameInput(store, DANA, input.id, 'Gone')).toBeNull();
+  expect(store.input(input.id)?.purpose).toBe('Deploys');
+});
+
+it('refuses a name Slack would read as markup', async () => {
+  const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
+
+  expect(() => renameInput(store, DANA, input.id, '<!channel>')).toThrow();
+  expect(() => renameInput(store, DANA, input.id, '   ')).toThrow();
+  expect(store.input(input.id)?.purpose).toBe('');
+});
+
+it('changes the connection with a new key, so the old key and way stop working', async () => {
+  const { input, secret } = await createInput(
+    { store, secrets },
+    { auth: 'bearer', owner: 'U0DANA' },
+  );
+  const [oldRef] = input.secretRefs;
+
+  const change = await changeConnection({ store, secrets }, EVE, input.id, 'url');
+
+  expect(change?.input).toMatchObject({ auth: 'url', revision: input.revision + 2 });
+  expect(change?.secret).not.toBe(secret);
+  expect(await secrets.read(oldRef ?? '')).toBeNull();
+  expect(await revealKey({ store, secrets }, DANA, input.id)).toEqual({
+    status: 'revealed',
+    secret: change?.secret,
+  });
+});
+
+it("changes no connection for a Slack user on the operator's input, or on a deleted one", async () => {
+  const { input: operatorMade } = await createInput({ store, secrets }, { auth: 'bearer' });
+  const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
+  await deleteInput({ store, secrets }, input.id);
+
+  expect(await changeConnection({ store, secrets }, DANA, operatorMade.id, 'url')).toBeNull();
+  expect(store.input(operatorMade.id)).toMatchObject({ auth: 'bearer', revision: 1 });
+  expect(await changeConnection({ store, secrets }, DANA, input.id, 'url')).toBeNull();
+  expect(
+    await changeConnection({ store, secrets }, OPERATOR, operatorMade.id, 'url'),
+  ).toMatchObject({ input: { auth: 'url' } });
 });
 
 it('replaces the key for the owner and for the operator, and removes the old one', async () => {
@@ -284,22 +304,17 @@ it('replaces the key for the owner and for the operator, and removes the old one
   });
 });
 
-it('rotates nothing for anyone else, or for an input that is unknown or deleted', async () => {
-  const { input, secret } = await createInput(
-    { store, secrets },
-    { auth: 'bearer', owner: 'U0DANA' },
-  );
+it("rotates nothing for a Slack user on the operator's input, or for one that is unknown or deleted", async () => {
+  const { input: operatorMade } = await createInput({ store, secrets }, { auth: 'bearer' });
+  const { input } = await createInput({ store, secrets }, { auth: 'bearer', owner: 'U0DANA' });
 
-  expect(await rotateKey({ store, secrets }, EVE, input.id)).toBeNull();
-  expect(await revealKey({ store, secrets }, DANA, input.id)).toEqual({
-    status: 'revealed',
-    secret,
-  });
+  expect(await rotateKey({ store, secrets }, DANA, operatorMade.id)).toBeNull();
+  expect(store.input(operatorMade.id)?.secretRefs).toEqual(operatorMade.secretRefs);
   expect(await rotateKey({ store, secrets }, DANA, 'inp-NOSUCHAAAAAAAAAAAAAAAA')).toBeNull();
 
   await deleteInput({ store, secrets }, input.id);
   expect(await rotateKey({ store, secrets }, DANA, input.id)).toBeNull();
-  expect(readdirSync(secretsDir)).toEqual([]);
+  expect(readdirSync(secretsDir)).toHaveLength(1);
 });
 
 it('still hands over the new key when the old file cannot be removed', async () => {

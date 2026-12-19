@@ -47,7 +47,6 @@ it('creates the inbox in an empty database and reopens it with its inputs', () =
       state: 'enabled',
       auth: 'bearer',
       secretRefs: ['sec-1'],
-      filter: [],
       routines: [],
       revision: 1,
       owner: null,
@@ -60,6 +59,9 @@ it('creates the inbox in an empty database and reopens it with its inputs', () =
   const reopened = new IncomingStore(path);
   expect(reopened.input('inp-1')).toMatchObject({ state: 'enabled', secretRefs: ['sec-1'] });
   reopened.close();
+  const db = new DatabaseSync(path, { readOnly: true });
+  expect(db.prepare('SELECT filter FROM inputs').all()).toEqual([{ filter: '[]' }]);
+  db.close();
   expect(inspect()).toEqual({
     version: SCHEMA_VERSION,
     tables: ['handoffs', 'inputs', 'payloads', 'receipts'],
@@ -130,7 +132,6 @@ it('opens a version 1 inbox as the current version with its rows intact', () => 
     state: 'enabled',
     auth: 'bearer',
     secretRefs: ['sec-1'],
-    filter: [],
     routines: [],
     revision: 1,
     owner: null,
@@ -225,7 +226,6 @@ it('keeps a deleted input deleted', () => {
       state: 'enabled',
       auth: 'bearer',
       secretRefs: ['sec-1'],
-      filter: [],
       routines: [],
       revision: 1,
       owner: null,

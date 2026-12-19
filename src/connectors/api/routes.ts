@@ -27,7 +27,6 @@ import {
   listTriggers,
   loadTrigger,
   updateLiveTrigger,
-  deleteTrigger,
   updatePendingTrigger,
   withdrawPendingTrigger,
 } from '../../system/trigger-store.js';
@@ -38,7 +37,8 @@ import {
   describeTrigger,
 } from '../../system/trigger-scheduler.js';
 import type { Trigger } from '../../types/trigger.js';
-import { deleteRoutineInputs, routineRefusalText } from '../../system/routine-approval.js';
+import { routineRefusalText } from '../../system/routine-approval.js';
+import { deleteRoutine } from '../../system/routine-webhooks.js';
 import { isEventRoutine, parseApprovalReference } from '../../system/routine-review.js';
 import { cancelReminder } from '../../system/reminder-scheduler.js';
 
@@ -577,11 +577,7 @@ export function mountApiRoutes(app: Application): void {
         res.json({ ok: true });
         return;
       }
-      deindexTrigger(id);
-      await deleteTrigger(id);
-      await deleteRoutineInputs(trigger);
-      emitEvent('trigger:deleted', id, { trigger_id: id });
-      await announceTriggerChange(trigger, 'deleted');
+      await deleteRoutine(trigger, { eventSource: id });
       res.json({ ok: true });
     } catch (error) {
       logger.error('api', 'Failed to delete trigger', error);

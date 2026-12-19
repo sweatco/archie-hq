@@ -30,7 +30,7 @@ vi.mock('../logger.js', () => ({
   },
 }));
 
-import { announceTriggerChange } from '../trigger-scheduler.js';
+import { announceTriggerChange, triggerWhen } from '../trigger-scheduler.js';
 import { expectDefined } from '../../test-support/assertions.js';
 
 const CHANNEL = 'C0OPS';
@@ -88,5 +88,42 @@ describe('a channel-bound trigger is still announced in its channel', () => {
     };
     expect(call.channel).toBe(CHANNEL);
     expect(call.text).toContain('Morning digest');
+  });
+});
+
+describe('an event routine', () => {
+  const routine = (conditions: Trigger['conditions']): Trigger => ({
+    ...channelTrigger(),
+    conditions,
+    summary: 'Build alerts',
+  });
+  const built = routine([{ type: 'new_input_event', purpose: 'Build finished' }]);
+
+  it.each<[(typeof CHANGES)[number], string]>([
+    ['enabled', '🔔 New automation added — *Build alerts*'],
+    ['edited', '✏️ Automation updated — *Build alerts*'],
+    ['paused', "⏸️ Automation paused — *Build alerts* won't run until it's resumed."],
+    ['resumed', '▶️ Automation resumed — *Build alerts*'],
+    ['deleted', '🗑️ Automation removed — *Build alerts*'],
+  ])('is announced on %s without its webhooks', async (change, text) => {
+    await announceTriggerChange(built, change);
+
+    expect(postSlackMessageMock).toHaveBeenCalledWith({ channel: CHANNEL, text });
+  });
+
+  it('runs on an event from its webhook, by name', () => {
+    expect(triggerWhen(built)).toBe('on an event from its webhook “Build finished”');
+  });
+
+  it('runs on an event from any of its webhooks, named in order', () => {
+    const several = routine([
+      { type: 'new_input_event', purpose: 'Build finished' },
+      { type: 'new_input_event', purpose: 'Deploys' },
+      { type: 'incoming_event', input_id: 'inp-AAAAAAAAAAAAAAAAAAAAAA' },
+    ]);
+
+    expect(triggerWhen(several)).toBe(
+      'on an event from any of its 3 webhooks: “Build finished”, “Deploys”, “inp-AAAAAAAAAAAAAAAAAAAAAA”',
+    );
   });
 });

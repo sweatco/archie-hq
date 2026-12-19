@@ -85,7 +85,6 @@ import type { Task } from '../../tasks/task.js';
 import { routineDigest } from '../../system/routine-review.js';
 
 const TRIGGER_ID = 'trg-20261124-0900-notes1';
-const ENDED = { pointer: '/type', op: 'equals', value: 'meeting.ended' } as const;
 const NEW_INPUT = { type: 'incoming_event', new_input: { purpose: 'Meeting recordings' } };
 const CHANNEL_BINDING = { type: 'channel', channel_id: 'C0NOTES', channel_name: 'notes' };
 
@@ -166,23 +165,15 @@ afterEach(() => {
 });
 
 describe('propose_trigger with a new input', () => {
-  it('stores what the input should be and creates nothing', async () => {
-    const out = await call(
-      'propose_trigger',
-      makeTask(),
-      proposal([{ ...NEW_INPUT, event_filter: [ENDED] }]),
-    );
+  it('stores what the webhook should be and creates nothing', async () => {
+    const out = await call('propose_trigger', makeTask(), proposal([NEW_INPUT]));
 
-    expect(out).toMatch(/the person who approves becomes the owner of that input/);
+    expect(out).toBe(
+      'Trigger proposed and its card posted. Approving it creates its webhook; anyone in the workspace then opens Setup on the card for its URL and key. The card says everything the approver needs: do not add a message about the card or the approval.',
+    );
     expect(saved()).toMatchObject({
       status: 'pending',
-      conditions: [
-        {
-          type: 'new_input_event',
-          purpose: 'Meeting recordings',
-          filter: [ENDED],
-        },
-      ],
+      conditions: [{ type: 'new_input_event', purpose: 'Meeting recordings' }],
     });
   });
 
@@ -191,14 +182,16 @@ describe('propose_trigger with a new input', () => {
 
     await call('propose_trigger', task, proposal([NEW_INPUT]));
 
-    const [, blocks, , , , reference] = expectDefined(
+    const [text, blocks, , , , reference] = expectDefined(
       vi.mocked(task.postInteractiveToUser).mock.calls[0],
     );
+    expect(text).toBe('Set up this automation? Meeting notes · #notes');
     expect(reference).toBe(`${saved().id}|${routineDigest(saved())}`);
     const shown = JSON.stringify(blocks);
-    expect(shown).toContain('*Source*\\nNew input “Meeting recordings”"');
-    expect(shown).toContain('#notes, a private channel');
+    expect(shown).toContain('*What*');
+    expect(shown).toContain('#notes');
     expect(shown).toContain('Summarize the meeting.');
+    expect(shown).not.toContain('Meeting recordings');
   });
 
   it.each([
@@ -244,10 +237,12 @@ describe('propose_trigger with a new input', () => {
     expect(saveTrigger).not.toHaveBeenCalled();
   });
 
-  it.each([2, 5])('accepts %i new inputs and says the approver owns each', async (count) => {
+  it.each([2, 5])('accepts %i new inputs and says Setup has each key', async (count) => {
     const out = await call('propose_trigger', makeTask(), proposal(inputsFor(count)));
 
-    expect(out).toMatch(new RegExp(`creates its ${count} new inputs`));
+    expect(out).toMatch(
+      new RegExp(`creates its ${count} webhooks; anyone in the workspace then opens Setup`),
+    );
     expect(saved().conditions).toHaveLength(count);
     expect(saved().conditions.every((c) => c.type === 'new_input_event')).toBe(true);
   });
@@ -261,17 +256,6 @@ describe('propose_trigger with a new input', () => {
 
     expect(out).toMatch(/Trigger proposed/);
     expect(saved().conditions.map((c) => c.type)).toEqual(['new_input_event', 'incoming_event']);
-  });
-
-  it('shows every new input on the review card', async () => {
-    const task = makeTask();
-
-    await call('propose_trigger', task, proposal(inputsFor(2)));
-
-    const [, blocks] = expectDefined(vi.mocked(task.postInteractiveToUser).mock.calls[0]);
-    const shown = JSON.stringify(blocks);
-    expect(shown).toContain('*Source 1 of 2*\\nNew input “Input 1”');
-    expect(shown).toContain('*Source 2 of 2*\\nNew input “Input 2”');
   });
 
   it('refuses an event routine in a channel shared with another organisation', async () => {
@@ -309,7 +293,7 @@ describe('update_trigger', () => {
       conditions: [NEW_INPUT],
     });
 
-    expect(out).toMatch(/only be set up through a proposal/);
+    expect(out).toMatch(/added to an approved automation from the Setup button on its card/);
     expect(saveTrigger).not.toHaveBeenCalled();
   });
 
@@ -356,9 +340,7 @@ describe('update_trigger', () => {
 
     const out = await call('update_trigger', makeTask(), {
       id: TRIGGER_ID,
-      conditions: [
-        { type: 'incoming_event', input_id: 'inp-AAAAAAAAAAAAAAAAAAAAAA', event_filter: [ENDED] },
-      ],
+      conditions: [{ type: 'incoming_event', input_id: 'inp-AAAAAAAAAAAAAAAAAAAAAA' }],
     });
 
     expect(out).not.toMatch(/Could not update/);
@@ -366,7 +348,7 @@ describe('update_trigger', () => {
 });
 
 describe('get_trigger', () => {
-  it('reads a proposal back with the input it would create', async () => {
+  it('reads a proposal back with the webhook it would create', async () => {
     loadTrigger.mockResolvedValue(
       stored({
         status: 'pending',
@@ -377,7 +359,7 @@ describe('get_trigger', () => {
     const out = await call('get_trigger', makeTask(), { id: TRIGGER_ID });
 
     expect(out).toContain(
-      'a new input “Meeting recordings”, created when the proposal is approved',
+      'an event received by a new webhook “Meeting recordings”, created when the proposal is approved',
     );
   });
 });

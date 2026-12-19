@@ -43,7 +43,6 @@ function input(id: string, over: Partial<Input> = {}): Input {
     state: 'enabled',
     auth: 'standard_webhooks',
     secretRefs: ['sec-1'],
-    filter: [],
     routines: [],
     revision: 1,
     owner: 'U0DANA',
@@ -156,12 +155,12 @@ describe('the inventory', () => {
 
     expect(await listFrom(DANA_DM)).toBe(
       [
-        'Inputs visible here (3):',
-        `• [${MEETINGS}] “Meeting recordings” — enabled, signed, owned by <@U0DANA>; last delivery 2026-11-24 09:00 UTC`,
+        'Webhooks visible here (3):',
+        `• “Meeting recordings” [${MEETINGS}] — enabled, signed; last delivery 2026-11-24 09:00 UTC`,
         `    routine [${NOTES}] (enabled) “Meeting notes” — delivers to #notes`,
-        `• [${LEADS_INPUT}] “Lead forms” — enabled, signed, owned by <@U0DANA>; no delivery on record`,
+        `• “Lead forms” [${LEADS_INPUT}] — enabled, signed; no delivery on record`,
         `    routine [${LEADS}] (paused) “Lead alerts” — delivers to #leads`,
-        `• [${NO_ROUTINE}] “Deploys” — enabled, bearer, owned by <@U0DANA>; no delivery on record`,
+        `• “Deploys” [${NO_ROUTINE}] — enabled, bearer; no delivery on record`,
         '    nothing takes its events yet',
       ].join('\n'),
     );
@@ -170,7 +169,7 @@ describe('the inventory', () => {
   it('lists from another conversation only an input whose routine is visible there', async () => {
     const listed = await listFrom(GENERAL);
 
-    expect(listed).toContain('Inputs visible here (1):');
+    expect(listed).toContain('Webhooks visible here (1):');
     expect(listed).toContain(`routine [${NOTES}] (enabled) “Meeting notes”`);
     expect(listed).not.toContain('Lead');
     expect(listed).not.toContain(LEADS_INPUT);
@@ -180,7 +179,7 @@ describe('the inventory', () => {
   it("lists a private channel's input from that channel", async () => {
     const listed = await listFrom(LEADS_CHANNEL);
 
-    expect(listed).toContain('Inputs visible here (2):');
+    expect(listed).toContain('Webhooks visible here (2):');
     expect(listed).toContain(`routine [${LEADS}] (paused) “Lead alerts” — delivers to #leads`);
     expect(listed).toContain(`routine [${NOTES}]`);
   });
@@ -196,9 +195,9 @@ describe('the inventory', () => {
   it('shows the operator every input, including one nothing takes events from', async () => {
     const listed = await listFrom(OPERATOR);
 
-    expect(listed).toContain('Inputs visible here (4):');
+    expect(listed).toContain('Webhooks visible here (4):');
     expect(listed).toContain(
-      `• [${OPERATOR_MADE}] (no purpose set) — enabled, signed, managed by the operator; no delivery on record\n    nothing takes its events yet`,
+      `• (unnamed) [${OPERATOR_MADE}] — enabled, signed, managed by the operator; no delivery on record\n    nothing takes its events yet`,
     );
   });
 
@@ -227,7 +226,7 @@ describe('the inventory', () => {
   it('says so when nothing is visible', async () => {
     routines.clear();
 
-    expect(await listFrom(GENERAL)).toBe('There are no incoming events inputs visible from here.');
+    expect(await listFrom(GENERAL)).toBe('There are no webhooks visible from here.');
   });
 });
 
@@ -276,14 +275,14 @@ describe('the history of an input', () => {
 
     expect(await historyFrom(DANA_DM)).toBe(
       [
-        `History of input [${MEETINGS}] “Meeting recordings”, newest first. Deliveries stay on record for 30 days. No event content is kept.`,
+        `History of webhook “Meeting recordings” [${MEETINGS}], newest first. Deliveries stay on record for 30 days. No event content is kept.`,
         `• 2026-11-24 09:35 UTC — received: ${notes} has not started yet`,
         `• 2026-11-24 09:25 UTC — delivered: ${notes} ran as task-posted and posted in its conversation — https://example.slack.com/archives/C0NOTES/p1795530309733459`,
         `• 2026-11-24 09:20 UTC — handed off: ${notes} started task-quiet (in_progress); it has not posted yet`,
         `• 2026-11-24 09:15 UTC — uncertain: ${notes} was not recorded as started (starting it failed too many times), yet task-uncertain exists (completed)`,
         `• 2026-11-24 09:10 UTC — skipped: ${notes} did not run — the routine was paused`,
-        '• 2026-11-24 09:05 UTC — skipped: the input was paused',
-        '• 2026-11-24 09:00 UTC — skipped: a filter excluded it, or no routine was taking events',
+        '• 2026-11-24 09:05 UTC — skipped: the webhook was paused',
+        '• 2026-11-24 09:00 UTC — skipped: no automation was taking events',
       ].join('\n'),
     );
   });
@@ -305,7 +304,7 @@ describe('the history of an input', () => {
       `• 2026-11-24 09:00 UTC — skipped: [${LEADS}] “Lead alerts” did not run — the routine was paused`,
     );
     expect(await historyFrom(GENERAL, LEADS_INPUT)).toBe(
-      `Input ${LEADS_INPUT} isn't visible from here, so its history can't be read from this conversation.`,
+      `Webhook ${LEADS_INPUT} isn't visible from here, so its history can't be read from this conversation.`,
     );
   });
 
@@ -339,16 +338,16 @@ describe('the history of an input', () => {
     deliver(at(9), [], NO_ROUTINE);
 
     expect(await historyFrom(GENERAL, NO_ROUTINE)).toBe(
-      `Input ${NO_ROUTINE} isn't visible from here, so its history can't be read from this conversation.`,
+      `Webhook ${NO_ROUTINE} isn't visible from here, so its history can't be read from this conversation.`,
     );
   });
 
   it('says when an input is unknown or has nothing on record', async () => {
     expect(await historyFrom(DANA_DM, 'inp-NOSUCHAAAAAAAAAAAAAAAA')).toBe(
-      'No input inp-NOSUCHAAAAAAAAAAAAAAAA found.',
+      'No webhook inp-NOSUCHAAAAAAAAAAAAAAAA found.',
     );
     expect(await historyFrom(DANA_DM)).toBe(
-      `Input [${MEETINGS}] “Meeting recordings” has no delivery on record. Deliveries stay on record for 30 days. No event content is kept.`,
+      `Webhook “Meeting recordings” [${MEETINGS}] has no delivery on record. Deliveries stay on record for 30 days. No event content is kept.`,
     );
   });
 

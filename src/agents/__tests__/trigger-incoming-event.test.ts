@@ -83,6 +83,17 @@ vi.mock('../../connectors/slack/channel-canvas.js', () => ({
 }));
 vi.mock('../../connectors/slack/channel-pins.js', () => ({ collectPinnedFileAllowlist: vi.fn() }));
 
+const { deleteRoutine, deleteDroppedWebhooks } = vi.hoisted(() => ({
+  deleteRoutine: vi.fn(),
+  deleteDroppedWebhooks: vi.fn(),
+}));
+vi.mock('../../system/routine-webhooks.js', () => ({ deleteRoutine, deleteDroppedWebhooks }));
+vi.mock('../../system/routine-review.js', async (importActual) => ({
+  ...(await importActual<typeof import('../../system/routine-review.js')>()),
+  webhookNames: (trigger: Pick<Trigger, 'conditions'>) =>
+    trigger.conditions.map((c) => (c.type === 'incoming_event' ? `Webhook ${c.input_id}` : '')),
+}));
+
 import { setInputServices } from '../../incoming/access.js';
 import { IncomingStore } from '../../incoming/store.js';
 import type { Input } from '../../incoming/types.js';
@@ -94,7 +105,6 @@ const INPUT_ID = 'inp-AAAAAAAAAAAAAAAAAAAAAA';
 const TRIGGER_ID = 'trg-20261121-0900-notes1';
 const DM_CHANNEL = 'D0DANA';
 const ON_EVENT = { type: 'incoming_event', input_id: INPUT_ID };
-const ENDED = { pointer: '/type', op: 'equals', value: 'meeting.ended' } as const;
 const SCHEDULE = { type: 'schedule', cron: '0 9 * * *', tz: 'UTC' };
 
 function makeAgent(): Agent {
@@ -147,7 +157,7 @@ function routine(over: Partial<Trigger> = {}): Trigger {
     created_by: 'U0DANA',
     created_at: '2026-11-21T09:00:00.000Z',
     binding: { type: 'channel', channel_id: 'C0NOTES', channel_name: 'notes' },
-    conditions: [{ type: 'incoming_event', input_id: INPUT_ID, filter: [ENDED] }],
+    conditions: [{ type: 'incoming_event', input_id: INPUT_ID }],
     action: { prompt: 'Summarize the meeting.' },
     summary: 'Meeting notes',
     ...over,
@@ -170,36 +180,30 @@ beforeEach(() => {
   deleteTrigger.mockResolvedValue(undefined);
   withdrawPendingTrigger.mockResolvedValue({ outcome: 'withdrawn' });
   getUserInfo.mockResolvedValue({ name: 'dana', realName: 'Dana', tz: 'UTC' });
+  deleteRoutine.mockResolvedValue({ deleted: [], alreadyGone: 0 });
+  deleteDroppedWebhooks.mockResolvedValue([]);
 });
 afterEach(() => {
   vi.unstubAllEnvs();
 });
 
 describe('propose_trigger with an incoming_event condition', () => {
-  it('stores the input and the filter, and names both on the approval card', async () => {
+  it('stores the input and posts its card, whose text names what and where', async () => {
     const task = makeTask();
 
-    const out = await call(
-      'propose_trigger',
-      task,
-      proposal([{ ...ON_EVENT, event_filter: [ENDED] }]),
-    );
+    const out = await call('propose_trigger', task, proposal([ON_EVENT]));
 
-    expect(out).toMatch(/proposed .* once an operator links it to the input/);
+    expect(out).toBe(
+      'Trigger proposed and its card posted. After approval it receives events only once an operator links it to the input. The card says everything the approver needs: do not add a message about the card or the approval.',
+    );
     expect(saved()).toMatchObject({
       status: 'pending',
       binding: CHANNEL_BINDING,
-      conditions: [{ type: 'incoming_event', input_id: INPUT_ID, filter: [ENDED] }],
+      conditions: [{ type: 'incoming_event', input_id: INPUT_ID }],
     });
-    expect(vi.mocked(task.postInteractiveToUser).mock.calls[0]?.[0]).toContain(
-      `on an event from input \`${INPUT_ID}\` where \`/type\` is "meeting.ended"`,
+    expect(vi.mocked(task.postInteractiveToUser).mock.calls[0]?.[0]).toBe(
+      'Set up this automation? Meeting notes · #notes',
     );
-  });
-
-  it('stores no filter when none is given', async () => {
-    await call('propose_trigger', makeTask(), proposal([ON_EVENT]));
-
-    expect(saved().conditions).toEqual([{ type: 'incoming_event', input_id: INPUT_ID }]);
   });
 
   it('accepts a DM destination', async () => {
@@ -231,16 +235,6 @@ describe('propose_trigger with an incoming_event condition', () => {
       [{ type: 'incoming_event', input_id: 'inp-1` <!channel>' }],
       /needs the `input_id`/,
     ],
-    [
-      'a pointer that is not RFC 6901',
-      [{ ...ON_EVENT, event_filter: [{ pointer: 'type', op: 'present' }] }],
-      /Invalid event_filter/,
-    ],
-    [
-      'an equals check without a value',
-      [{ ...ON_EVENT, event_filter: [{ pointer: '/type', op: 'equals' }] }],
-      /Invalid event_filter/,
-    ],
     ['a schedule beside it', [ON_EVENT, SCHEDULE], /cannot share a trigger/],
     [
       'a channel_message beside it',
@@ -265,13 +259,13 @@ describe('propose_trigger with an incoming_event condition', () => {
 });
 
 describe('an existing event routine', () => {
-  it('is read back with its input and its filter exactly as stored', async () => {
+  it("is read back with its webhook's name and id", async () => {
     loadTrigger.mockResolvedValue(routine());
 
     const out = await call('get_trigger', makeTask(), { id: TRIGGER_ID });
 
-    expect(out).toContain(`an event received by input ${INPUT_ID}`);
-    expect(out).toContain(`event_filter (every check must pass): ${JSON.stringify([ENDED])}`);
+    expect(out).toContain(`an event received by webhook “Webhook ${INPUT_ID}” (${INPUT_ID})`);
+    expect(out).not.toContain('filter: none — every event');
   });
 
   it('cannot gain a schedule through an edit', async () => {
@@ -293,7 +287,6 @@ function inputRecord(id: string, owner: string | null, routines: string[]): Inpu
     state: 'enabled',
     auth: 'standard_webhooks',
     secretRefs: [`sec-${id}`],
-    filter: [],
     routines,
     revision: 1,
     owner,
@@ -368,43 +361,56 @@ describe('the inputs of an approved event routine', () => {
       conditions: [ON_EVENT, { type: 'incoming_event', new_input: { purpose: 'Builds' } }],
     });
 
-    expect(out).toMatch(/A new input can only be set up through a proposal/);
+    expect(out).toBe(
+      'Could not update the trigger: A webhook is added to an approved automation from the Setup button on its card, not here.',
+    );
     expect(updateLiveTrigger).not.toHaveBeenCalled();
   });
 
-  it('are deleted with the routine when set up in Slack; an operator-made one stays', async () => {
+  it('deletes the Slack-made webhooks an edit drops, and names them', async () => {
     insertLinkedInputs();
-    loadTrigger.mockResolvedValue(linkedRoutine());
+    // A fresh record per read, as the store gives, so the edit cannot reach `before`.
+    loadTrigger.mockImplementation(() => Promise.resolve(linkedRoutine()));
+    deleteDroppedWebhooks.mockResolvedValue(['Deploys']);
 
-    const out = await call('delete_trigger', makeTask(), { id: TRIGGER_ID });
-
-    expect(deleteTrigger).toHaveBeenCalledWith(TRIGGER_ID);
-    expect(store.input(INPUT_ID)?.state).toBe('deleted');
-    expect(store.input(SECOND_INPUT)?.state).toBe('deleted');
-    expect(store.input(OPERATOR_INPUT)?.state).toBe('enabled');
-    expect(out).toMatch(/deleted, with its 2 inputs set up in Slack/);
-    expect(out).toMatch(/410 Gone/);
-  });
-
-  it('leave the routine deleted when one of them cannot be deleted', async () => {
-    insertLinkedInputs();
-    loadTrigger.mockResolvedValue(linkedRoutine());
-    const markInputDeleted = store.markInputDeleted.bind(store);
-    vi.spyOn(store, 'markInputDeleted').mockImplementation((id, now) => {
-      if (id === INPUT_ID) throw new Error('disk full');
-      return markInputDeleted(id, now);
+    const out = await call('update_trigger', makeTask(), {
+      id: TRIGGER_ID,
+      conditions: [ON_EVENT, { type: 'incoming_event', input_id: OPERATOR_INPUT }],
     });
 
+    const edited = (await expectDefined(updateLiveTrigger.mock.results.at(-1)).value) as Trigger;
+    expect(deleteDroppedWebhooks).toHaveBeenCalledWith(linkedRoutine(), edited);
+    expect(out).toMatch(
+      / Deleted its webhook: “Deploys”\. Anything still sending to it now gets 410 Gone\.$/,
+    );
+  });
+
+  it('deletes no webhook when an edit leaves the conditions alone', async () => {
+    loadTrigger.mockResolvedValue(linkedRoutine());
+
+    const out = await call('update_trigger', makeTask(), { id: TRIGGER_ID, summary: 'Notes' });
+
+    expect(deleteDroppedWebhooks).not.toHaveBeenCalled();
+    expect(out).not.toMatch(/410 Gone/);
+  });
+
+  it('are deleted with the routine, and the result names them and those gone before', async () => {
+    const trigger = linkedRoutine();
+    loadTrigger.mockResolvedValue(trigger);
+    deleteRoutine.mockResolvedValue({ deleted: ['Build finished', 'Deploys'], alreadyGone: 1 });
+
     const out = await call('delete_trigger', makeTask(), { id: TRIGGER_ID });
 
-    expect(deleteTrigger).toHaveBeenCalledWith(TRIGGER_ID);
-    expect(store.input(INPUT_ID)?.state).toBe('enabled');
-    expect(store.input(SECOND_INPUT)?.state).toBe('deleted');
-    expect(out).toMatch(/deleted, with its 1 input set up in Slack/);
+    expect(deleteRoutine).toHaveBeenCalledWith(trigger, {
+      eventSource: 'task-1',
+      userId: undefined,
+    });
+    expect(out).toBe(
+      `Trigger ${TRIGGER_ID} deleted. Its webhooks were deleted with it: “Build finished”, “Deploys”. Anything still sending to them now gets 410 Gone. 1 of its webhooks had been deleted earlier.`,
+    );
   });
 
   it('are not mentioned when the routine had none set up in Slack', async () => {
-    store.insertInput(inputRecord(OPERATOR_INPUT, null, [TRIGGER_ID]), 1000);
     loadTrigger.mockResolvedValue(
       routine({ conditions: [{ type: 'incoming_event', input_id: OPERATOR_INPUT }] }),
     );
@@ -412,7 +418,26 @@ describe('the inputs of an approved event routine', () => {
     const out = await call('delete_trigger', makeTask(), { id: TRIGGER_ID });
 
     expect(out).toBe(`Trigger ${TRIGGER_ID} deleted.`);
-    expect(store.input(OPERATOR_INPUT)?.state).toBe('enabled');
+  });
+
+  it('names the person who deleted the routine from their DM', async () => {
+    getChannelInfo.mockResolvedValue({
+      id: DM_CHANNEL,
+      name: 'DM with Dana',
+      isIm: true,
+      imUserId: 'U0DANA',
+    });
+    const trigger = routine({
+      binding: { type: 'user', user_id: 'U0DANA', channel_id: DM_CHANNEL, channel_name: 'Dana' },
+    });
+    loadTrigger.mockResolvedValue(trigger);
+
+    await call('delete_trigger', makeTask(true), { id: TRIGGER_ID });
+
+    expect(deleteRoutine).toHaveBeenCalledWith(trigger, {
+      eventSource: 'task-1',
+      userId: 'U0DANA',
+    });
   });
 
   it('stay when a pending proposal is withdrawn', async () => {
@@ -422,8 +447,7 @@ describe('the inputs of an approved event routine', () => {
     const out = await call('delete_trigger', makeTask(), { id: TRIGGER_ID });
 
     expect(out).toMatch(/withdrawn/);
-    expect(store.input(INPUT_ID)?.state).toBe('enabled');
-    expect(store.input(SECOND_INPUT)?.state).toBe('enabled');
+    expect(deleteRoutine).not.toHaveBeenCalled();
   });
 });
 
@@ -441,7 +465,6 @@ describe('an input that already belongs to a routine', () => {
         state: 'enabled',
         auth: 'standard_webhooks',
         secretRefs: ['sec-1'],
-        filter: [],
         routines: [TRIGGER_ID],
         revision: 1,
         owner: 'U0DANA',
@@ -467,7 +490,9 @@ describe('an input that already belongs to a routine', () => {
   it('cannot be named by a new proposal', async () => {
     const out = await call('propose_trigger', makeTask(), proposal([ON_EVENT]));
 
-    expect(out).toMatch(/Could not create the trigger: that input already belongs to a routine/);
+    expect(out).toMatch(
+      /Could not create the trigger: that webhook already belongs to an automation/,
+    );
     expect(saveTrigger).not.toHaveBeenCalled();
   });
 
@@ -479,7 +504,9 @@ describe('an input that already belongs to a routine', () => {
       conditions: [ON_EVENT],
     });
 
-    expect(out).toMatch(/Could not update the trigger: that input already belongs to a routine/);
+    expect(out).toMatch(
+      /Could not update the trigger: that webhook already belongs to an automation/,
+    );
   });
 
   it('can still be named by its own routine in an edit', async () => {
@@ -487,9 +514,9 @@ describe('an input that already belongs to a routine', () => {
 
     const out = await call('update_trigger', makeTask(), {
       id: TRIGGER_ID,
-      conditions: [{ ...ON_EVENT, event_filter: [ENDED] }],
+      conditions: [ON_EVENT],
     });
 
-    expect(out).not.toMatch(/already belongs to a routine/);
+    expect(out).not.toMatch(/already belongs to/);
   });
 });

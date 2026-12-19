@@ -1,33 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { z } from 'zod';
 
-// JSON.parse rounds larger integers, so an equality check on one would also match its neighbours.
-const exactNumber = z
-  .number()
-  .refine(
-    (value) => !Number.isInteger(value) || Number.isSafeInteger(value),
-    'Expected a number JSON can hold exactly',
-  );
-const jsonPrimitive = z.union([z.string(), exactNumber, z.boolean(), z.null()]);
-const jsonPointer = z
-  .string()
-  .max(256)
-  .refine((pointer) => pointer === '' || pointer.startsWith('/'), 'Expected an RFC 6901 pointer');
-
-export const pointerCheckSchema = z.discriminatedUnion('op', [
-  z.object({ pointer: jsonPointer, op: z.literal('present') }),
-  z.object({ pointer: jsonPointer, op: z.literal('equals'), value: jsonPrimitive }),
-  z.object({
-    pointer: jsonPointer,
-    op: z.literal('in'),
-    values: z.array(jsonPrimitive).min(1).max(64),
-  }),
-]);
-export const inputFilterSchema = z.array(pointerCheckSchema).max(16);
-
-/** One bounded test of an event. An event kind is a check on `/type`. */
-export type PointerCheck = z.infer<typeof pointerCheckSchema>;
-
 export const inputAuthSchema = z.enum(['standard_webhooks', 'bearer', 'url']);
 /** How a sender shows it holds the input's key: a Standard Webhooks signature, the `Authorization` header, or the last segment of the callback URL. */
 export type InputAuth = z.infer<typeof inputAuthSchema>;
@@ -48,13 +21,11 @@ export interface Input {
   state: InputState;
   auth: InputAuth;
   secretRefs: string[];
-  /** Every check must pass before any consumer is asked to match. */
-  filter: PointerCheck[];
   /** Ids of the triggers the operator linked: the only routines that receive this input's events. */
   routines: string[];
   /** Counts changes to the links; a receipt records the one it was matched under. */
   revision: number;
-  /** Slack user who manages the input in Slack. Null for an input the operator made, which is managed from the CLI only. */
+  /** Slack user who created the input in Slack. Null for an input the operator made, which is managed from the CLI only. */
   owner: string | null;
   /** Short label for cards and listings. Empty for an input made without one. */
   purpose: string;
@@ -68,9 +39,10 @@ export const inputPurposeSchema = z
   .max(80)
   .regex(/^[^<>&`\p{Cc}]+$/u, 'Expected plain text without <, >, & or backticks');
 
-/** Who asks for a change to an input. The operator acts from the host; a Slack user is checked against the owner. */
+/** Who asks for a change to an input. The operator acts from the host; a Slack user manages inputs made in Slack. */
 export type InputActor = { kind: 'operator' } | { kind: 'slack_user'; userId: string };
 
+/** `filtered` is the stored word for a delivery no routine took. */
 export type IgnoredReason = 'paused' | 'filtered';
 
 export interface Receipt {

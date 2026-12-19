@@ -7,7 +7,6 @@ import { initializeSchema } from './schema.js';
 import { inTransaction } from './sqlite.js';
 import {
   inputAuthSchema,
-  inputFilterSchema,
   type ConsumerMatch,
   type Handoff,
   type HandoffState,
@@ -96,7 +95,6 @@ const inputRowSchema = z.object({
   state: z.enum(['enabled', 'paused', 'deleted']),
   auth: inputAuthSchema,
   secret_refs: z.string(),
-  filter: z.string(),
   routines: z.string(),
   revision: z.number(),
   owner: z.string().nullable(),
@@ -168,7 +166,6 @@ function toInput(row: Record<string, unknown>): Input {
     state: stored.state,
     auth: stored.auth,
     secretRefs: z.array(z.string()).parse(JSON.parse(stored.secret_refs)),
-    filter: inputFilterSchema.parse(JSON.parse(stored.filter)),
     routines: z.array(z.string()).parse(JSON.parse(stored.routines)),
     revision: stored.revision,
     owner: stored.owner,
@@ -198,6 +195,7 @@ export class IncomingStore {
     this.db.close();
   }
 
+  /** `filter` is a retired column, written as an empty list and never read. */
   insertInput(input: Input, createdAt: number): void {
     this.run(
       'INSERT INTO inputs(id,state,auth,secret_refs,filter,routines,revision,owner,purpose,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
@@ -205,7 +203,7 @@ export class IncomingStore {
       input.state,
       input.auth,
       JSON.stringify(input.secretRefs),
-      JSON.stringify(input.filter),
+      '[]',
       JSON.stringify(input.routines),
       input.revision,
       input.owner,
@@ -271,6 +269,16 @@ export class IncomingStore {
       const revision = input.revision + 1;
       this.run('UPDATE inputs SET auth=?,revision=? WHERE id=?', auth, revision, id);
       return { ...input, auth, revision };
+    });
+  }
+
+  /** The name does not affect delivery, so the revision stays. */
+  setInputPurpose(id: string, purpose: string): Input | null {
+    return inTransaction(this.db, () => {
+      const input = this.input(id);
+      if (!input || input.purpose === purpose || input.state === 'deleted') return input;
+      this.run('UPDATE inputs SET purpose=? WHERE id=?', purpose, id);
+      return { ...input, purpose };
     });
   }
 

@@ -76,13 +76,17 @@ vi.mock('../trigger-store.js', async (importOriginal) => {
 });
 
 import { setInputServices } from '../../incoming/access.js';
-import { createInput } from '../../incoming/inputs.js';
+import { createInput, deleteInput } from '../../incoming/inputs.js';
 import { vaultInputSecrets, type InputSecrets } from '../../incoming/secrets.js';
 import { IncomingStore } from '../../incoming/store.js';
 import type { InputActor } from '../../incoming/types.js';
 import { Task } from '../../tasks/task.js';
-import type { Trigger, TriggerCondition } from '../../types/trigger.js';
-import { routineInputRefusal, type RoutineApproval } from '../routine-approval.js';
+import type { SlackMessageRef, Trigger, TriggerCondition } from '../../types/trigger.js';
+import {
+  deleteRoutineInputs,
+  routineInputRefusal,
+  type RoutineApproval,
+} from '../routine-approval.js';
 import { routineDigest } from '../routine-review.js';
 import {
   getTriggerPath,
@@ -96,12 +100,7 @@ const DANA: InputActor = { kind: 'slack_user', userId: 'U0DANA' };
 const EVE: InputActor = { kind: 'slack_user', userId: 'U0EVE' };
 const GUEST: InputActor = { kind: 'slack_user', userId: 'U0GUEST' };
 const OPERATOR: InputActor = { kind: 'operator' };
-const ENDED = { pointer: '/type', op: 'equals', value: 'meeting.ended' } as const;
-const NEW_INPUT: TriggerCondition = {
-  type: 'new_input_event',
-  purpose: 'Meeting recordings',
-  filter: [ENDED],
-};
+const NEW_INPUT: TriggerCondition = { type: 'new_input_event', purpose: 'Meeting recordings' };
 
 let root: string;
 let store: IncomingStore;
@@ -136,12 +135,18 @@ async function proposed(conditions: TriggerCondition[], over: Partial<Trigger> =
 }
 
 /** Approves from the card that shows `card`, which is the proposal itself unless a test shows an older one. */
-function approve(trigger: Trigger, approver: InputActor, card: Trigger = trigger) {
+function approve(
+  trigger: Trigger,
+  approver: InputActor,
+  card: Trigger = trigger,
+  clicked?: SlackMessageRef,
+) {
   return Task.prototype.approveEventRoutine.call(
     fakeTask(trigger.id) as unknown as Task,
     approver,
     trigger.id,
     routineDigest(card),
+    clicked,
   );
 }
 
@@ -207,7 +212,7 @@ describe('a proposal that asks for a new input', () => {
     expect(await stored(trigger)).toMatchObject({
       status: 'enabled',
       approved_by: 'U0DANA',
-      conditions: [{ type: 'incoming_event', input_id: input?.id, filter: [ENDED] }],
+      conditions: [{ type: 'incoming_event', input_id: input?.id }],
     });
     expect(scheduler.indexTrigger).toHaveBeenCalledOnce();
   });
@@ -274,14 +279,24 @@ describe('a proposal that asks for a new input', () => {
     expect(conditions).toMatchObject([{ type: 'incoming_event', input_id: inputs()[0]?.id }]);
   });
 
-  it('forgets where the review card was once the proposal is approved', async () => {
+  it('keeps the clicked message as the routine card', async () => {
     const trigger = await proposed([NEW_INPUT], {
       review_card: { channel_id: 'C0NOTES', ts: '1795530311.467989' },
     });
+    const clicked = { channel_id: 'C0NOTES', ts: '1795530399.000100' };
+
+    await approve(trigger, DANA, trigger, clicked);
+
+    expect((await stored(trigger)).review_card).toEqual(clicked);
+  });
+
+  it('keeps the review card when the click carries no message', async () => {
+    const card = { channel_id: 'C0NOTES', ts: '1795530311.467989' };
+    const trigger = await proposed([NEW_INPUT], { review_card: card });
 
     await approve(trigger, DANA);
 
-    expect((await stored(trigger)).review_card).toBeUndefined();
+    expect((await stored(trigger)).review_card).toEqual(card);
   });
 
   it('gives an input the operator approves no owner', async () => {
@@ -375,7 +390,7 @@ describe('who may approve', () => {
     store.linkRoutine(input.id, other.id);
     const trigger = await proposed([{ type: 'incoming_event', input_id: input.id }]);
 
-    expect(routineInputRefusal(trigger.conditions)).toMatch(/already belongs to a routine/);
+    expect(routineInputRefusal(trigger.conditions)).toMatch(/already belongs to an automation/);
     expect(refusal(await approve(trigger, DANA)).reason).toBe('input_taken');
   });
 
@@ -400,7 +415,7 @@ describe('who may approve', () => {
     writeFileSync(getTriggerPath(other.id), '{"id":');
     const trigger = await proposed([{ type: 'incoming_event', input_id: input.id }]);
 
-    expect(routineInputRefusal(trigger.conditions)).toMatch(/already belongs to a routine/);
+    expect(routineInputRefusal(trigger.conditions)).toMatch(/already belongs to an automation/);
     expect(refusal(await approve(trigger, OPERATOR)).reason).toBe('input_taken');
     expect(store.input(input.id)?.routines).toEqual([other.id]);
   });
@@ -483,7 +498,7 @@ describe('a proposal that asks for several new inputs', () => {
       awaitingOperator: [],
     });
     expect((await stored(trigger)).conditions).toEqual([
-      { type: 'incoming_event', input_id: recordings?.id, filter: [ENDED] },
+      { type: 'incoming_event', input_id: recordings?.id },
       { type: 'incoming_event', input_id: builds?.id },
     ]);
   });
@@ -561,5 +576,34 @@ describe('what stops an approval', () => {
     expect(inputs()).toEqual([]);
     expect((await stored(trigger)).status).toBe('pending');
     expect(task.metadata.pending_trigger_id).toBe(trigger.id);
+  });
+});
+
+describe('deleteRoutineInputs', () => {
+  it('deletes the Slack-made inputs, names them, counts the gone ones and keeps operator-made ones', async () => {
+    const trigger = await proposed([NEW_INPUT, { type: 'new_input_event', purpose: 'Builds' }]);
+    await approve(trigger, DANA);
+    const operatorMade = await existingInput(null);
+    const unnamed = await existingInput('U0DANA');
+    store.setInputPurpose(unnamed.id, '');
+    const routine = await stored(trigger);
+    const [recordings, builds] = routine.conditions.flatMap((c) =>
+      c.type === 'incoming_event' ? [c.input_id] : [],
+    );
+    store.linkRoutine(operatorMade.id, routine.id);
+    store.linkRoutine(unnamed.id, routine.id);
+    await deleteInput({ store, secrets }, builds ?? '');
+    routine.conditions.push(
+      { type: 'incoming_event', input_id: operatorMade.id },
+      { type: 'incoming_event', input_id: unnamed.id },
+      { type: 'incoming_event', input_id: 'inp-AAAAAAAAAAAAAAAAAAAAAA' },
+    );
+
+    await expect(deleteRoutineInputs(routine)).resolves.toEqual({
+      deleted: ['Meeting recordings', unnamed.id],
+      alreadyGone: 2,
+    });
+    expect(store.input(recordings ?? '')?.state).toBe('deleted');
+    expect(store.input(operatorMade.id)?.state).toBe('enabled');
   });
 });

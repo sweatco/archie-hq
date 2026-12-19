@@ -680,7 +680,6 @@ describe('DELETE /triggers/:id — an approved event routine', () => {
       state: 'enabled',
       auth: 'standard_webhooks',
       secretRefs: [`sec-${id}`],
-      filter: [],
       routines: [TRIGGER_ID],
       revision: 1,
       owner,

@@ -344,7 +344,6 @@ describe('handleTaskCompleted() — end-to-end integration', () => {
       state: 'enabled',
       auth: 'bearer',
       secretRefs: [],
-      filter: [],
       routines: ['trg-20261121-0900-notes1'],
       revision: 1,
       owner: null,

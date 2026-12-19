@@ -4,22 +4,24 @@ import { reservedTaskId, startedUnrecorded } from '../system/routine-handoff.js'
 import type { Trigger } from '../types/trigger.js';
 import { senderKey } from './authenticate.js';
 import {
+  changeConnection,
   createInput,
   deleteInput,
   goneRoutines,
   linkRoutine,
+  renameInput,
   rotateKey,
   type InputServices,
+  type KeyRotation,
 } from './inputs.js';
 import { inputCallback, keyedCallback } from './receiver.js';
 import {
   INPUT_AUTH_WORD,
   inputAuthSchema,
-  inputFilterSchema,
+  inputPurposeSchema,
   type Input,
   type InputActor,
   type InputAuth,
-  type PointerCheck,
 } from './types.js';
 
 export interface OperatorServices extends InputServices {
@@ -35,8 +37,10 @@ const OPERATOR: InputActor = { kind: 'operator' };
 export const USAGE = `archie incoming — manage inputs that receive webhooks
 
 Usage:
-  npm run incoming -- create [--auth signed|bearer|url] [--filter '<json>']
+  npm run incoming -- create [--auth signed|bearer|url]
   npm run incoming -- list
+  npm run incoming -- rename <input-id> <name>
+  npm run incoming -- auth <input-id> signed|bearer|url
   npm run incoming -- pause <input-id>
   npm run incoming -- resume <input-id>
   npm run incoming -- delete <input-id>
@@ -47,8 +51,8 @@ Usage:
 
   --auth    signed (default): Standard Webhooks signature. bearer: Authorization header.
             url: the key in the callback URL, for a sender that takes only a URL.
-  --filter  JSON list of conditions an event must meet, for example
-            '[{"pointer":"/type","op":"equals","value":"meeting.ended"}]'
+  rename    Sets the input's name, shown in Slack and in listings.
+  auth      Changes how the sender shows the key, and replaces the key. The old key stops working at once.
   link      Lets a trigger with a condition for the input receive its events. An input takes one.
             A trigger receives nothing until it is linked.
   unlink    Stops the trigger receiving the input's events.
@@ -67,6 +71,8 @@ const AUTH_BY_FLAG = new Map<string, InputAuth>(
 const COMMANDS: readonly string[] = [
   'create',
   'list',
+  'rename',
+  'auth',
   'pause',
   'resume',
   'delete',
@@ -111,6 +117,10 @@ export async function runIncomingCommand(
       return create(rest, services, print);
     case 'list':
       return list(services, print);
+    case 'rename':
+      return rename(rest, services, print);
+    case 'auth':
+      return changeAuth(rest, services, print);
     case 'pause':
     case 'resume':
     case 'delete':
@@ -133,13 +143,10 @@ async function create(
   services: InputServices,
   print: (line: string) => void,
 ): Promise<void> {
-  const flags = parseFlags(args, ['--auth', '--filter']);
+  const flags = parseFlags(args, ['--auth']);
   const auth = AUTH_BY_FLAG.get(flags['--auth'] ?? 'signed');
   if (!auth) throw new Error('--auth must be signed, bearer or url');
-  const { input, secret } = await createInput(services, {
-    auth,
-    filter: parseFilter(flags['--filter']),
-  });
+  const { input, secret } = await createInput(services, { auth });
 
   print(`Created input ${input.id}`);
   if (auth !== 'url') {
@@ -182,11 +189,54 @@ async function rotate(
   const rotation = await rotateKey(services, OPERATOR, liveInput(services, id).id);
   if (!rotation) throw new Error(`Input ${id} was deleted`);
   print(`Rotated the key of input ${id}. The old key no longer works.`);
+  printRotation(rotation, print);
+}
+
+function printRotation(rotation: KeyRotation, print: (line: string) => void): void {
   printKey(rotation.input, rotation.secret, print);
   if (rotation.leftBehind.length > 0)
     print(
       `An old secret file could not be removed and is unused: ${rotation.leftBehind.join(', ')}`,
     );
+}
+
+function rename(
+  args: readonly string[],
+  services: InputServices,
+  print: (line: string) => void,
+): void {
+  const [id, name] = args;
+  if (!id || name === undefined || args.length !== 2)
+    throw new Error('Usage: incoming rename <input-id> <name>');
+  const purpose = inputPurposeSchema.safeParse(name);
+  if (!purpose.success)
+    throw new Error(
+      `The name is refused: ${purpose.error.issues.map((issue) => issue.message).join('; ')}`,
+    );
+  const renamed = renameInput(services.store, OPERATOR, liveInput(services, id).id, purpose.data);
+  if (!renamed) throw new Error(`Input ${id} was deleted`);
+  print(`Input ${id} is now named “${renamed.purpose}”.`);
+}
+
+async function changeAuth(
+  args: readonly string[],
+  services: InputServices,
+  print: (line: string) => void,
+): Promise<void> {
+  const [id, word] = args;
+  if (!id || !word || args.length !== 2)
+    throw new Error('Usage: incoming auth <input-id> signed|bearer|url');
+  const auth = AUTH_BY_FLAG.get(word);
+  if (!auth) throw new Error('The connection must be signed, bearer or url');
+  const input = liveInput(services, id);
+  if (input.auth === auth) {
+    print(`Input ${id} already connects as ${word}.`);
+    return;
+  }
+  const rotation = await changeConnection(services, OPERATOR, input.id, auth);
+  if (!rotation) throw new Error(`Input ${id} was deleted`);
+  print(`Input ${id} now connects as ${word}. The old key no longer works.`);
+  printRotation(rotation, print);
 }
 
 type Row = readonly [string, string, string, string, string, string, string];
@@ -223,7 +273,7 @@ async function list(services: OperatorServices, print: (line: string) => void): 
       ]),
     );
     if (input.owner !== null || input.purpose !== '')
-      print(`  owner: ${input.owner ?? '(operator)'}  purpose: ${input.purpose || '(none)'}`);
+      print(`  owner: ${input.owner ?? '(operator)'}  name: ${input.purpose || '(none)'}`);
     if (input.routines.length > 0) {
       const links = await Promise.all(
         input.routines.map(async (id) =>
@@ -399,17 +449,4 @@ function parseFlags(args: readonly string[], allowed: readonly string[]): Record
     flags[flag] = value;
   }
   return flags;
-}
-
-function parseFilter(json: string | undefined): PointerCheck[] | undefined {
-  if (json === undefined) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(json);
-  } catch {
-    throw new Error('--filter is not valid JSON');
-  }
-  const filter = inputFilterSchema.safeParse(parsed);
-  if (!filter.success) throw new Error(`--filter is not a valid filter: ${filter.error.message}`);
-  return filter.data;
 }
