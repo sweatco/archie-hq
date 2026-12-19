@@ -141,7 +141,7 @@ export async function discardInputs(ids: readonly string[]): Promise<void> {
 
 /**
  * Deletes the Slack-made inputs linked to a routine that was deleted. Returns their names (id when unnamed), and how many
- * of its event conditions named an input that was already deleted or missing. Operator-made inputs stay, uncounted.
+ * of its event conditions named an input that was already deleted or missing. Operator-made inputs are unlinked, uncounted.
  */
 export async function deleteRoutineInputs(
   routine: Trigger,
@@ -166,7 +166,14 @@ export async function deleteRoutineInputs(
         result.alreadyGone++;
         continue;
       }
-      if (!input.owner || !routineMayUseInput(input, routine.id)) continue;
+      if (!routineMayUseInput(input, routine.id)) continue;
+      if (!input.owner) {
+        services.store.unlinkRoutine(id, routine.id);
+        logger.system(
+          `Incoming events: Input ${id} was unlinked from deleted routine ${routine.id}`,
+        );
+        continue;
+      }
       if (await deleteInput(services, id)) result.deleted.push(input.purpose || input.id);
     } catch (error) {
       logger.error(

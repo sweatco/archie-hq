@@ -580,7 +580,7 @@ describe('what stops an approval', () => {
 });
 
 describe('deleteRoutineInputs', () => {
-  it('deletes the Slack-made inputs, names them, counts the gone ones and keeps operator-made ones', async () => {
+  it('deletes the Slack-made inputs, names them, counts the gone ones and unlinks operator-made ones', async () => {
     const trigger = await proposed([NEW_INPUT, { type: 'new_input_event', purpose: 'Builds' }]);
     await approve(trigger, DANA);
     const operatorMade = await existingInput(null);
@@ -605,5 +605,20 @@ describe('deleteRoutineInputs', () => {
     });
     expect(store.input(recordings ?? '')?.state).toBe('deleted');
     expect(store.input(operatorMade.id)?.state).toBe('enabled');
+    expect(store.input(operatorMade.id)?.routines).toEqual([]);
+  });
+
+  it('leaves an operator-made input linked to another routine when this one is deleted', async () => {
+    const trigger = await proposed([NEW_INPUT]);
+    await approve(trigger, DANA);
+    const operatorMade = await existingInput(null);
+    store.linkRoutine(operatorMade.id, 'trg-other');
+    const routine = await stored(trigger);
+    routine.conditions.push({ type: 'incoming_event', input_id: operatorMade.id });
+
+    await deleteRoutineInputs(routine);
+
+    expect(store.input(operatorMade.id)?.state).toBe('enabled');
+    expect(store.input(operatorMade.id)?.routines).toEqual(['trg-other']);
   });
 });

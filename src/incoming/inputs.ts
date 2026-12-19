@@ -116,7 +116,7 @@ export type LinkChange =
       reason: 'unknown_input' | 'input_deleted' | 'not_owner' | 'input_taken';
     };
 
-/** The linked routines that no longer exist. A deleted routine keeps its link, so a Task of it that still runs can post, but it does not hold the input. */
+/** The linked routines that no longer exist: links left when a routine was deleted while the inbox was closed, or its record was removed by hand. */
 export function goneRoutines(input: Input, exists: (triggerId: string) => boolean): string[] {
   return input.routines.filter((id) => !exists(id));
 }
